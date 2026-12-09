@@ -8,14 +8,16 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Compass, LocateFixed, Maximize2, Radio } from 'lucide-react';
+import { Box, Compass, LocateFixed, Maximize2, Radio } from 'lucide-react';
 import {
   DrivingState,
   GpsReading,
   LatLngLiteral,
+  NearbyMapBuilding,
   RealPlace,
   RouteStepItem,
   RouteSummary,
+  TrackedMapBuilding,
   TrafficDensityLevel,
   TripWaypoint,
 } from '../types/trip';
@@ -362,24 +364,41 @@ interface CameraFollowerProps {
   followPosition: LatLngLiteral | null;
   followEnabled: boolean;
   recenterNonce: number;
+  tilt3D: boolean;
+  headingDeg: number;
 }
 
 const CameraFollower: React.FC<CameraFollowerProps> = ({
   followPosition,
   followEnabled,
   recenterNonce,
+  tilt3D,
+  headingDeg,
 }) => {
   const map = useMap();
+
+  useEffect(() => {
+    if (!map) return;
+    map.setTilt(tilt3D ? 45 : 0);
+    if (tilt3D && followPosition) {
+      map.setHeading(headingDeg);
+      if ((map.getZoom() ?? 5) < 16) {
+        map.setZoom(17);
+      }
+    } else if (!tilt3D) {
+      map.setHeading(0);
+    }
+  }, [map, tilt3D, headingDeg, followPosition?.lat, followPosition?.lng]);
 
   useEffect(() => {
     if (!map || !followPosition) return;
     if (followEnabled || recenterNonce > 0) {
       map.panTo(followPosition);
       if ((map.getZoom() ?? 5) < 12) {
-        map.setZoom(15);
+        map.setZoom(tilt3D ? 17 : 15);
       }
     }
-  }, [map, followPosition?.lat, followPosition?.lng, followEnabled, recenterNonce]);
+  }, [map, followPosition?.lat, followPosition?.lng, followEnabled, recenterNonce, tilt3D]);
 
   return null;
 };
@@ -414,11 +433,48 @@ const WaypointMarker: React.FC<WaypointMarkerProps> = ({ waypoint, stopIndex, on
   );
 };
 
+interface BuildingPinMarkerProps {
+  building: TrackedMapBuilding;
+  onSelect: (b: TrackedMapBuilding, anchor: google.maps.marker.AdvancedMarkerElement) => void;
+}
+
+const BuildingPinMarker: React.FC<BuildingPinMarkerProps> = ({ building, onSelect }) => {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const isPassing = building.status === 'passing';
+  const isPassed = building.status === 'passed';
+
+  return (
+    <AdvancedMarker
+      ref={markerRef}
+      position={building.location}
+      title={`${building.name} (${building.categoryLabel}) · ${building.side.toUpperCase()} · ${building.distanceMeters}m`}
+      zIndex={isPassing ? 85 : isPassed ? 30 : 50}
+      onClick={() => {
+        if (marker) onSelect(building, marker);
+      }}
+    >
+      <div
+        className={`px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap shadow border transition-colors ${
+          isPassing
+            ? 'bg-emerald-950/95 border-emerald-400 text-emerald-100'
+            : isPassed
+            ? 'bg-[#0B0F17]/88 border-slate-600/80 text-slate-300'
+            : 'bg-[#0F172A]/92 border-[#38BDF8]/65 text-sky-100'
+        }`}
+      >
+        {isPassing ? `PASSING · ${building.name}` : isPassed ? `✓ ${building.name}` : building.name}
+      </div>
+    </AdvancedMarker>
+  );
+};
+
 interface RealIndiaMapProps {
   vehiclePosition: LatLngLiteral | null;
   gpsReading: GpsReading | null;
   manualOrigin: RealPlace | null;
   waypoints: TripWaypoint[];
+  nearbyBuildings?: NearbyMapBuilding[];
+  trackedBuildings?: TrackedMapBuilding[];
   drivingState: DrivingState;
   showTrafficLayer: boolean;
   followVehicle: boolean;
@@ -432,6 +488,8 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
   gpsReading,
   manualOrigin,
   waypoints,
+  nearbyBuildings = [],
+  trackedBuildings = [],
   drivingState,
   showTrafficLayer,
   followVehicle,
@@ -441,8 +499,12 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
 }) => {
   const [recenterNonce, setRecenterNonce] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
+  const [tilt3D, setTilt3D] = useState(false);
   const [selectedWp, setSelectedWp] = useState<TripWaypoint | null>(null);
   const [selectedAnchor, setSelectedAnchor] =
+    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
+  const [selectedBuilding, setSelectedBuilding] = useState<TrackedMapBuilding | null>(null);
+  const [selectedBuildingAnchor, setSelectedBuildingAnchor] =
     useState<google.maps.marker.AdvancedMarkerElement | null>(null);
 
   const activeOrigin = vehiclePosition ?? manualOrigin?.location ?? null;
@@ -476,7 +538,36 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
           followPosition={activeOrigin}
           followEnabled={followVehicle}
           recenterNonce={recenterNonce}
+          tilt3D={tilt3D}
+          headingDeg={headingDeg}
         />
+
+        {/* Real Nearby Google Maps Buildings / Landmarks with live Passing / Passed state */}
+        {trackedBuildings.length > 0
+          ? trackedBuildings.slice(0, 8).map((b) => (
+              <BuildingPinMarker
+                key={b.placeId}
+                building={b}
+                onSelect={(chosen, anchor) => {
+                  setSelectedWp(null);
+                  setSelectedAnchor(null);
+                  setSelectedBuilding(chosen);
+                  setSelectedBuildingAnchor(anchor);
+                }}
+              />
+            ))
+          : nearbyBuildings.slice(0, 6).map((b) => (
+              <AdvancedMarker
+                key={b.placeId}
+                position={b.location}
+                title={`${b.name} (${b.archetype.replace('_', ' ')})`}
+                zIndex={40}
+              >
+                <div className="px-1.5 py-0.5 rounded bg-[#0F172A]/92 border border-[#38BDF8]/60 text-[10px] font-medium text-sky-100 whitespace-nowrap shadow">
+                  {b.name}
+                </div>
+              </AdvancedMarker>
+            ))}
 
         {/* Vehicle / Live GPS Marker */}
         {activeOrigin && (
@@ -546,18 +637,59 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
             </div>
           </InfoWindow>
         )}
+
+        {selectedBuilding && selectedBuildingAnchor && (
+          <InfoWindow
+            anchor={selectedBuildingAnchor}
+            pixelOffset={[0, -4]}
+            onCloseClick={() => {
+              setSelectedBuilding(null);
+              setSelectedBuildingAnchor(null);
+            }}
+          >
+            <div className="text-slate-900 max-w-[220px] p-0.5">
+              <div className="text-xs font-semibold">{selectedBuilding.name}</div>
+              <div className="text-[11px] text-slate-600 mt-0.5">
+                {selectedBuilding.categoryLabel} · {selectedBuilding.side.toUpperCase()} side ·{' '}
+                {selectedBuilding.distanceMeters}m
+              </div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide mt-1 text-emerald-700">
+                {selectedBuilding.status === 'passing'
+                  ? 'Passing right now'
+                  : selectedBuilding.status === 'passed'
+                  ? 'Passed by vehicle'
+                  : 'Approaching ahead'}
+              </div>
+            </div>
+          </InfoWindow>
+        )}
       </GoogleMap>
 
       {/* Top-Right Compact Map Utility Controls */}
-      <div className="absolute top-3 right-3 z-10 flex items-center gap-2">
+      <div className="absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-end gap-1.5 pointer-events-none">
+        <button
+          type="button"
+          onClick={() => setTilt3D((t) => !t)}
+          aria-pressed={tilt3D}
+          title="Toggle 3D buildings map tilt"
+          className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            tilt3D
+              ? 'bg-[#101622]/95 border-[#38BDF8] text-white'
+              : 'bg-[#10141C]/92 border-[#252C3B] text-slate-300 hover:text-white'
+          }`}
+        >
+          <Box className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+          <span className="hidden sm:inline">{tilt3D ? '3D Buildings' : '2D Map'}</span>
+        </button>
+
         <button
           type="button"
           onClick={onToggleTraffic}
           aria-pressed={showTrafficLayer}
-          className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             showTrafficLayer
               ? 'bg-[#101622]/95 border-[#3B82F6] text-white'
-              : 'bg-[#10141C]/90 border-[#252C3B] text-slate-300 hover:text-white'
+              : 'bg-[#10141C]/92 border-[#252C3B] text-slate-300 hover:text-white'
           }`}
         >
           <Radio className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
@@ -573,10 +705,10 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
             }}
             aria-pressed={followVehicle}
             title="Center map on vehicle position"
-            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               followVehicle
                 ? 'bg-[#1D4ED8] border-[#3B82F6] text-white'
-                : 'bg-[#10141C]/90 border-[#252C3B] text-slate-200 hover:text-white'
+                : 'bg-[#10141C]/92 border-[#252C3B] text-slate-200 hover:text-white'
             }`}
           >
             <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
@@ -589,7 +721,7 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
             type="button"
             onClick={() => setFitNonce((n) => n + 1)}
             title="Fit full route on map"
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#10141C]/90 border border-[#252C3B] text-slate-200 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg bg-[#10141C]/92 border border-[#252C3B] text-slate-200 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">Fit Route</span>

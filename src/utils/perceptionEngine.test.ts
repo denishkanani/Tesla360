@@ -153,8 +153,105 @@ test('evaluateLaneChangeAssist checks 360 blind spots before advising lane shift
   assert.equal(clearRight.effectiveShiftLane, 1);
 });
 
-test('buildPrototypeTestScenario strictly tags outputs as prototype_test', () => {
-  const proto = buildPrototypeTestScenario(1.5);
-  assert.ok(proto.length >= 5);
-  assert.ok(proto.every((o) => o.source === 'prototype_test'));
+test('buildPrototypeTestScenario strictly tags outputs as prototype_test and animates crossing pedestrians when signal is off', () => {
+  const protoA = buildPrototypeTestScenario(1.5, 'off');
+  const protoB = buildPrototypeTestScenario(3.5, 'off');
+  assert.ok(protoA.length >= 6);
+  assert.ok(protoA.every((o) => o.source === 'prototype_test'));
+
+  const pedA = protoA.find((o) => o.id === 'proto-ped-cross-1');
+  const pedB = protoB.find((o) => o.id === 'proto-ped-cross-1');
+  assert.ok(pedA && pedB, 'Expected crossing pedestrian in scenario');
+  assert.equal(pedA.crossingRoad, true);
+  assert.notEqual(pedA.lateralMeters, pedB.lateralMeters, 'Crossing pedestrian must move laterally across road');
+
+  const safety = evaluatePerceptionSafety({
+    objects: protoA,
+    egoSpeedKmh: 38,
+    weather: 'clear',
+    laneDetected: true,
+    leftLaneOffsetMeters: 1.65,
+    rightLaneOffsetMeters: 1.65,
+  });
+  assert.equal(safety.signalState, 'off');
+  assert.equal(safety.pedestrianCrossingActive, true);
+  assert.ok(
+    safety.alerts.some(
+      (a) => a.severity === 'critical' && a.title.includes('Signal Off') && a.title.includes('Pedestrian Crossing')
+    ),
+    'Expected top-priority critical alert for Signal Off + Pedestrian Crossing'
+  );
 });
+
+test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish real moving people, static photos, and simulated test actors', async () => {
+  const { evaluatePersonAuthenticity, summarizeRealityVerification } = await import('./perceptionEngine');
+
+  // 1. Simulated test actor is NEVER reported as real
+  const simVerdict = evaluatePersonAuthenticity({
+    source: 'prototype_test',
+    confidence: 0.96,
+    bboxNorm: [0.4, 0.4, 0.08, 0.24],
+    trackedFrames: 10,
+    motionScore: 0.4,
+    textureVariance: 0.5,
+    minConfidence: 0.45,
+    strictLiveness: true,
+  });
+  assert.equal(simVerdict.status, 'simulated_not_real');
+  assert.equal(simVerdict.isReal, false);
+
+  // 2. Real live camera moving person tracked across multiple frames -> verified_real
+  const realVerdict = evaluatePersonAuthenticity({
+    source: 'live_ai',
+    confidence: 0.88,
+    bboxNorm: [0.42, 0.35, 0.12, 0.32],
+    trackedFrames: 5,
+    motionScore: 0.09,
+    textureVariance: 0.32,
+    minConfidence: 0.5,
+    strictLiveness: true,
+  });
+  assert.equal(realVerdict.status, 'verified_real');
+  assert.equal(realVerdict.isReal, true);
+
+  // 3. Live camera motionless figure -> uncertain_static (photo/poster/mannequin check)
+  const staticVerdict = evaluatePersonAuthenticity({
+    source: 'live_ai',
+    confidence: 0.84,
+    bboxNorm: [0.42, 0.35, 0.12, 0.32],
+    trackedFrames: 5,
+    motionScore: 0.002,
+    textureVariance: 0.28,
+    minConfidence: 0.5,
+    strictLiveness: true,
+  });
+  assert.equal(staticVerdict.status, 'uncertain_static');
+  assert.equal(staticVerdict.isReal, false);
+
+  // 4. Below user-adjustable confidence threshold -> false_positive
+  const lowConf = evaluatePersonAuthenticity({
+    source: 'live_ai',
+    confidence: 0.48,
+    bboxNorm: [0.42, 0.35, 0.12, 0.32],
+    trackedFrames: 5,
+    motionScore: 0.12,
+    textureVariance: 0.3,
+    minConfidence: 0.65,
+    strictLiveness: true,
+  });
+  assert.equal(lowConf.status, 'false_positive');
+  assert.equal(lowConf.isReal, false);
+
+  // 5. Summary cleanly flags simulated prototype feed as NOT REAL
+  const protoObjs = buildPrototypeTestScenario(2.0, 'off');
+  const summary = summarizeRealityVerification({
+    visionSource: 'prototype_test',
+    objects: protoObjs,
+    minConfidence: 0.45,
+    strictLiveness: true,
+  });
+  assert.equal(summary.feedIsReal, false);
+  assert.equal(summary.realPeopleCount, 0);
+  assert.equal(summary.simulatedPeopleCount, 2);
+});
+

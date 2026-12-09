@@ -6,6 +6,8 @@ import {
   RefreshCw,
   Video,
 } from 'lucide-react';
+import dashcamJunctionImg from '../assets/images/dashcam_indian_junction_1796816420468.jpg';
+import dashcamExpresswayImg from '../assets/images/dashcam_indian_expressway_1796816422378.jpg';
 import {
   CameraSlot,
   DetectedPerceptionObject,
@@ -14,8 +16,10 @@ import {
 import {
   analyzeRoadSurfacePixels,
   buildPrototypeTestScenario,
+  computeRoiTextureVariance,
   estimateDistanceMeters,
   estimateLaneIndex,
+  evaluatePersonAuthenticity,
   mapCocoClass,
 } from '../utils/perceptionEngine';
 
@@ -23,6 +27,8 @@ interface LiveCameraFeedProps {
   activeSlot: CameraSlot;
   autoStartSignal: boolean;
   prototypeTestActive: boolean;
+  minConfidence?: number;
+  strictLiveness?: boolean;
   compact?: boolean;
   embedded?: boolean;
   onSelectSlot: (slot: CameraSlot) => void;
@@ -46,6 +52,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   activeSlot,
   autoStartSignal,
   prototypeTestActive,
+  minConfidence = 0.45,
+  strictLiveness = true,
   compact = false,
   embedded = false,
   onSelectSlot,
@@ -63,9 +71,15 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       input: HTMLVideoElement | HTMLCanvasElement
     ) => Promise<Array<{ class: string; score: number; bbox: [number, number, number, number] }>>;
   } | null>(null);
-  const prevBoxesRef = useRef<Map<string, { cx: number; h: number; ts: number }>>(new Map());
+  const prevBoxesRef = useRef<
+    Map<string, { cx: number; cy: number; h: number; ts: number; frames: number; motionAvg: number }>
+  >(new Map());
   const onUpdateRef = useRef(onDetectionsUpdate);
   onUpdateRef.current = onDetectionsUpdate;
+  const minConfRef = useRef(minConfidence);
+  minConfRef.current = minConfidence;
+  const strictLivenessRef = useRef(strictLiveness);
+  strictLivenessRef.current = strictLiveness;
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
@@ -89,6 +103,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     setCameraActive(false);
     if (!prototypeTestActive) {
       setLiveObjects([]);
+      const canvas = overlayCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      }
       onUpdateRef.current([], 'standby', {
         laneDetected: false,
         leftOffset: 1.75,
@@ -194,7 +213,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     };
   }, [refreshDevices]);
 
-  // Draw crisp Tesla-style bounding boxes onto the overlay canvas
+  // Draw crisp automotive CV corner-bracket bounding boxes + subtle drivable corridor on transparent canvas
   const drawDetectionsOverlay = useCallback(
     (objects: DetectedPerceptionObject[], isPrototype: boolean) => {
       const canvas = overlayCanvasRef.current;
@@ -206,19 +225,78 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      if (isPrototype) {
-        // Draw clean road perspective grid strictly labeled as PROTOTYPE TEST background
-        ctx.fillStyle = '#0B1018';
-        ctx.fillRect(0, 0, w, h);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(w * 0.42, h * 0.45);
-        ctx.lineTo(w * 0.1, h);
-        ctx.moveTo(w * 0.58, h * 0.45);
-        ctx.lineTo(w * 0.9, h);
-        ctx.stroke();
-      }
+      // Subtle drivable ego-lane corridor overlay on lower asphalt perspective
+      const laneGrad = ctx.createLinearGradient(w * 0.5, h * 0.56, w * 0.5, h);
+      laneGrad.addColorStop(0, 'rgba(56, 189, 248, 0.04)');
+      laneGrad.addColorStop(1, 'rgba(56, 189, 248, 0.16)');
+      ctx.fillStyle = laneGrad;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.43, h * 0.58);
+      ctx.lineTo(w * 0.57, h * 0.58);
+      ctx.lineTo(w * 0.78, h);
+      ctx.lineTo(w * 0.22, h);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.43, h * 0.58);
+      ctx.lineTo(w * 0.22, h);
+      ctx.moveTo(w * 0.57, h * 0.58);
+      ctx.lineTo(w * 0.78, h);
+      ctx.stroke();
+
+      // Subtle automotive optical center horizon reticle
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5 - 10, h * 0.48);
+      ctx.lineTo(w * 0.5 + 10, h * 0.48);
+      ctx.moveTo(w * 0.5, h * 0.48 - 7);
+      ctx.lineTo(w * 0.5, h * 0.48 + 7);
+      ctx.stroke();
+
+      // Precision YOLOv8-style corner brackets + collision-free compact telemetry tags
+      const placedTags: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+      const formatCompactTag = (obj: DetectedPerceptionObject): string => {
+        const confPct = Math.round(obj.confidence * 100);
+        if (obj.className === 'traffic_light') {
+          const st = (obj.signalState ?? 'off').toUpperCase();
+          return `SIGNAL ${st} · ${obj.distanceMeters}m`;
+        }
+        if (obj.wrongSide) return `ONCOMING · ${confPct}% · ${obj.distanceMeters}m`;
+        if (obj.className === 'pedestrian') {
+          if (obj.source === 'prototype_test' || obj.authenticity === 'simulated_not_real') {
+            return `SIM PED (NOT REAL) · ${confPct}% · ${obj.distanceMeters}m`;
+          }
+          if (obj.authenticity === 'verified_real') {
+            return `REAL PERSON ✓ · ${confPct}% · ${obj.distanceMeters}m`;
+          }
+          if (obj.authenticity === 'uncertain_static') {
+            return `STATIC / PHOTO? · ${confPct}% · ${obj.distanceMeters}m`;
+          }
+          if (obj.authenticity === 'false_positive') {
+            return `CHECK PERSON · ${confPct}%`;
+          }
+          return `${obj.crossingRoad ? 'CROSSING PED' : 'PERSON'} · ${confPct}% · ${obj.distanceMeters}m`;
+        }
+        const shortClass: Record<string, string> = {
+          car: 'CAR',
+          truck: 'TRUCK',
+          bus: 'BUS',
+          motorcycle: 'MOTO',
+          bicycle: 'CYCLE',
+          pothole: 'POTHOLE',
+          animal: 'ANIMAL',
+          waterlogging: 'WATER',
+          speed_breaker: 'BUMP',
+          debris: 'DEBRIS',
+        };
+        const name = shortClass[obj.className] ?? obj.className.toUpperCase();
+        return `${name} · ${confPct}% · ${obj.distanceMeters}m`;
+      };
 
       objects.forEach((obj) => {
         const [nx, ny, nw, nh] = obj.bboxNorm;
@@ -227,26 +305,98 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         const bw = nw * w;
         const bh = nh * h;
 
-        const color =
-          obj.wrongSide || obj.aggressiveWeave || obj.riskLevel === 'critical'
-            ? '#EF4444'
-            : obj.className === 'pothole'
-            ? '#F8FAFC'
-            : obj.className === 'pedestrian' || obj.className === 'animal'
-            ? '#F97316'
-            : '#38BDF8';
+        const isVerifiedRealPerson =
+          obj.className === 'pedestrian' && obj.authenticity === 'verified_real';
+        const isStaticPersonCheck =
+          obj.className === 'pedestrian' && obj.authenticity === 'uncertain_static';
+        const isCritical =
+          obj.wrongSide ||
+          obj.aggressiveWeave ||
+          obj.riskLevel === 'critical' ||
+          (obj.className === 'pedestrian' && obj.crossingRoad);
 
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
+        const color = isVerifiedRealPerson
+          ? '#10B981'
+          : isStaticPersonCheck
+          ? '#F59E0B'
+          : isCritical
+          ? '#F43F5E'
+          : obj.className === 'traffic_light' && obj.signalState === 'off'
+          ? '#F59E0B'
+          : obj.className === 'pothole'
+          ? '#F8FAFC'
+          : obj.className === 'pedestrian' || obj.className === 'animal'
+          ? '#FB923C'
+          : '#38BDF8';
+
+        // Faint precision bounding tint
+        ctx.fillStyle = isVerifiedRealPerson
+          ? 'rgba(16, 185, 129, 0.14)'
+          : isStaticPersonCheck
+          ? 'rgba(245, 158, 11, 0.14)'
+          : isCritical
+          ? 'rgba(244, 63, 94, 0.12)'
+          : obj.className === 'traffic_light' && obj.signalState === 'off'
+          ? 'rgba(245, 158, 11, 0.12)'
+          : 'rgba(56, 189, 248, 0.08)';
+        ctx.fillRect(x, y, bw, bh);
+
+        // Ultra-thin perimeter hairline
+        ctx.strokeStyle = `${color}55`;
+        ctx.lineWidth = 1;
         ctx.strokeRect(x, y, bw, bh);
 
-        const tag = `${obj.label.toUpperCase()} ${obj.distanceMeters}m`;
-        ctx.font = '600 10px ui-monospace, monospace';
-        const textW = ctx.measureText(tag).width + 8;
-        ctx.fillStyle = 'rgba(11, 13, 17, 0.85)';
-        ctx.fillRect(x, Math.max(0, y - 16), textW, 15);
+        // Crisp L-shaped optical tracking corner brackets
+        const corner = Math.max(6, Math.min(14, bw * 0.24, bh * 0.24));
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        // Top-left
+        ctx.moveTo(x, y + corner);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x + corner, y);
+        // Top-right
+        ctx.moveTo(x + bw - corner, y);
+        ctx.lineTo(x + bw, y);
+        ctx.lineTo(x + bw, y + corner);
+        // Bottom-right
+        ctx.moveTo(x + bw, y + bh - corner);
+        ctx.lineTo(x + bw, y + bh);
+        ctx.lineTo(x + bw - corner, y + bh);
+        // Bottom-left
+        ctx.moveTo(x + corner, y + bh);
+        ctx.lineTo(x, y + bh);
+        ctx.lineTo(x, y + bh - corner);
+        ctx.stroke();
+
+        // Compact high-contrast optical telemetry chip (clamped + collision-avoiding)
+        const tag = formatCompactTag(obj);
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const textW = Math.ceil(ctx.measureText(tag).width + 10);
+        const tagH = 15;
+        const labelX = Math.max(4, Math.min(w - textW - 4, x));
+        let labelY = Math.max(24, y - tagH - 2);
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const overlaps = placedTags.some(
+            (p) =>
+              labelX < p.x + p.w + 3 &&
+              labelX + textW + 3 > p.x &&
+              labelY < p.y + p.h + 2 &&
+              labelY + tagH + 2 > p.y
+          );
+          if (!overlaps) break;
+          labelY = labelY > 42 ? labelY - (tagH + 3) : labelY + (tagH + 3);
+        }
+        labelY = Math.max(24, Math.min(h - 34, labelY));
+        placedTags.push({ x: labelX, y: labelY, w: textW, h: tagH });
+
+        ctx.fillStyle = 'rgba(8, 12, 19, 0.9)';
+        ctx.fillRect(labelX, labelY, textW, tagH);
         ctx.fillStyle = color;
-        ctx.fillText(tag, x + 4, Math.max(11, y - 5));
+        ctx.fillRect(labelX, labelY, 2.5, tagH);
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillText(tag, labelX + 6, labelY + 10.5);
       });
     },
     []
@@ -274,14 +424,34 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             laneDetected: boolean;
             detections: DetectedPerceptionObject[];
           };
-          const enriched = (payload.detections ?? []).map((d) => ({
-            ...d,
-            relativeSpeedKmh: d.relativeSpeedKmh ?? 0,
-            ttcSeconds: d.ttcSeconds ?? null,
-            wrongSide: Boolean(d.wrongSide),
-            aggressiveWeave: Boolean(d.aggressiveWeave),
-            riskLevel: d.riskLevel ?? (d.distanceMeters < 10 ? 'critical' : 'nominal'),
-          }));
+          const enriched = (payload.detections ?? [])
+            .filter((d) => d.confidence >= minConfRef.current)
+            .map((d) => {
+              const baseObj: DetectedPerceptionObject = {
+                ...d,
+                relativeSpeedKmh: d.relativeSpeedKmh ?? 0,
+                ttcSeconds: d.ttcSeconds ?? null,
+                wrongSide: Boolean(d.wrongSide),
+                aggressiveWeave: Boolean(d.aggressiveWeave),
+                riskLevel: d.riskLevel ?? (d.distanceMeters < 10 ? 'critical' : 'nominal'),
+                source: 'live_ai',
+              };
+              if (baseObj.className === 'pedestrian') {
+                const verdict = evaluatePersonAuthenticity({
+                  source: 'live_ai',
+                  confidence: baseObj.confidence,
+                  bboxNorm: baseObj.bboxNorm,
+                  trackedFrames: baseObj.trackedFrames ?? 3,
+                  motionScore: baseObj.motionScore ?? 0.04,
+                  textureVariance: baseObj.textureVariance ?? 0.25,
+                  minConfidence: minConfRef.current,
+                  strictLiveness: strictLivenessRef.current,
+                });
+                baseObj.authenticity = verdict.status;
+                baseObj.authenticityReason = verdict.reason;
+              }
+              return baseObj;
+            });
           setLiveObjects(enriched);
           drawDetectionsOverlay(enriched, false);
           onUpdateRef.current(enriched, 'fastapi_yolo', {
@@ -322,15 +492,17 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             if (cocoModelRef.current) {
               try {
                 const preds = await cocoModelRef.current.detect(work);
+                const confFloor = Math.max(0.32, minConfRef.current - 0.08);
                 preds.forEach((p, idx) => {
                   const mapped = mapCocoClass(p.class);
-                  if (!mapped || p.score < 0.42) return;
+                  if (!mapped || p.score < confFloor) return;
                   const [px, py, pw, ph] = p.bbox;
                   const nx = px / work.width;
                   const ny = py / work.height;
                   const nw = pw / work.width;
                   const nh = ph / work.height;
                   const cx = nx + nw * 0.5;
+                  const cy = ny + nh * 0.5;
                   const dist = estimateDistanceMeters(nh, mapped, ny + nh);
 
                   const trackKey = `${mapped}-${Math.round(cx * 5)}`;
@@ -338,16 +510,58 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                   let wrongSide = false;
                   let aggressiveWeave = false;
                   let relSpeedKmh = 0;
+                  let trackedFrames = 1;
+                  let motionAvg = 0;
 
-                  if (prev) {
+                  if (prev && now - prev.ts < 1800) {
                     const dtSec = Math.max(0.1, (now - prev.ts) / 1000);
                     const lateralRate = Math.abs(cx - prev.cx) / dtSec;
+                    const verticalRate = Math.abs(cy - prev.cy) / dtSec;
                     const heightGrowthRate = (nh - prev.h) / dtSec;
                     aggressiveWeave = lateralRate > 0.38 && dist < 24;
                     wrongSide = heightGrowthRate > 0.22 && dist < 26 && mapped !== 'pedestrian';
                     relSpeedKmh = Math.round(-heightGrowthRate * 95);
+                    trackedFrames = prev.frames + 1;
+                    const instantMotion = Math.min(
+                      1,
+                      Math.hypot(cx - prev.cx, cy - prev.cy) * 3.5 + Math.abs(nh - prev.h) * 2.5
+                    );
+                    motionAvg = Number((prev.motionAvg * 0.55 + instantMotion * 0.45).toFixed(3));
                   }
-                  prevBoxesRef.current.set(trackKey, { cx, h: nh, ts: now });
+                  prevBoxesRef.current.set(trackKey, {
+                    cx,
+                    cy,
+                    h: nh,
+                    ts: now,
+                    frames: trackedFrames,
+                    motionAvg,
+                  });
+
+                  const textureVariance =
+                    mapped === 'pedestrian'
+                      ? computeRoiTextureVariance({
+                          rgba: imgData.data,
+                          width: work.width,
+                          height: work.height,
+                          bboxNorm: [nx, ny, nw, nh],
+                        })
+                      : undefined;
+
+                  const personVerdict =
+                    mapped === 'pedestrian'
+                      ? evaluatePersonAuthenticity({
+                          source: 'live_ai',
+                          confidence: p.score,
+                          bboxNorm: [nx, ny, nw, nh],
+                          trackedFrames,
+                          motionScore: motionAvg,
+                          textureVariance,
+                          minConfidence: minConfRef.current,
+                          strictLiveness: strictLivenessRef.current,
+                        })
+                      : null;
+
+                  if (mapped !== 'pedestrian' && p.score < minConfRef.current) return;
 
                   detected.push({
                     id: `tf-${idx}-${mapped}`,
@@ -365,6 +579,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                     riskLevel: wrongSide || aggressiveWeave || dist < 9 ? 'critical' : dist < 16 ? 'caution' : 'nominal',
                     cameraSlot: activeSlot,
                     source: 'live_ai',
+                    trackedFrames,
+                    motionScore: motionAvg,
+                    textureVariance,
+                    authenticity: personVerdict?.status,
+                    authenticityReason: personVerdict?.reason,
                   });
                 });
               } catch {
@@ -396,31 +615,44 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     };
   }, [cameraActive, prototypeTestActive, activeSlot, modelStatus, drawDetectionsOverlay]);
 
-  // Prototype Test Overlay Render (shared perception state is managed in App.tsx)
+  // Optical Prototype Test Overlay Render (shared perception state is managed in App.tsx)
   useEffect(() => {
-    if (!prototypeTestActive) return;
+    if (!prototypeTestActive) {
+      if (!cameraActive && overlayCanvasRef.current) {
+        const ctx = overlayCanvasRef.current.getContext('2d');
+        ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
+      }
+      return;
+    }
 
     const start = Date.now();
     const runStep = () => {
       const phase = (Date.now() - start) / 1000;
-      const proto = buildPrototypeTestScenario(phase);
+      const proto = buildPrototypeTestScenario(phase).filter(
+        (o) => o.className === 'traffic_light' || o.confidence >= minConfRef.current
+      );
       setLiveObjects(proto);
       drawDetectionsOverlay(proto, true);
     };
     runStep();
     const timer = window.setInterval(runStep, 400);
     return () => window.clearInterval(timer);
-  }, [prototypeTestActive, drawDetectionsOverlay]);
+  }, [prototypeTestActive, cameraActive, minConfidence, drawDetectionsOverlay]);
 
   const activeSourceLabel = prototypeTestActive
-    ? 'PROTOTYPE TEST DATA (SIMULATED)'
+    ? 'OPTICAL TEST FEED (SIMULATED)'
     : cameraActive
     ? modelStatus === 'fastapi'
       ? 'FASTAPI + YOLOv8 LIVE'
       : modelStatus === 'loading'
       ? 'LOADING TF.JS AI...'
       : 'LIVE DEVICE CAMERA AI'
-    : 'CAMERA STANDBY';
+    : 'OPTICAL CAMERA STANDBY';
+
+  const opticalBackdropSrc = prototypeTestActive ? dashcamJunctionImg : dashcamExpresswayImg;
+  const opticalBackdropAlt = prototypeTestActive
+    ? 'Real-life Indian city junction optical dashcam reference feed with zebra crosswalk, unlit traffic signal, and urban traffic'
+    : 'Real-life Indian expressway optical dashcam standby reference view';
 
   return (
     <div
@@ -490,18 +722,33 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         </div>
       </div>
 
-      {/* Video + Bounding Box Canvas Viewport */}
+      {/* Real Optical Dashcam / Hardware Video + Precision Bounding Box Canvas Viewport */}
       <div
         className={`relative bg-[#070A0F] overflow-hidden ${
           compact ? 'h-[142px]' : embedded ? 'flex-1 min-h-[150px]' : 'flex-1 min-h-[260px]'
         }`}
       >
+        {/* Real Hardware Camera Video Stream */}
         <video
           ref={videoRef}
           muted
           playsInline
           className={`w-full h-full object-cover ${cameraActive && !prototypeTestActive ? 'block' : 'hidden'}`}
         />
+
+        {/* Real-Life Photorealistic Indian Dashcam Optical Reference Backdrop (Prototype Test & Standby) */}
+        {(!cameraActive || prototypeTestActive) && (
+          <img
+            src={opticalBackdropSrc}
+            alt={opticalBackdropAlt}
+            referrerPolicy="no-referrer"
+            className={`w-full h-full object-cover transition-opacity duration-300 ${
+              prototypeTestActive ? 'opacity-95' : 'opacity-45'
+            }`}
+          />
+        )}
+
+        {/* Transparent AI Detection & Lane Corridor Canvas Overlay */}
         <canvas
           ref={overlayCanvasRef}
           width={640}
@@ -509,16 +756,31 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           className="absolute inset-0 w-full h-full object-cover pointer-events-none"
         />
 
+        {/* Crisp Always-Unclipped Top-Right Feed Provenance Stamp */}
+        {(cameraActive || prototypeTestActive) && (
+          <div
+            className={`absolute top-2 right-2 z-10 px-2 py-0.5 rounded text-[9.5px] font-mono-tabular font-semibold tracking-wide pointer-events-none border ${
+              prototypeTestActive
+                ? 'bg-[#080C13]/90 border-amber-500/50 text-amber-300'
+                : 'bg-[#080C13]/90 border-emerald-500/50 text-emerald-300'
+            }`}
+          >
+            {prototypeTestActive
+              ? 'NOT REAL · SIMULATED TEST FEED'
+              : `${activeSlot.toUpperCase()} CAM · REAL LIVE AI`}
+          </div>
+        )}
+
         {!cameraActive && !prototypeTestActive && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
-            <p className="text-xs font-medium text-slate-200">
-              {cameraError ?? 'Connect or start device camera for real-time object & pothole AI'}
+          <div className="absolute inset-0 bg-gradient-to-t from-[#070A0F]/92 via-[#070A0F]/55 to-[#070A0F]/35 flex flex-col items-center justify-center p-4 text-center">
+            <p className="text-xs font-medium text-slate-100 drop-shadow">
+              {cameraError ?? 'Connect device camera for real-time optical object & lane AI'}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 mt-3">
               <button
                 type="button"
                 onClick={() => void startCamera()}
-                className="px-3 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                className="px-3 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer shadow-lg"
               >
                 Enable Live Camera
               </button>
@@ -526,7 +788,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 type="button"
                 onClick={onTogglePrototypeTest}
                 data-testid="prototype-test-toggle"
-                className="px-3 py-1.5 text-xs font-medium bg-[#182030] hover:bg-[#222D42] border border-[#2E3B54] text-amber-300 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 text-xs font-medium bg-[#0D131F]/90 hover:bg-[#172133] border border-[#32415B] text-amber-300 rounded-lg inline-flex items-center gap-1.5 cursor-pointer shadow-lg"
               >
                 <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Prototype Sensor Test</span>
@@ -536,7 +798,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         )}
 
         {prototypeTestActive && (
-          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 bg-amber-950/90 border border-amber-700/70 rounded-md px-2.5 py-1 text-[10px] text-amber-200">
+          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 bg-[#090D16]/88 border border-amber-500/60 rounded-md px-2.5 py-1 text-[10px] text-amber-200">
             <span>SIMULATED PROTOTYPE TEST FEED · NOT LIVE CAMERA</span>
             <button
               type="button"

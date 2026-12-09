@@ -6,9 +6,11 @@ import { DriveCockpitSidebar } from './components/DriveCockpitSidebar';
 import { GeocodeSync } from './components/GeocodeSync';
 import { LiveCameraFeed } from './components/LiveCameraFeed';
 import { RealIndiaMap } from './components/RealIndiaMap';
+import { RealityVerificationBar } from './components/RealityVerificationBar';
 import { RealityView3D } from './components/RealityView3D';
 import { useLiveGps } from './hooks/useLiveGps';
 import {
+  AccelerationTelemetry,
   CameraSlot,
   CockpitLayoutMode,
   CockpitViewTab,
@@ -20,19 +22,28 @@ import {
   LaneChangeDirection,
   LatLngLiteral,
   LiveRoadContext,
+  NearbyMapBuilding,
+  PassByTrackerState,
   PersonalizedPreferences,
   RealPlace,
   RouteSummary,
+  TrafficSignalState,
   TripLogEntry,
   TripWaypoint,
   VisionEngineSource,
   WeatherCondition,
 } from './types/trip';
-import { computeLiveNavigationProgress } from './utils/navigationEngine';
+import {
+  computeLiveNavigationProgress,
+  createInitialPassByState,
+  sampleRoutePointAtDistance,
+  updateRoadAndBuildingPassTracker,
+} from './utils/navigationEngine';
 import {
   buildPrototypeTestScenario,
   evaluateLaneChangeAssist,
   evaluatePerceptionSafety,
+  summarizeRealityVerification,
 } from './utils/perceptionEngine';
 import {
   classifyTrafficDensity,
@@ -44,6 +55,7 @@ import {
 import {
   calculateAdvisorySpeed,
   checkWaypointArrival,
+  computeAccelerationTelemetry,
   computeBearingDegrees,
   createDefaultPreferences,
   deriveGearState,
@@ -54,6 +66,20 @@ import {
 import { playFsdChime } from './utils/soundFx';
 
 const PREFS_STORAGE_KEY = 'indiadrive_ai_prefs_v1';
+
+// Authentic real-world Bengaluru city corridor for 1-click live road & building pass-by review
+const DEMO_INDIAN_ORIGIN: RealPlace = {
+  placeId: 'demo-mg-road-blr',
+  name: 'MG Road Metro Station',
+  address: 'Mahatma Gandhi Road, Ashok Nagar, Bengaluru, Karnataka',
+  location: { lat: 12.9756, lng: 77.6066 },
+};
+const DEMO_INDIAN_DEST: RealPlace = {
+  placeId: 'demo-indiranagar-100ft-blr',
+  name: 'Indiranagar 100 Feet Road',
+  address: '100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru, Karnataka',
+  location: { lat: 12.9784, lng: 77.6408 },
+};
 
 function formatClock(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -130,6 +156,7 @@ export default function App() {
     source: 'unavailable',
     updatedAt: null,
   });
+  const [nearbyBuildings, setNearbyBuildings] = useState<NearbyMapBuilding[]>([]);
 
   useEffect(() => {
     const onOnline = () => setNetworkOnline(true);
@@ -143,6 +170,7 @@ export default function App() {
   }, []);
 
   const [prototypeTestActive, setPrototypeTestActive] = useState(false);
+  const [testSignalOverride, setTestSignalOverride] = useState<TrafficSignalState | undefined>(undefined);
   const [showCamPip, setShowCamPip] = useState(false);
   const [laneChangeRequest, setLaneChangeRequest] = useState<LaneChangeDirection>(null);
   const [visionSource, setVisionSource] = useState<VisionEngineSource>('standby');
@@ -152,6 +180,93 @@ export default function App() {
     leftOffset: 1.75,
     rightOffset: 1.75,
   });
+
+  // Adjustable main-screen pane split percentages & Real-vs-Not person verification settings
+  const [cameraSplitPct, setCameraSplitPct] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('indiadrive_cam_split_v1');
+      if (saved) {
+        const n = Number(saved);
+        if (Number.isFinite(n) && n >= 24 && n <= 62) return n;
+      }
+    } catch {
+      // ignore
+    }
+    return 38;
+  });
+  const [leftPaneSplitPct, setLeftPaneSplitPct] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('indiadrive_left_split_v1');
+      if (saved) {
+        const n = Number(saved);
+        if (Number.isFinite(n) && n >= 30 && n <= 70) return n;
+      }
+    } catch {
+      // ignore
+    }
+    return 46;
+  });
+  const [minConfidence, setMinConfidence] = useState<number>(0.45);
+  const [strictLiveness, setStrictLiveness] = useState<boolean>(true);
+  const [adjustBarExpanded, setAdjustBarExpanded] = useState<boolean>(false);
+
+  const mainWorkspaceRef = useRef<HTMLElement | null>(null);
+  const realitySectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('indiadrive_cam_split_v1', String(cameraSplitPct));
+      localStorage.setItem('indiadrive_left_split_v1', String(leftPaneSplitPct));
+    } catch {
+      // ignore
+    }
+  }, [cameraSplitPct, leftPaneSplitPct]);
+
+  const startVerticalDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const section = realitySectionRef.current;
+    if (!section) return;
+    const rect = section.getBoundingClientRect();
+    const onMove = (ev: PointerEvent) => {
+      const relY = ev.clientY - rect.top - 72; // account for compact headers
+      const avail = Math.max(240, rect.height - 72);
+      const pct = Math.round(Math.max(24, Math.min(62, (relY / avail) * 100)));
+      setCameraSplitPct(pct);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, []);
+
+  const startHorizontalDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const container = mainWorkspaceRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const sidebarWidth = window.innerWidth >= 1280 ? 395 : 355;
+    const availW = Math.max(400, rect.width - sidebarWidth);
+    const onMove = (ev: PointerEvent) => {
+      const relX = ev.clientX - rect.left;
+      const pct = Math.round(Math.max(30, Math.min(70, (relX / availW) * 100)));
+      setLeftPaneSplitPct(pct);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, []);
+
+  const handleResetMainLayout = useCallback(() => {
+    setCameraSplitPct(38);
+    setLeftPaneSplitPct(46);
+    setMinConfidence(0.45);
+    setStrictLiveness(true);
+  }, []);
 
   // Explicitly tagged PROTOTYPE TEST loop (works across all cockpit layouts even when PIP is collapsed)
   useEffect(() => {
@@ -164,14 +279,14 @@ export default function App() {
     const start = Date.now();
     const runStep = () => {
       const phase = (Date.now() - start) / 1000;
-      setDetectedObjects(buildPrototypeTestScenario(phase));
+      setDetectedObjects(buildPrototypeTestScenario(phase, testSignalOverride));
       setVisionSource('prototype_test');
       setLaneMeta({ laneDetected: true, leftOffset: 1.65, rightOffset: 1.65 });
     };
     runStep();
     const timer = window.setInterval(runStep, 400);
     return () => window.clearInterval(timer);
-  }, [prototypeTestActive]);
+  }, [prototypeTestActive, testSignalOverride]);
 
   const [tripLogs, setTripLogs] = useState<TripLogEntry[]>([
     {
@@ -244,7 +359,17 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [drivingState, activeReading?.speedKmh]);
 
-  // Step along real Google Routes API polyline when Route Preview is active
+  const previewSpeedRef = useRef(18);
+  const previewDistanceRef = useRef(0);
+  const autoStartDemoDriveRef = useRef(false);
+  const hazardYieldRef = useRef(false);
+  const [passByState, setPassByState] = useState<PassByTrackerState>(() =>
+    createInitialPassByState()
+  );
+  const lastLoggedRoadRef = useRef<string | null>(null);
+  const lastLoggedBuildingRef = useRef<string | null>(null);
+
+  // Smooth constant-velocity driving along real Google Routes API polyline (passes real roads & buildings smoothly)
   useEffect(() => {
     if (
       !previewDriving ||
@@ -254,28 +379,49 @@ export default function App() {
     ) {
       return;
     }
+    const tickMs = 300;
     const timer = window.setInterval(() => {
       const path = routeSummary.path;
-      const idx = previewIndexRef.current;
-      if (idx >= path.length - 1) {
-        setPreviewDriving(false);
-        return;
+      const dist = previewDistanceRef.current;
+
+      // Realistic Indian urban road dynamics: accelerate smoothly, cruise ~42 km/h, yield-brake for hazards
+      const cycleSec = (dist / 12) % 24;
+      let targetSpeed = 44;
+      if (hazardYieldRef.current) {
+        targetSpeed = 12;
+      } else if (cycleSec < 4) {
+        targetSpeed = 24 + cycleSec * 5;
+      } else if (cycleSec < 16) {
+        targetSpeed = 44;
+      } else if (cycleSec < 20) {
+        targetSpeed = 30;
+      } else {
+        targetSpeed = 38;
       }
-      const nextIdx = Math.min(path.length - 1, idx + 1);
-      const currPt = path[idx];
-      const nextPt = path[nextIdx];
-      previewIndexRef.current = nextIdx;
+      const curSpd = previewSpeedRef.current;
+      const delta = Math.max(-5, Math.min(5, targetSpeed - curSpd));
+      const nextSpeed = Math.max(10, Math.round(curSpd + delta));
+      previewSpeedRef.current = nextSpeed;
+
+      const stepMeters = (nextSpeed / 3.6) * (tickMs / 1000) * 1.45;
+      const nextDist = dist + stepMeters;
+      previewDistanceRef.current = nextDist;
+
+      const sampled = sampleRoutePointAtDistance(path, nextDist);
+      if (sampled.reachedEnd) {
+        setPreviewDriving(false);
+      }
 
       setPreviewReading({
-        lat: nextPt.lat,
-        lng: nextPt.lng,
-        speedKmh: 38,
-        headingDeg: computeBearingDegrees(currPt, nextPt),
+        lat: sampled.position.lat,
+        lng: sampled.position.lng,
+        speedKmh: sampled.reachedEnd ? 0 : nextSpeed,
+        headingDeg: sampled.headingDeg,
         accuracyMeters: 5,
         timestamp: Date.now(),
         source: 'preview',
       });
-    }, 700);
+    }, tickMs);
 
     return () => window.clearInterval(timer);
   }, [previewDriving, drivingState, routeSummary]);
@@ -356,28 +502,47 @@ export default function App() {
     [activeReading?.speedKmh, weather, preferences.driveProfile]
   );
 
+  const visibleObjects = useMemo(
+    () =>
+      detectedObjects.filter(
+        (o) => o.className === 'traffic_light' || o.confidence >= minConfidence
+      ),
+    [detectedObjects, minConfidence]
+  );
+
+  const realityVerificationSummary = useMemo(
+    () =>
+      summarizeRealityVerification({
+        visionSource,
+        objects: detectedObjects,
+        minConfidence,
+        strictLiveness,
+      }),
+    [visionSource, detectedObjects, minConfidence, strictLiveness]
+  );
+
   const roadConditionSummary = useMemo(
     () =>
       evaluatePerceptionSafety({
-        objects: detectedObjects,
+        objects: visibleObjects,
         egoSpeedKmh: activeReading?.speedKmh ?? 0,
         weather,
         laneDetected: laneMeta.laneDetected,
         leftLaneOffsetMeters: laneMeta.leftOffset,
         rightLaneOffsetMeters: laneMeta.rightOffset,
       }),
-    [detectedObjects, activeReading?.speedKmh, weather, laneMeta]
+    [visibleObjects, activeReading?.speedKmh, weather, laneMeta]
   );
 
   const laneChangeAdvisory = useMemo(
     () =>
       evaluateLaneChangeAssist({
         requestedDirection: laneChangeRequest,
-        objects: detectedObjects,
+        objects: visibleObjects,
         weather,
         egoSpeedKmh: activeReading?.speedKmh ?? 0,
       }),
-    [laneChangeRequest, detectedObjects, weather, activeReading?.speedKmh]
+    [laneChangeRequest, visibleObjects, weather, activeReading?.speedKmh]
   );
 
   const activeCorridorKey = useMemo(() => {
@@ -442,6 +607,64 @@ export default function App() {
     [activeVehiclePos, activeReading?.headingDeg, routeSummary]
   );
 
+  // Track active road, passed roads, passing buildings, and passed buildings in real time
+  useEffect(() => {
+    const activeRoadName =
+      liveRoadContext.roadName ?? navigationProgress.currentRoadFromRoute ?? null;
+    if (!activeVehiclePos && !activeRoadName) return;
+
+    setPassByState((prev) =>
+      updateRoadAndBuildingPassTracker(prev, {
+        vehiclePos: activeVehiclePos,
+        headingDeg: activeReading?.headingDeg,
+        activeRoadName,
+        neighborhood: liveRoadContext.neighborhood,
+        city: liveRoadContext.city,
+        nearbyBuildings,
+      })
+    );
+  }, [
+    activeVehiclePos?.lat,
+    activeVehiclePos?.lng,
+    activeReading?.headingDeg,
+    liveRoadContext.roadName,
+    liveRoadContext.neighborhood,
+    liveRoadContext.city,
+    navigationProgress.currentRoadFromRoute,
+    nearbyBuildings,
+  ]);
+
+  // Log newly passed roads and newly passed buildings into the Trip Log
+  useEffect(() => {
+    if (
+      passByState.justPassedRoad &&
+      passByState.justPassedRoad.id !== lastLoggedRoadRef.current
+    ) {
+      lastLoggedRoadRef.current = passByState.justPassedRoad.id;
+      pushLog(
+        'route',
+        'info',
+        `Passed road: ${passByState.justPassedRoad.roadName}${
+          passByState.currentRoadName ? ` → Entered ${passByState.currentRoadName}` : ''
+        }`
+      );
+    }
+  }, [passByState.justPassedRoad, passByState.currentRoadName, pushLog]);
+
+  useEffect(() => {
+    if (
+      passByState.justPassedBuilding &&
+      passByState.justPassedBuilding.placeId !== lastLoggedBuildingRef.current
+    ) {
+      lastLoggedBuildingRef.current = passByState.justPassedBuilding.placeId;
+      pushLog(
+        'route',
+        'active',
+        `Passed building: ${passByState.justPassedBuilding.name} (${passByState.justPassedBuilding.categoryLabel}, ${passByState.justPassedBuilding.side.toUpperCase()})`
+      );
+    }
+  }, [passByState.justPassedBuilding, pushLog]);
+
   const lastLearnedRouteKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (
@@ -467,6 +690,37 @@ export default function App() {
   }, [activeCorridorKey, routeSummary]);
 
   const gear = deriveGearState(drivingState);
+
+  const hazardBrakingActive =
+    roadConditionSummary.pedestrianCrossingActive ||
+    !roadConditionSummary.safeDistanceOk ||
+    roadConditionSummary.signalState === 'red';
+  hazardYieldRef.current = hazardBrakingActive;
+
+  const prevSpeedSampleRef = useRef<{ speedKmh: number; ts: number }>({
+    speedKmh: 0,
+    ts: Date.now(),
+  });
+  const [acceleration, setAcceleration] = useState<AccelerationTelemetry>({
+    state: 'idle',
+    mps2: 0,
+    label: 'Standby',
+  });
+
+  useEffect(() => {
+    const currentSpeed = activeReading?.speedKmh ?? 0;
+    const now = activeReading?.timestamp ?? Date.now();
+    const dtSec = Math.max(0.25, (now - prevSpeedSampleRef.current.ts) / 1000);
+    const nextAccel = computeAccelerationTelemetry({
+      prevSpeedKmh: prevSpeedSampleRef.current.speedKmh,
+      currentSpeedKmh: currentSpeed,
+      dtSec,
+      drivingState,
+      hazardBraking: hazardBrakingActive,
+    });
+    prevSpeedSampleRef.current = { speedKmh: currentSpeed, ts: now };
+    setAcceleration(nextAccel);
+  }, [activeReading?.speedKmh, activeReading?.timestamp, drivingState, hazardBrakingActive]);
 
   const handleDetectionsUpdate = useCallback(
     (
@@ -578,6 +832,9 @@ export default function App() {
     setPreviewDriving(false);
     setPreviewReading(null);
     previewIndexRef.current = 0;
+    previewDistanceRef.current = 0;
+    autoStartDemoDriveRef.current = false;
+    setPassByState(createInitialPassByState());
     if (drivingState === 'arrived') {
       setDrivingState('standby');
       setHoldLocked(false);
@@ -585,11 +842,38 @@ export default function App() {
     pushLog('route', 'info', 'Route cleared');
   }, [drivingState, pushLog]);
 
+  const startDriveOnSummary = useCallback(
+    (summary: RouteSummary) => {
+      if (summary.path.length < 2) return;
+      previewIndexRef.current = 0;
+      previewDistanceRef.current = 0;
+      previewSpeedRef.current = 20;
+      const first = summary.path[0];
+      const second = summary.path[1];
+      setHoldLocked(false);
+      setWaitElapsedSec(0);
+      setPreviewReading({
+        lat: first.lat,
+        lng: first.lng,
+        speedKmh: 20,
+        headingDeg: computeBearingDegrees(first, second),
+        accuracyMeters: 5,
+        timestamp: Date.now(),
+        source: 'preview',
+      });
+      setPreviewDriving(true);
+      setFollowVehicle(true);
+      pushLog('driving', 'active', 'Started simulated road drive preview along Google route');
+    },
+    [pushLog]
+  );
+
   const handleRouteComputed = useCallback(
     (summary: RouteSummary | null, errorMsg: string | null) => {
       setRouteSummary(summary);
       setRouteError(errorMsg);
       previewIndexRef.current = 0;
+      previewDistanceRef.current = 0;
       if (summary) {
         pushLog(
           'route',
@@ -599,9 +883,15 @@ export default function App() {
             Math.round(summary.durationMillis / 60000)
           )} min`
         );
+        if (autoStartDemoDriveRef.current && summary.path.length >= 2) {
+          autoStartDemoDriveRef.current = false;
+          startDriveOnSummary(summary);
+        }
+      } else {
+        autoStartDemoDriveRef.current = false;
       }
     },
-    [pushLog]
+    [pushLog, startDriveOnSummary]
   );
 
   const handleTogglePreviewDriving = useCallback(() => {
@@ -613,23 +903,42 @@ export default function App() {
       return;
     }
     if (!routeSummary || routeSummary.path.length < 2) return;
-    previewIndexRef.current = 0;
-    const first = routeSummary.path[0];
-    const second = routeSummary.path[1];
-    setHoldLocked(false);
-    setWaitElapsedSec(0);
-    setPreviewReading({
-      lat: first.lat,
-      lng: first.lng,
-      speedKmh: 38,
-      headingDeg: computeBearingDegrees(first, second),
-      accuracyMeters: 5,
-      timestamp: Date.now(),
-      source: 'preview',
-    });
-    setPreviewDriving(true);
+    startDriveOnSummary(routeSummary);
+  }, [previewDriving, routeSummary, pushLog, startDriveOnSummary]);
+
+  const handleQuickDriveIndianRoad = useCallback(() => {
+    if (previewDriving) {
+      setPreviewDriving(false);
+      setPreviewReading(null);
+      setDrivingState('standby');
+      autoStartDemoDriveRef.current = false;
+      pushLog('gps', 'info', 'Road drive preview stopped');
+      return;
+    }
+    if (routeSummary && routeSummary.path.length >= 2) {
+      startDriveOnSummary(routeSummary);
+      return;
+    }
+    // Load genuine MG Road -> Indiranagar 100 Feet Road Bengaluru corridor and auto-drive once Google Routes computes
+    autoStartDemoDriveRef.current = true;
+    setPassByState(createInitialPassByState());
+    setManualOrigin(DEMO_INDIAN_ORIGIN);
+    setWaypoints([
+      {
+        ...DEMO_INDIAN_DEST,
+        uid: `dest-demo-${Date.now()}`,
+        kind: 'destination',
+        completed: false,
+        waitDurationSec: 0,
+      },
+    ]);
     setFollowVehicle(true);
-  }, [previewDriving, routeSummary, pushLog]);
+    pushLog(
+      'route',
+      'active',
+      'Loading real Indian road corridor: MG Road → Indiranagar 100 Feet Road, Bengaluru'
+    );
+  }, [previewDriving, routeSummary, startDriveOnSummary, pushLog]);
 
   const showRealityPanel =
     layoutMode === 'split' || layoutMode === 'reality' || layoutMode === 'parking';
@@ -666,6 +975,8 @@ export default function App() {
 
       <CockpitTopBar
         gear={gear}
+        drivingState={drivingState}
+        acceleration={acceleration}
         weather={weather}
         soundEnabled={soundEnabled}
         layoutMode={layoutMode}
@@ -701,215 +1012,309 @@ export default function App() {
             position={activeVehiclePos}
             online={networkOnline}
             onChange={setLiveRoadContext}
+            onNearbyBuildingsChange={setNearbyBuildings}
           />
-          <main className="flex-1 min-h-0 flex relative overflow-hidden">
-            {/* Desktop Split / Reality 3D + Live Camera AI / Parking Assist Viewport */}
-            <section
-              aria-label="Tesla FSD 3D Reality View"
-              className={`${
-                mobilePane === 'reality'
-                  ? 'flex w-full lg:w-auto'
-                  : 'hidden'
-              } ${
-                showRealityPanel
-                  ? layoutMode === 'split'
-                    ? 'lg:flex lg:w-[44%] xl:w-[46%] border-r border-[#1E2430]'
-                    : 'lg:flex lg:flex-1'
-                  : 'lg:hidden'
-              } min-w-0 h-full relative flex-col bg-[#0B0D11]`}
-            >
-              {/* Central Fusion View Switcher (Dual Camera + 3D / 3D Reality / Camera AI) */}
-              {!layoutMode.includes('parking') && (
-                <div className="px-3 py-1.5 border-b border-[#1A202C] bg-[#0D1017] flex items-center justify-between gap-2 shrink-0">
-                  <span className="text-[11px] font-medium text-slate-300 truncate">
-                    {centralRealityMode === 'dual'
-                      ? 'Dual Live Camera AI + 3D Reality'
-                      : centralRealityMode === '3d'
-                      ? '3D Photorealistic Reality View'
-                      : 'Live Camera AI Perception'}
-                  </span>
-                  <div className="flex items-center gap-1 bg-[#141923] border border-[#232B3B] p-0.5 rounded-lg shrink-0">
-                    {(
-                      [
-                        { id: 'dual', label: 'Dual 3D + Cam' },
-                        { id: '3d', label: '3D Only' },
-                        { id: 'camera', label: 'Cam AI' },
-                      ] as const
-                    ).map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setCentralRealityMode(m.id)}
-                        aria-pressed={centralRealityMode === m.id}
-                        className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                          centralRealityMode === m.id
-                            ? 'bg-[#2563EB] text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Top Live Camera AI Footage + Detection Bounding Boxes (in Dual or Cam AI mode) */}
-              {!showCameraFull &&
-                mobilePane !== 'camera' &&
-                layoutMode !== 'parking' &&
-                (centralRealityMode === 'dual' || centralRealityMode === 'camera') && (
-                  <div
-                    className={`min-h-0 p-2 pb-1 bg-[#0B0D11] ${
-                      centralRealityMode === 'camera' ? 'flex-1' : 'h-[36%] min-h-[185px] shrink-0'
-                    }`}
-                  >
-                    <LiveCameraFeed
-                      embedded={centralRealityMode === 'dual'}
-                      activeSlot={cameraSlot}
-                      autoStartSignal={drivingState === 'driving_active'}
-                      prototypeTestActive={prototypeTestActive}
-                      onSelectSlot={setCameraSlot}
-                      onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                      onModelStatusChange={setAiModelStatus}
-                      onDetectionsUpdate={handleDetectionsUpdate}
-                    />
+          <main ref={mainWorkspaceRef} className="flex-1 min-h-0 flex relative overflow-hidden">
+            {/* Adjustable Main Content Flex Container (Reality/Cam + Map on Desktop) */}
+            <div className="flex-1 min-w-0 h-full flex relative overflow-hidden">
+              {/* Desktop Split / Reality 3D + Live Camera AI / Parking Assist Viewport */}
+              <section
+                ref={realitySectionRef}
+                aria-label="Tesla FSD 3D Reality View"
+                style={
+                  showRealityPanel && layoutMode === 'split'
+                    ? { flexBasis: `${leftPaneSplitPct}%` }
+                    : undefined
+                }
+                className={`${
+                  mobilePane === 'reality' ? 'flex w-full lg:w-auto' : 'hidden'
+                } ${
+                  showRealityPanel
+                    ? layoutMode === 'split'
+                      ? 'lg:flex lg:shrink-0 lg:grow-0'
+                      : 'lg:flex lg:flex-1'
+                    : 'lg:hidden'
+                } min-w-0 h-full relative flex-col bg-[#0B0D11]`}
+              >
+                {/* Central Fusion View Switcher (Dual Camera + 3D / 3D Reality / Camera AI) */}
+                {!layoutMode.includes('parking') && (
+                  <div className="px-3 py-1.5 border-b border-[#1A202C] bg-[#0D1017] flex items-center justify-between gap-2 shrink-0">
+                    <span className="text-[11px] font-medium text-slate-300 truncate">
+                      {centralRealityMode === 'dual'
+                        ? 'Dual Live Camera AI + 3D Reality'
+                        : centralRealityMode === '3d'
+                        ? '3D Spatial Perception View'
+                        : 'Live Optical Camera AI'}
+                    </span>
+                    <div className="flex items-center gap-1 bg-[#141923] border border-[#232B3B] p-0.5 rounded-lg shrink-0">
+                      {(
+                        [
+                          { id: 'dual', label: 'Dual 3D + Cam' },
+                          { id: '3d', label: '3D Only' },
+                          { id: 'camera', label: 'Cam AI' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setCentralRealityMode(m.id)}
+                          aria-pressed={centralRealityMode === m.id}
+                          className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                            centralRealityMode === m.id
+                              ? 'bg-[#2563EB] text-white'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
-              {/* Bottom / Full Photorealistic 3D Reality View */}
-              {(centralRealityMode !== 'camera' || layoutMode === 'parking') && (
-                <div className="relative flex-1 min-h-0">
-                  <RealityView3D
-                    drivingState={drivingState}
-                    speedKmh={activeReading?.speedKmh ?? 0}
-                    advisoryMaxKmh={speedAdvisory.advisoryMaxKmh}
-                    weather={weather}
-                    objects={detectedObjects}
-                    visionSource={visionSource}
-                    routeSummary={routeSummary}
-                    laneChangeAdvisory={laneChangeAdvisory}
-                    trafficDensity={trafficDensity}
-                    parkingMode={layoutMode === 'parking'}
-                    cameraViewMode={realityCamAngle}
-                    blindSpotLeftBlocked={roadConditionSummary.blindSpotLeftBlocked}
-                    blindSpotRightBlocked={roadConditionSummary.blindSpotRightBlocked}
-                    onSelectCameraAngle={setRealityCamAngle}
-                    onRequestLaneChange={(dir) => {
-                      setLaneChangeRequest(dir);
-                      if (dir) {
-                        const check = evaluateLaneChangeAssist({
-                          requestedDirection: dir,
-                          objects: detectedObjects,
-                          weather,
-                          egoSpeedKmh: activeReading?.speedKmh ?? 0,
-                        });
-                        playFsdChime(check.effectiveShiftLane === 0 ? 'alert' : 'engage', soundEnabled);
-                        pushLog(
-                          'perception',
-                          check.effectiveShiftLane === 0 ? 'warning' : 'active',
-                          check.headline
-                        );
-                      }
-                    }}
+                {/* Real-vs-Not Feed & People Authenticity Bar + Adjustable Main Screen Controls */}
+                {!layoutMode.includes('parking') && (
+                  <RealityVerificationBar
+                    summary={realityVerificationSummary}
+                    expanded={adjustBarExpanded}
+                    onToggleExpanded={() => setAdjustBarExpanded((v) => !v)}
+                    showDualSplitControl={centralRealityMode === 'dual'}
+                    showMapSplitControl={layoutMode === 'split'}
+                    cameraSplitPct={cameraSplitPct}
+                    leftPaneSplitPct={leftPaneSplitPct}
+                    minConfidence={minConfidence}
+                    strictLiveness={strictLiveness}
+                    onChangeCameraSplit={setCameraSplitPct}
+                    onChangeLeftPaneSplit={setLeftPaneSplitPct}
+                    onChangeMinConfidence={setMinConfidence}
+                    onToggleStrictLiveness={() => setStrictLiveness((s) => !s)}
+                    onResetLayout={handleResetMainLayout}
                   />
+                )}
 
-                  {/* Collapsible Camera AI PIP when 3D-Only is selected */}
-                  {!showCameraFull && mobilePane !== 'camera' && centralRealityMode === '3d' && (
-                    <div className="hidden md:block absolute bottom-3 right-3 z-20">
-                      {showCamPip ? (
-                        <div className="relative">
-                          <button
-                            type="button"
-                            onClick={() => setShowCamPip(false)}
-                            aria-label="Collapse camera preview"
-                            className="absolute -top-2 -right-2 z-30 w-6 h-6 rounded-full bg-[#182030] border border-[#2E3B54] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                          <LiveCameraFeed
-                            compact
-                            activeSlot={cameraSlot}
-                            autoStartSignal={drivingState === 'driving_active'}
-                            prototypeTestActive={prototypeTestActive}
-                            onSelectSlot={setCameraSlot}
-                            onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                            onModelStatusChange={setAiModelStatus}
-                            onDetectionsUpdate={handleDetectionsUpdate}
-                          />
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setShowCamPip(true)}
-                          className="px-3 py-1.5 bg-[#0D1119]/92 hover:bg-[#151C29] border border-[#263044] text-xs font-medium text-slate-200 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Camera className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
-                          <span>
-                            {visionSource === 'prototype_test'
-                              ? 'Camera PIP · Test'
-                              : visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo'
-                              ? 'Camera PIP · Live'
-                              : 'Open Camera PIP'}
-                          </span>
-                        </button>
-                      )}
+                {/* Top Live Camera AI Footage + Detection Bounding Boxes (in Dual or Cam AI mode) */}
+                {!showCameraFull &&
+                  mobilePane !== 'camera' &&
+                  layoutMode !== 'parking' &&
+                  (centralRealityMode === 'dual' || centralRealityMode === 'camera') && (
+                    <div
+                      style={
+                        centralRealityMode === 'dual'
+                          ? { height: `${cameraSplitPct}%` }
+                          : undefined
+                      }
+                      className={`min-h-0 p-2 pb-1 bg-[#0B0D11] ${
+                        centralRealityMode === 'camera' ? 'flex-1' : 'min-h-[140px] shrink-0'
+                      }`}
+                    >
+                      <LiveCameraFeed
+                        embedded={centralRealityMode === 'dual'}
+                        activeSlot={cameraSlot}
+                        autoStartSignal={drivingState === 'driving_active'}
+                        prototypeTestActive={prototypeTestActive}
+                        minConfidence={minConfidence}
+                        strictLiveness={strictLiveness}
+                        onSelectSlot={setCameraSlot}
+                        onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
+                        onModelStatusChange={setAiModelStatus}
+                        onDetectionsUpdate={handleDetectionsUpdate}
+                      />
                     </div>
                   )}
+
+                {/* Draggable Vertical Resize Divider between Camera AI and 3D Reality */}
+                {!showCameraFull &&
+                  mobilePane !== 'camera' &&
+                  layoutMode !== 'parking' &&
+                  centralRealityMode === 'dual' && (
+                    <div
+                      role="separator"
+                      aria-orientation="horizontal"
+                      aria-label="Resize Camera AI and 3D Reality heights"
+                      aria-valuemin={24}
+                      aria-valuemax={62}
+                      aria-valuenow={cameraSplitPct}
+                      tabIndex={0}
+                      data-testid="vertical-split-handle"
+                      onPointerDown={startVerticalDrag}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowUp') setCameraSplitPct((p) => Math.max(24, p - 4));
+                        if (e.key === 'ArrowDown') setCameraSplitPct((p) => Math.min(62, p + 4));
+                      }}
+                      className="h-2.5 bg-[#0D1119] hover:bg-[#1E293B] border-y border-[#1E2533] cursor-row-resize flex items-center justify-center shrink-0 transition-colors group"
+                    >
+                      <span className="w-10 h-0.5 rounded-full bg-slate-600 group-hover:bg-[#38BDF8] transition-colors" />
+                    </div>
+                  )}
+
+                {/* Bottom / Full Real-Life 3D Reality View */}
+                {(centralRealityMode !== 'camera' || layoutMode === 'parking') && (
+                  <div className="relative flex-1 min-h-0">
+                    <RealityView3D
+                      drivingState={drivingState}
+                      acceleration={acceleration}
+                      speedKmh={activeReading?.speedKmh ?? 0}
+                      advisoryMaxKmh={speedAdvisory.advisoryMaxKmh}
+                      weather={weather}
+                      objects={visibleObjects}
+                      visionSource={visionSource}
+                      routeSummary={routeSummary}
+                      liveRoadContext={liveRoadContext}
+                      nearbyBuildings={nearbyBuildings}
+                      passByState={passByState}
+                      signalState={roadConditionSummary.signalState}
+                      pedestrianCrossingActive={roadConditionSummary.pedestrianCrossingActive}
+                      laneChangeAdvisory={laneChangeAdvisory}
+                      trafficDensity={trafficDensity}
+                      parkingMode={layoutMode === 'parking'}
+                      cameraViewMode={realityCamAngle}
+                      blindSpotLeftBlocked={roadConditionSummary.blindSpotLeftBlocked}
+                      blindSpotRightBlocked={roadConditionSummary.blindSpotRightBlocked}
+                      onSelectCameraAngle={setRealityCamAngle}
+                      onRequestLaneChange={(dir) => {
+                        setLaneChangeRequest(dir);
+                        if (dir) {
+                          const check = evaluateLaneChangeAssist({
+                            requestedDirection: dir,
+                            objects: visibleObjects,
+                            weather,
+                            egoSpeedKmh: activeReading?.speedKmh ?? 0,
+                          });
+                          playFsdChime(check.effectiveShiftLane === 0 ? 'alert' : 'engage', soundEnabled);
+                          pushLog(
+                            'perception',
+                            check.effectiveShiftLane === 0 ? 'warning' : 'active',
+                            check.headline
+                          );
+                        }
+                      }}
+                    />
+
+                    {/* Collapsible Camera AI PIP when 3D-Only is selected */}
+                    {!showCameraFull && mobilePane !== 'camera' && centralRealityMode === '3d' && (
+                      <div className="hidden md:block absolute bottom-3 right-3 z-20">
+                        {showCamPip ? (
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() => setShowCamPip(false)}
+                              aria-label="Collapse camera preview"
+                              className="absolute -top-2 -right-2 z-30 w-6 h-6 rounded-full bg-[#182030] border border-[#2E3B54] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <LiveCameraFeed
+                              compact
+                              activeSlot={cameraSlot}
+                              autoStartSignal={drivingState === 'driving_active'}
+                              prototypeTestActive={prototypeTestActive}
+                              minConfidence={minConfidence}
+                              strictLiveness={strictLiveness}
+                              onSelectSlot={setCameraSlot}
+                              onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
+                              onModelStatusChange={setAiModelStatus}
+                              onDetectionsUpdate={handleDetectionsUpdate}
+                            />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setShowCamPip(true)}
+                            className="px-3 py-1.5 bg-[#0D1119]/92 hover:bg-[#151C29] border border-[#263044] text-xs font-medium text-slate-200 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Camera className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                            <span>
+                              {visionSource === 'prototype_test'
+                                ? 'Camera PIP · Test'
+                                : visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo'
+                                ? 'Camera PIP · Live'
+                                : 'Open Camera PIP'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* Draggable Horizontal Resize Divider between Perception/3D and Live India Map */}
+              {showRealityPanel && showMapPanel && layoutMode === 'split' && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize Reality View and Google Map widths"
+                  aria-valuemin={30}
+                  aria-valuemax={70}
+                  aria-valuenow={leftPaneSplitPct}
+                  tabIndex={0}
+                  data-testid="horizontal-split-handle"
+                  onPointerDown={startHorizontalDrag}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowLeft') setLeftPaneSplitPct((p) => Math.max(30, p - 4));
+                    if (e.key === 'ArrowRight') setLeftPaneSplitPct((p) => Math.min(70, p + 4));
+                  }}
+                  className="hidden lg:flex w-2 bg-[#0D1119] hover:bg-[#1E293B] border-x border-[#1E2430] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
+                >
+                  <span className="h-10 w-0.5 rounded-full bg-slate-600 group-hover:bg-[#38BDF8] transition-colors" />
                 </div>
               )}
-            </section>
 
-            {/* Full 360 Camera AI View */}
-            <section
-              aria-label="360 Live Camera AI Detection"
-              className={`${
-                mobilePane === 'camera'
-                  ? 'flex w-full'
-                  : showCameraFull
-                  ? 'hidden lg:flex lg:flex-1'
-                  : 'hidden'
-              } min-w-0 h-full p-3 md:p-4 bg-[#0B0D11]`}
-            >
-              {(showCameraFull || mobilePane === 'camera') && (
-                <LiveCameraFeed
-                  activeSlot={cameraSlot}
-                  autoStartSignal={drivingState === 'driving_active'}
-                  prototypeTestActive={prototypeTestActive}
-                  onSelectSlot={setCameraSlot}
-                  onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                  onModelStatusChange={setAiModelStatus}
-                  onDetectionsUpdate={handleDetectionsUpdate}
+              {/* Full 360 Camera AI View */}
+              <section
+                aria-label="360 Live Camera AI Detection"
+                className={`${
+                  mobilePane === 'camera'
+                    ? 'flex w-full'
+                    : showCameraFull
+                    ? 'hidden lg:flex lg:flex-1'
+                    : 'hidden'
+                } min-w-0 h-full p-3 md:p-4 bg-[#0B0D11]`}
+              >
+                {(showCameraFull || mobilePane === 'camera') && (
+                  <LiveCameraFeed
+                    activeSlot={cameraSlot}
+                    autoStartSignal={drivingState === 'driving_active'}
+                    prototypeTestActive={prototypeTestActive}
+                    minConfidence={minConfidence}
+                    strictLiveness={strictLiveness}
+                    onSelectSlot={setCameraSlot}
+                    onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
+                    onModelStatusChange={setAiModelStatus}
+                    onDetectionsUpdate={handleDetectionsUpdate}
+                  />
+                )}
+              </section>
+
+              {/* Live India Google Map Viewport */}
+              <section
+                aria-label="Live India Google Map"
+                className={`${
+                  mobilePane === 'map'
+                    ? 'flex w-full'
+                    : showMapPanel
+                    ? 'hidden lg:flex lg:flex-1'
+                    : 'hidden'
+                } min-w-0 h-full relative`}
+              >
+                <RealIndiaMap
+                  vehiclePosition={activeVehiclePos}
+                  gpsReading={activeReading}
+                  manualOrigin={manualOrigin}
+                  waypoints={waypoints}
+                  nearbyBuildings={nearbyBuildings}
+                  trackedBuildings={passByState.trackedBuildings}
+                  drivingState={drivingState}
+                  showTrafficLayer={preferences.showTrafficLayer}
+                  followVehicle={followVehicle}
+                  onToggleTraffic={() =>
+                    setPreferences((p) => ({ ...p, showTrafficLayer: !p.showTrafficLayer }))
+                  }
+                  onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
+                  onRouteComputed={handleRouteComputed}
                 />
-              )}
-            </section>
-
-            {/* Live India Google Map Viewport */}
-            <section
-              aria-label="Live India Google Map"
-              className={`${
-                mobilePane === 'map'
-                  ? 'flex w-full'
-                  : showMapPanel
-                  ? 'hidden lg:flex lg:flex-1'
-                  : 'hidden'
-              } min-w-0 h-full relative`}
-            >
-              <RealIndiaMap
-                vehiclePosition={activeVehiclePos}
-                gpsReading={activeReading}
-                manualOrigin={manualOrigin}
-                waypoints={waypoints}
-                drivingState={drivingState}
-                showTrafficLayer={preferences.showTrafficLayer}
-                followVehicle={followVehicle}
-                onToggleTraffic={() =>
-                  setPreferences((p) => ({ ...p, showTrafficLayer: !p.showTrafficLayer }))
-                }
-                onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
-                onRouteComputed={handleRouteComputed}
-              />
-            </section>
+              </section>
+            </div>
 
             {/* Right Driver Assist, Safety Alerts & Stop-and-Wait Console */}
             <div
@@ -923,6 +1328,7 @@ export default function App() {
                 activeTab={activeTab}
                 onChangeTab={setActiveTab}
                 drivingState={drivingState}
+                acceleration={acceleration}
                 waitElapsedSec={waitElapsedSec}
                 gpsStatus={gpsStatus}
                 gpsSourceMode={gpsSourceMode}
@@ -931,6 +1337,8 @@ export default function App() {
                 networkOnline={networkOnline}
                 aiModelStatus={aiModelStatus}
                 liveRoadContext={liveRoadContext}
+                nearbyBuildings={nearbyBuildings}
+                passByState={passByState}
                 navigationProgress={navigationProgress}
                 visionSource={visionSource}
                 detectedObjects={detectedObjects}
@@ -940,6 +1348,8 @@ export default function App() {
                 predictiveOutlook={predictiveOutlook}
                 smartRecommendation={smartRecommendation}
                 prototypeTestActive={prototypeTestActive}
+                testSignalOverride={testSignalOverride}
+                onChangeTestSignalOverride={setTestSignalOverride}
                 manualOrigin={manualOrigin}
                 waypoints={waypoints}
                 routeSummary={routeSummary}
@@ -976,6 +1386,7 @@ export default function App() {
                   pushLog('speed', 'info', `Drive profile set to ${driveProfile}`);
                 }}
                 onTogglePreviewDriving={handleTogglePreviewDriving}
+                onQuickDriveIndianRoad={handleQuickDriveIndianRoad}
                 onToggleFavoritePlace={(place) =>
                   setPreferences((p) => toggleFavoritePlace(p, place))
                 }

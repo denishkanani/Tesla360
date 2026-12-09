@@ -2,6 +2,75 @@ export type DrivingState = 'standby' | 'driving_active' | 'stop_and_wait' | 'arr
 
 export type GearState = 'P' | 'R' | 'N' | 'D';
 
+export type AccelerationState = 'idle' | 'accelerating' | 'cruising' | 'braking';
+
+export interface AccelerationTelemetry {
+  state: AccelerationState;
+  mps2: number;
+  label: string;
+}
+
+export type TrafficSignalState = 'green' | 'amber' | 'red' | 'off';
+
+export type BuildingArchetype =
+  | 'it_tower'
+  | 'shop_complex'
+  | 'apartment'
+  | 'heritage'
+  | 'hospital_civic'
+  | 'mall_plaza';
+
+export interface NearbyMapBuilding {
+  placeId: string;
+  name: string;
+  primaryType: string;
+  archetype: BuildingArchetype;
+  location: LatLngLiteral;
+}
+
+export type BuildingPassStatus = 'approaching' | 'passing' | 'passed';
+
+export interface TrackedMapBuilding extends NearbyMapBuilding {
+  categoryLabel: string;
+  side: 'left' | 'right';
+  distanceMeters: number;
+  alongTrackMeters: number;
+  lateralMeters: number;
+  status: BuildingPassStatus;
+}
+
+export interface PassedRoadRecord {
+  id: string;
+  roadName: string;
+  neighborhood: string | null;
+  city: string | null;
+  passedAt: number;
+  passedTimeLabel: string;
+}
+
+export interface PassedBuildingRecord {
+  placeId: string;
+  name: string;
+  categoryLabel: string;
+  archetype: BuildingArchetype;
+  side: 'left' | 'right';
+  distanceMeters: number;
+  roadName: string | null;
+  passedAt: number;
+  passedTimeLabel: string;
+}
+
+export interface PassByTrackerState {
+  currentRoadName: string | null;
+  justPassedRoad: PassedRoadRecord | null;
+  passedRoads: PassedRoadRecord[];
+  trackedBuildings: TrackedMapBuilding[];
+  passingNowBuilding: TrackedMapBuilding | null;
+  justPassedBuilding: PassedBuildingRecord | null;
+  passedBuildings: PassedBuildingRecord[];
+  seenAheadIds: string[];
+}
+
 export type WeatherCondition = 'clear' | 'monsoon' | 'fog' | 'night';
 
 export type DriveProfile = 'chill' | 'standard' | 'hurry';
@@ -34,6 +103,45 @@ export type DetectedObjectClass =
   | 'waterlogging'
   | 'debris';
 
+export type PersonAuthenticityStatus =
+  | 'verified_real'
+  | 'uncertain_static'
+  | 'simulated_not_real'
+  | 'false_positive';
+
+export type FeedRealityStatus =
+  | 'real_live_camera'
+  | 'simulated_test'
+  | 'standby_no_feed';
+
+export interface PersonVerificationItem {
+  id: string;
+  label: string;
+  confidence: number;
+  distanceMeters: number;
+  crossingRoad: boolean;
+  status: PersonAuthenticityStatus;
+  isReal: boolean;
+  shortBadge: string;
+  reason: string;
+  trackedFrames: number;
+  motionScore: number;
+}
+
+export interface RealityVerificationSummary {
+  feedStatus: FeedRealityStatus;
+  feedIsReal: boolean;
+  feedHeadline: string;
+  feedSubtext: string;
+  realPeopleCount: number;
+  uncertainStaticPeopleCount: number;
+  simulatedPeopleCount: number;
+  falsePositivePeopleCount: number;
+  totalPeopleDetected: number;
+  peopleHeadline: string;
+  peopleChecks: PersonVerificationItem[];
+}
+
 export interface DetectedPerceptionObject {
   id: string;
   className: DetectedObjectClass;
@@ -49,6 +157,26 @@ export interface DetectedPerceptionObject {
   riskLevel: 'nominal' | 'caution' | 'critical';
   cameraSlot: CameraSlot;
   source: 'live_ai' | 'prototype_test';
+  /** Continuous lateral road coordinate in meters (-5.4..+5.4) for crossing actors */
+  lateralMeters?: number;
+  /** True when a pedestrian is actively crossing across the roadway/crosswalk */
+  crossingRoad?: boolean;
+  /** Lateral movement direction (-1 = moving left, +1 = moving right) */
+  crossingDirection?: -1 | 1;
+  /** Signal aspect when className === 'traffic_light' */
+  signalState?: TrafficSignalState;
+  /** Deterministic visual variant seed so actors never look like identical clones */
+  appearanceSeed?: number;
+  /** Consecutive frames tracked for real-vs-flicker person verification */
+  trackedFrames?: number;
+  /** Temporal bbox motion/stride score (0..1) used to distinguish real moving person vs static photo/poster */
+  motionScore?: number;
+  /** Pixel luminance variance inside ROI (0..1) for silhouette depth contrast */
+  textureVariance?: number;
+  /** Computed real-person vs simulated/static/false verification verdict */
+  authenticity?: PersonAuthenticityStatus;
+  /** Plain-language explanation for the verification verdict */
+  authenticityReason?: string;
 }
 
 export interface SafetyAlert {
@@ -69,6 +197,8 @@ export interface RoadConditionSummary {
   safeDistanceOk: boolean;
   blindSpotLeftBlocked: boolean;
   blindSpotRightBlocked: boolean;
+  signalState: TrafficSignalState | null;
+  pedestrianCrossingActive: boolean;
   alerts: SafetyAlert[];
 }
 

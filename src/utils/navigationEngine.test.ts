@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeBuildingRelativeGeometry,
   computeLiveNavigationProgress,
+  createInitialPassByState,
   extractGeocoderRoadContext,
   extractRoadNameFromInstruction,
   formatCompassDirection,
   mapGoogleSpeedToTrafficLevel,
+  sampleRoutePointAtDistance,
+  updateRoadAndBuildingPassTracker,
 } from './navigationEngine';
-import { RouteSummary } from '../types/trip';
+import { NearbyMapBuilding, RouteSummary } from '../types/trip';
 
 test('formatCompassDirection maps bearings to cardinal and intercardinal directions', () => {
   assert.equal(formatCompassDirection(0), 'N (0°)');
@@ -111,4 +115,110 @@ test('computeLiveNavigationProgress tracks remaining distance, next turn, and up
   assert.ok((progress.remainingDistanceMeters ?? 99999) < 1200);
   assert.equal(progress.nextStep?.roadName, 'Queens Rd');
   assert.equal(progress.nextStep?.trafficLevel, 'heavy');
+});
+
+test('computeBuildingRelativeGeometry computes Left/Right side and ahead/passed meters accurately', () => {
+  // Car heading due East (90 deg) along MG Road
+  const vehiclePos = { lat: 12.9756, lng: 77.6066 };
+
+  // Building ahead (East) and on the Left (North)
+  const aheadLeft = computeBuildingRelativeGeometry({
+    vehiclePos,
+    headingDeg: 90,
+    buildingPos: { lat: 12.9759, lng: 77.6075 },
+  });
+  assert.ok(aheadLeft.alongTrackMeters > 70);
+  assert.equal(aheadLeft.side, 'left');
+
+  // Building behind (West) and on the Right (South)
+  const passedRight = computeBuildingRelativeGeometry({
+    vehiclePos,
+    headingDeg: 90,
+    buildingPos: { lat: 12.9753, lng: 77.6059 },
+  });
+  assert.ok(passedRight.alongTrackMeters < -50);
+  assert.equal(passedRight.side, 'right');
+});
+
+test('updateRoadAndBuildingPassTracker records passed roads and buildings as car drives past', () => {
+  const mall: NearbyMapBuilding = {
+    placeId: 'place-garuda-mall',
+    name: 'Garuda Mall',
+    primaryType: 'shopping_mall',
+    archetype: 'mall_plaza',
+    location: { lat: 12.9754, lng: 77.6095 },
+  };
+
+  // Step 1: Car on MG Road, 100m West of Garuda Mall (approaching on right)
+  let state = createInitialPassByState();
+  state = updateRoadAndBuildingPassTracker(state, {
+    vehiclePos: { lat: 12.9756, lng: 77.6085 },
+    headingDeg: 90,
+    activeRoadName: 'Mahatma Gandhi Road',
+    neighborhood: 'Ashok Nagar',
+    city: 'Bengaluru',
+    nearbyBuildings: [mall],
+    nowMs: 1000,
+  });
+  assert.equal(state.currentRoadName, 'Mahatma Gandhi Road');
+  assert.equal(state.passedRoads.length, 0);
+  assert.equal(state.trackedBuildings[0]?.status, 'approaching');
+  assert.equal(state.trackedBuildings[0]?.side, 'right');
+
+  // Step 1b: Same road with abbreviation difference ("Mahatma Gandhi Rd") must NOT falsely log as passed
+  state = updateRoadAndBuildingPassTracker(state, {
+    vehiclePos: { lat: 12.9756, lng: 77.6090 },
+    headingDeg: 90,
+    activeRoadName: 'Mahatma Gandhi Rd',
+    neighborhood: 'Ashok Nagar',
+    city: 'Bengaluru',
+    nearbyBuildings: [mall],
+    nowMs: 3000,
+  });
+  assert.equal(state.passedRoads.length, 0);
+
+  // Step 2: Car right beside Garuda Mall -> passing
+  state = updateRoadAndBuildingPassTracker(state, {
+    vehiclePos: { lat: 12.9756, lng: 77.6095 },
+    headingDeg: 90,
+    activeRoadName: 'Mahatma Gandhi Road',
+    neighborhood: 'Ashok Nagar',
+    city: 'Bengaluru',
+    nearbyBuildings: [mall],
+    nowMs: 5000,
+  });
+  assert.equal(state.passingNowBuilding?.name, 'Garuda Mall');
+  assert.equal(state.passingNowBuilding?.status, 'passing');
+
+  // Step 3: Car moves 65m past Garuda Mall and transitions onto Trinity Circle -> both logged as passed!
+  state = updateRoadAndBuildingPassTracker(state, {
+    vehiclePos: { lat: 12.9756, lng: 77.6102 },
+    headingDeg: 90,
+    activeRoadName: 'Trinity Circle',
+    neighborhood: 'Halasuru',
+    city: 'Bengaluru',
+    nearbyBuildings: [mall],
+    nowMs: 12000,
+  });
+  assert.equal(state.currentRoadName, 'Trinity Circle');
+  assert.equal(state.justPassedRoad?.roadName, 'Mahatma Gandhi Road');
+  assert.equal(state.passedRoads.length, 1);
+  assert.equal(state.justPassedBuilding?.name, 'Garuda Mall');
+  assert.equal(state.justPassedBuilding?.side, 'right');
+  assert.equal(state.passedBuildings.length, 1);
+});
+
+test('sampleRoutePointAtDistance interpolates smoothly along a route polyline', () => {
+  const path = [
+    { lat: 12.975, lng: 77.600 },
+    { lat: 12.975, lng: 77.610 },
+  ];
+  const mid = sampleRoutePointAtDistance(path, 540);
+  assert.ok(mid.position.lng > 77.604 && mid.position.lng < 77.606);
+  assert.ok(mid.headingDeg > 85 && mid.headingDeg < 95);
+  assert.equal(mid.reachedEnd, false);
+
+  const end = sampleRoutePointAtDistance(path, 5000);
+  assert.equal(end.reachedEnd, true);
+  assert.equal(end.position.lng, 77.610);
 });

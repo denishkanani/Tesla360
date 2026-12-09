@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   calculateAdvisorySpeed,
   checkWaypointArrival,
+  computeAccelerationTelemetry,
   computeBearingDegrees,
   createDefaultPreferences,
   deriveGearState,
@@ -174,4 +175,50 @@ test('Weather speed reactivity and preference storage work cleanly', () => {
   assert.equal(prefs.favoritePlaces.length, 1);
   prefs = toggleFavoritePlace(prefs, place);
   assert.equal(prefs.favoritePlaces.length, 0);
+});
+
+test('computeAccelerationTelemetry classifies idle, accelerating, cruising, braking, and hazard yield', () => {
+  const idle = computeAccelerationTelemetry({
+    prevSpeedKmh: 0,
+    currentSpeedKmh: 0,
+    dtSec: 1,
+    drivingState: 'standby',
+  });
+  assert.equal(idle.state, 'idle');
+
+  const accel = computeAccelerationTelemetry({
+    prevSpeedKmh: 20,
+    currentSpeedKmh: 34,
+    dtSec: 1.5,
+    drivingState: 'driving_active',
+  });
+  assert.equal(accel.state, 'accelerating');
+  assert.ok(accel.mps2 > 1);
+
+  const cruise = computeAccelerationTelemetry({
+    prevSpeedKmh: 40,
+    currentSpeedKmh: 40.5,
+    dtSec: 1,
+    drivingState: 'driving_active',
+  });
+  assert.equal(cruise.state, 'cruising');
+
+  const braking = computeAccelerationTelemetry({
+    prevSpeedKmh: 45,
+    currentSpeedKmh: 25,
+    dtSec: 1.5,
+    drivingState: 'driving_active',
+  });
+  assert.equal(braking.state, 'braking');
+  assert.ok(braking.mps2 < -1);
+
+  const hazardYield = computeAccelerationTelemetry({
+    prevSpeedKmh: 36,
+    currentSpeedKmh: 36,
+    dtSec: 1,
+    drivingState: 'driving_active',
+    hazardBraking: true,
+  });
+  assert.equal(hazardYield.state, 'braking');
+  assert.equal(hazardYield.label, 'Yield Braking');
 });

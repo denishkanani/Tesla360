@@ -21,6 +21,8 @@ const CLEAR_ROAD: RoadConditionSummary = {
   safeDistanceOk: true,
   blindSpotLeftBlocked: false,
   blindSpotRightBlocked: false,
+  signalState: null,
+  pedestrianCrossingActive: false,
   alerts: [],
 };
 

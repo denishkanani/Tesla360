@@ -45,3 +45,66 @@
 .cockpit-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
 }
+
+/* Subtle automotive pulse animations for speed & gear indicators */
+@keyframes cockpit-accel-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.36);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes cockpit-brake-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.44);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(244, 63, 94, 0);
+  }
+}
+
+@keyframes cockpit-cruise-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(56, 189, 248, 0);
+  }
+}
+
+@keyframes cockpit-hold-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.36);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+}
+
+.cockpit-pulse-accel {
+  animation: cockpit-accel-pulse 1.6s ease-in-out infinite;
+}
+
+.cockpit-pulse-brake {
+  animation: cockpit-brake-pulse 1.15s ease-in-out infinite;
+}
+
+.cockpit-pulse-cruise {
+  animation: cockpit-cruise-pulse 2.6s ease-in-out infinite;
+}
+
+.cockpit-pulse-hold {
+  animation: cockpit-hold-pulse 2.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cockpit-pulse-accel,
+  .cockpit-pulse-brake,
+  .cockpit-pulse-cruise,
+  .cockpit-pulse-hold {
+    animation: none;
+  }
+}
+

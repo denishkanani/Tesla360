@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   AlertTriangle,
+  Building2,
   CheckCircle2,
   Clock,
   Compass,
@@ -23,6 +24,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {
+  AccelerationTelemetry,
   CockpitViewTab,
   DetectedPerceptionObject,
   DriveProfile,
@@ -33,6 +35,8 @@ import {
   LatLngLiteral,
   LiveNavigationProgress,
   LiveRoadContext,
+  NearbyMapBuilding,
+  PassByTrackerState,
   PersonalizedPreferences,
   PredictiveTrafficOutlook,
   RealPlace,
@@ -42,6 +46,7 @@ import {
   SmartRouteRecommendation,
   SpeedAdvisory,
   TrafficDensityStatus,
+  TrafficSignalState,
   TripLogEntry,
   TripWaypoint,
   VisionEngineSource,
@@ -58,6 +63,7 @@ interface DriveCockpitSidebarProps {
   activeTab: CockpitViewTab;
   onChangeTab: (tab: CockpitViewTab) => void;
   drivingState: DrivingState;
+  acceleration: AccelerationTelemetry;
   waitElapsedSec: number;
   gpsStatus: GpsPermissionStatus;
   gpsSourceMode: GpsSourceMode;
@@ -66,6 +72,8 @@ interface DriveCockpitSidebarProps {
   networkOnline: boolean;
   aiModelStatus: 'idle' | 'loading' | 'ready' | 'fastapi';
   liveRoadContext: LiveRoadContext;
+  nearbyBuildings?: NearbyMapBuilding[];
+  passByState: PassByTrackerState;
   navigationProgress: LiveNavigationProgress;
   visionSource: VisionEngineSource;
   detectedObjects: DetectedPerceptionObject[];
@@ -75,6 +83,8 @@ interface DriveCockpitSidebarProps {
   predictiveOutlook: PredictiveTrafficOutlook;
   smartRecommendation: SmartRouteRecommendation;
   prototypeTestActive: boolean;
+  testSignalOverride?: TrafficSignalState;
+  onChangeTestSignalOverride?: (next: TrafficSignalState | undefined) => void;
   manualOrigin: RealPlace | null;
   waypoints: TripWaypoint[];
   routeSummary: RouteSummary | null;
@@ -98,6 +108,7 @@ interface DriveCockpitSidebarProps {
   onToggleAutoResume: () => void;
   onChangeDriveProfile: (profile: DriveProfile) => void;
   onTogglePreviewDriving: () => void;
+  onQuickDriveIndianRoad: () => void;
   onToggleFavoritePlace: (place: RealPlace) => void;
 }
 
@@ -145,6 +156,7 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   activeTab,
   onChangeTab,
   drivingState,
+  acceleration,
   waitElapsedSec,
   gpsStatus,
   gpsSourceMode,
@@ -153,6 +165,8 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   networkOnline,
   aiModelStatus,
   liveRoadContext,
+  nearbyBuildings = [],
+  passByState,
   navigationProgress,
   visionSource,
   detectedObjects,
@@ -162,6 +176,8 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   predictiveOutlook,
   smartRecommendation,
   prototypeTestActive,
+  testSignalOverride,
+  onChangeTestSignalOverride,
   manualOrigin,
   waypoints,
   routeSummary,
@@ -185,6 +201,7 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   onToggleAutoResume,
   onChangeDriveProfile,
   onTogglePreviewDriving,
+  onQuickDriveIndianRoad,
   onToggleFavoritePlace,
 }) => {
   const currentPos: LatLngLiteral | null = gpsReading
@@ -194,6 +211,37 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   const currentSpeedKmh = gpsReading?.speedKmh ?? 0;
   const statusInfo = STATUS_DISPLAY[drivingState];
   const pendingCount = waypoints.filter((w) => !w.completed).length;
+
+  const speedVisual =
+    drivingState === 'stop_and_wait'
+      ? {
+          containerClass: 'border-amber-500/50 bg-amber-950/25 cockpit-pulse-hold',
+          valueClass: 'text-amber-300',
+          chipClass: 'text-amber-200 bg-amber-950/70 border-amber-500/50',
+        }
+      : acceleration.state === 'accelerating'
+      ? {
+          containerClass: 'border-emerald-500/55 bg-emerald-950/25 cockpit-pulse-accel',
+          valueClass: 'text-emerald-300',
+          chipClass: 'text-emerald-200 bg-emerald-950/70 border-emerald-500/50',
+        }
+      : acceleration.state === 'braking'
+      ? {
+          containerClass: 'border-rose-500/65 bg-rose-950/30 cockpit-pulse-brake',
+          valueClass: 'text-rose-300',
+          chipClass: 'text-rose-200 bg-rose-950/75 border-rose-500/55',
+        }
+      : acceleration.state === 'cruising'
+      ? {
+          containerClass: 'border-sky-500/45 bg-sky-950/20 cockpit-pulse-cruise',
+          valueClass: 'text-sky-200',
+          chipClass: 'text-sky-200 bg-sky-950/65 border-sky-500/45',
+        }
+      : {
+          containerClass: 'border-[#222938] bg-[#0C1018]',
+          valueClass: 'text-white',
+          chipClass: 'text-slate-300 bg-[#151B27] border-[#263042]',
+        };
 
   return (
     <aside
@@ -222,15 +270,31 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
       {/* Live Telemetry & Sensor Provenance Header */}
       <section className="p-4 border-b border-[#1D2330] shrink-0">
         <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-baseline gap-1.5">
-              <span
-                className="font-display text-4xl font-bold text-white font-mono-tabular leading-none"
-                data-testid="live-speed-readout"
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div
+                className={`inline-flex items-baseline gap-1.5 px-2.5 py-1.5 rounded-xl border transition-colors duration-300 ${speedVisual.containerClass}`}
+                data-testid="speed-indicator-card"
+                data-accel-state={acceleration.state}
               >
-                {currentSpeedKmh}
+                <span
+                  className={`font-display text-3xl font-bold font-mono-tabular leading-none transition-colors duration-300 ${speedVisual.valueClass}`}
+                  data-testid="live-speed-readout"
+                >
+                  {currentSpeedKmh}
+                </span>
+                <span className="text-[11px] font-medium text-slate-400">km/h</span>
+              </div>
+
+              <span
+                className={`px-2 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border transition-colors duration-300 ${speedVisual.chipClass}`}
+                data-testid="sidebar-accel-status"
+              >
+                {acceleration.label}
+                {acceleration.mps2 !== 0
+                  ? ` · ${acceleration.mps2 > 0 ? '+' : ''}${acceleration.mps2.toFixed(1)} m/s²`
+                  : ''}
               </span>
-              <span className="text-xs font-medium text-slate-400">km/h</span>
             </div>
             <div
               className={`text-xs font-semibold mt-1.5 ${statusInfo.badgeClass}`}
@@ -386,6 +450,26 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
               <span>{gpsStatus === 'active' ? 'Live GPS On' : 'Enable GPS'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onQuickDriveIndianRoad}
+            data-testid="quick-drive-road-btn"
+            className={`col-span-2 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              previewDriving
+                ? 'bg-emerald-950/80 hover:bg-emerald-900/80 border-emerald-500/70 text-emerald-200'
+                : 'bg-[#132036] hover:bg-[#1A2C4A] border-[#2C456E] text-sky-200'
+            }`}
+          >
+            <Navigation className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+            <span>
+              {previewDriving
+                ? 'Stop Road Drive Preview'
+                : routeSummary
+                ? 'Drive Active Route (Pass Roads & Buildings)'
+                : 'Drive Real Indian Road (MG Rd → Indiranagar)'}
+            </span>
+          </button>
         </div>
 
         <div className="mt-2.5 flex flex-col gap-1 text-[11px] text-slate-300">
@@ -571,10 +655,20 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 </div>
               </div>
 
-              {/* Nearby Landmarks & Upcoming Roads Strip */}
-              {(liveRoadContext.nearbyLandmarks.length > 0 ||
+              {/* Nearby Google Maps Buildings & Upcoming Roads Strip */}
+              {(nearbyBuildings.length > 0 ||
+                liveRoadContext.nearbyLandmarks.length > 0 ||
                 navigationProgress.upcomingSteps.length > 0) && (
                 <div className="pt-2.5 border-t border-[#202736] space-y-2">
+                  {nearbyBuildings.length > 0 && (
+                    <div className="text-[11px] text-sky-200 truncate" data-testid="synced-map-buildings">
+                      <span className="text-slate-500">3D Map Buildings ({nearbyBuildings.length}): </span>
+                      {nearbyBuildings
+                        .slice(0, 3)
+                        .map((b) => b.name)
+                        .join(' · ')}
+                    </div>
+                  )}
                   {liveRoadContext.nearbyLandmarks.length > 0 && (
                     <div className="text-[11px] text-slate-300 truncate">
                       <span className="text-slate-500">Nearby: </span>
@@ -625,6 +719,129 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
               )}
             </section>
 
+            {/* Live Passed Roads & Passed Buildings Tracker */}
+            <section
+              className="bg-[#121722] border border-[#232B3B] rounded-xl p-3.5 space-y-2.5"
+              data-testid="passed-roads-buildings-panel"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-xs font-semibold tracking-wide text-slate-200 uppercase inline-flex items-center gap-1.5">
+                  <Building2 className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                  <span>Passed Roads &amp; Buildings</span>
+                </h2>
+                <span className="text-[10px] font-mono-tabular text-slate-400">
+                  {passByState.passedRoads.length} roads · {passByState.passedBuildings.length} bldgs
+                </span>
+              </div>
+
+              {/* Currently Passing Building Live Spotlight */}
+              {passByState.passingNowBuilding ? (
+                <div
+                  className="rounded-lg bg-emerald-950/55 border border-emerald-500/60 px-2.5 py-2"
+                  data-testid="passing-building-now"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-emerald-300 font-semibold">
+                    <span>Passing Building Now</span>
+                    <span className="font-mono-tabular">
+                      {passByState.passingNowBuilding.side.toUpperCase()} ·{' '}
+                      {passByState.passingNowBuilding.distanceMeters}m
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold text-white mt-0.5 truncate">
+                    {passByState.passingNowBuilding.name}
+                  </div>
+                  <div className="text-[10px] text-emerald-200/80">
+                    {passByState.passingNowBuilding.categoryLabel}
+                    {passByState.currentRoadName ? ` · on ${passByState.currentRoadName}` : ''}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg bg-[#0E131D] border border-[#1E2636] px-2.5 py-2 text-[11px] text-slate-400">
+                  {(() => {
+                    const nextAhead = passByState.trackedBuildings.find(
+                      (b) => b.status === 'approaching'
+                    );
+                    if (nextAhead) {
+                      return `Approaching ${nextAhead.name} (${nextAhead.side.toUpperCase()}, ${nextAhead.distanceMeters}m)`;
+                    }
+                    if (passByState.justPassedBuilding) {
+                      return `Just passed ${passByState.justPassedBuilding.name} (${passByState.justPassedBuilding.side.toUpperCase()})`;
+                    }
+                    return 'Move vehicle or start Drive Real Indian Road to detect passing roads & buildings live.';
+                  })()}
+                </div>
+              )}
+
+              {/* Passed Roads Trail */}
+              <div className="space-y-1">
+                <div className="text-[10px] text-slate-400 uppercase tracking-wider">
+                  Passed Roads Trail
+                </div>
+                {passByState.passedRoads.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    {passByState.currentRoadName
+                      ? `Currently driving on ${passByState.currentRoadName} — previous roads appear here as you pass intersections.`
+                      : 'No roads passed yet.'}
+                  </p>
+                ) : (
+                  <ul className="space-y-1 max-h-24 overflow-y-auto pr-0.5" data-testid="passed-roads-list">
+                    {passByState.passedRoads.slice(0, 6).map((road) => (
+                      <li
+                        key={road.id}
+                        className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded bg-[#0E131D] border border-[#1E2636]"
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0 text-slate-200">
+                          <CheckCircle2 className="w-3 h-3 text-[#38BDF8] shrink-0" aria-hidden="true" />
+                          <span className="truncate font-medium">{road.roadName}</span>
+                        </span>
+                        <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0">
+                          Passed {road.passedTimeLabel}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Passed Buildings Out-Log */}
+              <div className="space-y-1 pt-1 border-t border-[#1E2636]">
+                <div className="text-[10px] text-slate-400 uppercase tracking-wider">
+                  Passed Buildings ({passByState.passedBuildings.length})
+                </div>
+                {passByState.passedBuildings.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    Buildings you pass along the road will be logged here with name, type, and side.
+                  </p>
+                ) : (
+                  <ul
+                    className="space-y-1 max-h-32 overflow-y-auto pr-0.5"
+                    data-testid="passed-buildings-list"
+                  >
+                    {passByState.passedBuildings.slice(0, 8).map((b) => (
+                      <li
+                        key={b.placeId}
+                        className="flex items-center justify-between gap-2 text-[11px] px-2 py-1.5 rounded bg-[#0E131D] border border-[#1E2636]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
+                            <span className="text-slate-100 font-medium truncate">{b.name}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 pl-4 truncate">
+                            {b.categoryLabel} · {b.side.toUpperCase()} side
+                            {b.roadName ? ` · ${b.roadName}` : ''}
+                          </div>
+                        </div>
+                        <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0">
+                          {b.passedTimeLabel}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+
             {/* Real-Time Safety Alerts & Road Conditions */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -660,18 +877,79 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   </div>
                 </div>
                 <div className="border-x border-[#222938] px-1">
-                  <div className="text-[10px] text-slate-400">Surface</div>
-                  <div className="text-xs font-semibold text-slate-200 mt-0.5 capitalize">
-                    {roadSummary.surfaceStatus.replace('_', ' ')}
+                  <div className="text-[10px] text-slate-400">Signal</div>
+                  <div
+                    className={`text-xs font-semibold mt-0.5 uppercase ${
+                      roadSummary.signalState === 'off'
+                        ? 'text-amber-300'
+                        : roadSummary.signalState === 'red'
+                        ? 'text-red-400'
+                        : roadSummary.signalState === 'amber'
+                        ? 'text-amber-300'
+                        : roadSummary.signalState === 'green'
+                        ? 'text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                    data-testid="signal-state-readout"
+                  >
+                    {roadSummary.signalState === 'off'
+                      ? 'Signal Off'
+                      : roadSummary.signalState ?? 'None'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-400">Objects</div>
-                  <div className="font-mono-tabular text-xs font-semibold text-[#38BDF8] mt-0.5">
-                    {detectedObjects.length} tracked
+                  <div className="text-[10px] text-slate-400">Crossing</div>
+                  <div
+                    className={`font-mono-tabular text-xs font-semibold mt-0.5 ${
+                      roadSummary.pedestrianCrossingActive ? 'text-rose-400' : 'text-[#38BDF8]'
+                    }`}
+                    data-testid="crossing-status-readout"
+                  >
+                    {roadSummary.pedestrianCrossingActive
+                      ? 'Yield Ped'
+                      : `${detectedObjects.length} tracked`}
                   </div>
                 </div>
               </div>
+
+              {prototypeTestActive && onChangeTestSignalOverride && (
+                <div className="flex items-center justify-between gap-1.5 bg-[#121722] border border-[#222B3C] rounded-lg px-2.5 py-1.5 text-[10px]">
+                  <span className="text-slate-400 font-medium">Test Signal:</span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: undefined, label: 'Auto' },
+                        { id: 'off', label: 'Off' },
+                        { id: 'red', label: 'Red' },
+                        { id: 'green', label: 'Green' },
+                      ] as Array<{ id: TrafficSignalState | undefined; label: string }>
+                    ).map((opt) => {
+                      const active = testSignalOverride === opt.id;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => onChangeTestSignalOverride(opt.id)}
+                          aria-pressed={active}
+                          className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer transition-colors ${
+                            active
+                              ? opt.id === 'off'
+                                ? 'bg-amber-600 text-white'
+                                : opt.id === 'red'
+                                ? 'bg-red-600 text-white'
+                                : opt.id === 'green'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-[#2563EB] text-white'
+                              : 'bg-[#19202F] text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {roadSummary.alerts.length > 0 ? (
                 <ul className="space-y-1.5" aria-label="Active safety alerts">

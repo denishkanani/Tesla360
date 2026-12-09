@@ -1,4 +1,5 @@
 import {
+  AccelerationTelemetry,
   DriveProfile,
   DrivingState,
   GearState,
@@ -219,6 +220,45 @@ export function checkWaypointArrival(params: {
 export function deriveGearState(drivingState: DrivingState): GearState {
   if (drivingState === 'driving_active') return 'D';
   return 'P';
+}
+
+/**
+ * Classifies live longitudinal acceleration/braking state from consecutive speed samples
+ * so cockpit speed & gear indicators reflect active propulsion, steady cruise, or yield braking.
+ */
+export function computeAccelerationTelemetry(params: {
+  prevSpeedKmh: number;
+  currentSpeedKmh: number;
+  dtSec: number;
+  drivingState: DrivingState;
+  hazardBraking?: boolean;
+}): AccelerationTelemetry {
+  const { prevSpeedKmh, currentSpeedKmh, dtSec, drivingState, hazardBraking = false } = params;
+
+  if (drivingState === 'stop_and_wait') {
+    return { state: 'braking', mps2: -1.2, label: 'Hold Brake' };
+  }
+
+  const safeDt = Math.max(0.15, Math.min(10, dtSec));
+  const deltaMps = (currentSpeedKmh - prevSpeedKmh) / 3.6;
+  const rawMps2 = Number((deltaMps / safeDt).toFixed(2));
+
+  if (hazardBraking && (currentSpeedKmh >= 2 || rawMps2 <= 0)) {
+    const brakeVal = rawMps2 < -0.35 ? rawMps2 : -1.6;
+    return { state: 'braking', mps2: brakeVal, label: 'Yield Braking' };
+  }
+
+  if (currentSpeedKmh < 2 && prevSpeedKmh < 2) {
+    return { state: 'idle', mps2: 0, label: 'Standby' };
+  }
+
+  if (rawMps2 >= 0.35) {
+    return { state: 'accelerating', mps2: rawMps2, label: 'Accelerating' };
+  }
+  if (rawMps2 <= -0.35) {
+    return { state: 'braking', mps2: rawMps2, label: 'Braking' };
+  }
+  return { state: 'cruising', mps2: rawMps2, label: 'Cruising' };
 }
 
 export function calculateAdvisorySpeed(params: {

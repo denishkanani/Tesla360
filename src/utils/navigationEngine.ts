@@ -1,12 +1,19 @@
 import {
+  BuildingArchetype,
+  BuildingPassStatus,
   LatLngLiteral,
   LiveNavigationProgress,
   LiveRoadContext,
+  NearbyMapBuilding,
+  PassByTrackerState,
+  PassedBuildingRecord,
+  PassedRoadRecord,
   RouteStepItem,
   RouteSummary,
+  TrackedMapBuilding,
   TrafficDensityLevel,
 } from '../types/trip';
-import { haversineMeters } from './tripEngine';
+import { computeBearingDegrees, haversineMeters } from './tripEngine';
 
 const COMPASS_SECTORS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
 
@@ -234,5 +241,339 @@ export function computeLiveNavigationProgress(params: {
     distanceToNextTurnMeters,
     compassDirection,
     routeProgressRatio,
+  };
+}
+
+/**
+ * Converts a Google Places primaryType + archetype into a crisp readable building label.
+ */
+export function formatBuildingCategory(
+  primaryType: string | null | undefined,
+  archetype: BuildingArchetype
+): string {
+  const clean = (primaryType ?? '').replace(/_/g, ' ').trim();
+  if (clean && clean !== 'establishment' && clean !== 'point of interest') {
+    return clean
+      .split(' ')
+      .slice(0, 2)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ');
+  }
+  const fallback: Record<BuildingArchetype, string> = {
+    hospital_civic: 'Hospital / Civic',
+    mall_plaza: 'Mall & Plaza',
+    it_tower: 'Tech / Office',
+    heritage: 'Landmark',
+    shop_complex: 'Commercial',
+    apartment: 'Building',
+  };
+  return fallback[archetype];
+}
+
+/**
+ * Projects a real map building into the moving vehicle's local frame (along-track & lateral meters).
+ * Positive alongTrackMeters = ahead of car; negative = behind/passed by car.
+ * Positive lateralMeters = right side of car; negative = left side of car.
+ */
+export function computeBuildingRelativeGeometry(params: {
+  vehiclePos: LatLngLiteral;
+  headingDeg: number;
+  buildingPos: LatLngLiteral;
+}): {
+  distanceMeters: number;
+  alongTrackMeters: number;
+  lateralMeters: number;
+  side: 'left' | 'right';
+} {
+  const { vehiclePos, headingDeg, buildingPos } = params;
+  const latRad = (vehiclePos.lat * Math.PI) / 180;
+  const dNorth = (buildingPos.lat - vehiclePos.lat) * 111320;
+  const dEast = (buildingPos.lng - vehiclePos.lng) * 111320 * Math.cos(latRad);
+
+  const headingRad = (headingDeg * Math.PI) / 180;
+  const fwdEast = Math.sin(headingRad);
+  const fwdNorth = Math.cos(headingRad);
+  const rightEast = Math.cos(headingRad);
+  const rightNorth = -Math.sin(headingRad);
+
+  const alongTrackMeters = Math.round(dEast * fwdEast + dNorth * fwdNorth);
+  const lateralMeters = Math.round(dEast * rightEast + dNorth * rightNorth);
+  const distanceMeters = Math.round(Math.hypot(dEast, dNorth));
+  const side: 'left' | 'right' = lateralMeters < 0 ? 'left' : 'right';
+
+  return {
+    distanceMeters,
+    alongTrackMeters,
+    lateralMeters,
+    side,
+  };
+}
+
+export function createInitialPassByState(): PassByTrackerState {
+  return {
+    currentRoadName: null,
+    justPassedRoad: null,
+    passedRoads: [],
+    trackedBuildings: [],
+    passingNowBuilding: null,
+    justPassedBuilding: null,
+    passedBuildings: [],
+    seenAheadIds: [],
+  };
+}
+
+function formatShortTime(tsMs: number): string {
+  return new Date(tsMs).toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+/**
+ * Canonicalizes road abbreviations (e.g. "Mahatma Gandhi Rd" === "Mahatma Gandhi Road")
+ * so Geocoder vs Google Routes wording differences never trigger false road-passed events.
+ */
+export function normalizeRoadNameForCompare(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[.,/\\-]+/g, ' ')
+    .replace(/\brd\b/g, 'road')
+    .replace(/\bst\b/g, 'street')
+    .replace(/\bave\b/g, 'avenue')
+    .replace(/\bhwy\b/g, 'highway')
+    .replace(/\bexpy\b/g, 'expressway')
+    .replace(/\bblvd\b/g, 'boulevard')
+    .replace(/\bjn\b/g, 'junction')
+    .replace(/\bcir\b/g, 'circle')
+    .replace(/\bmg\b/g, 'mahatma gandhi')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Pure state transition engine that tracks:
+ * 1) Which road the vehicle is currently on and which roads it has passed.
+ * 2) Which real nearby buildings are approaching, currently passing beside the car (Left/Right),
+ *    or have been passed out of view.
+ */
+export function updateRoadAndBuildingPassTracker(
+  prev: PassByTrackerState,
+  params: {
+    vehiclePos: LatLngLiteral | null;
+    headingDeg: number | null | undefined;
+    activeRoadName: string | null;
+    neighborhood: string | null;
+    city: string | null;
+    nearbyBuildings: NearbyMapBuilding[];
+    nowMs?: number;
+  }
+): PassByTrackerState {
+  const {
+    vehiclePos,
+    headingDeg,
+    activeRoadName,
+    neighborhood,
+    city,
+    nearbyBuildings,
+    nowMs = Date.now(),
+  } = params;
+
+  const cleanRoad = activeRoadName?.trim() || null;
+  let currentRoadName = prev.currentRoadName;
+  let passedRoads = prev.passedRoads;
+  let justPassedRoad = prev.justPassedRoad;
+
+  if (cleanRoad) {
+    if (
+      prev.currentRoadName &&
+      normalizeRoadNameForCompare(prev.currentRoadName) !==
+        normalizeRoadNameForCompare(cleanRoad)
+    ) {
+      const record: PassedRoadRecord = {
+        id: `road-${nowMs}-${normalizeRoadNameForCompare(prev.currentRoadName).replace(/[^a-z0-9]/g, '')}`,
+        roadName: prev.currentRoadName,
+        neighborhood,
+        city,
+        passedAt: nowMs,
+        passedTimeLabel: formatShortTime(nowMs),
+      };
+      justPassedRoad = record;
+      passedRoads = [
+        record,
+        ...prev.passedRoads.filter(
+          (r) =>
+            normalizeRoadNameForCompare(r.roadName) !==
+            normalizeRoadNameForCompare(record.roadName)
+        ),
+      ].slice(0, 12);
+    }
+    currentRoadName = cleanRoad;
+  }
+
+  if (!vehiclePos || nearbyBuildings.length === 0) {
+    return {
+      ...prev,
+      currentRoadName,
+      justPassedRoad,
+      passedRoads,
+      trackedBuildings: [],
+      passingNowBuilding: null,
+    };
+  }
+
+  const effectiveHeading =
+    typeof headingDeg === 'number' && Number.isFinite(headingDeg) ? headingDeg : 0;
+
+  const alreadyPassedIds = new Set(prev.passedBuildings.map((b) => b.placeId));
+  const seenAheadSet = new Set(prev.seenAheadIds);
+  const newlyPassed: PassedBuildingRecord[] = [];
+
+  const trackedBuildings: TrackedMapBuilding[] = nearbyBuildings
+    .map((b) => {
+      const geom = computeBuildingRelativeGeometry({
+        vehiclePos,
+        headingDeg: effectiveHeading,
+        buildingPos: b.location,
+      });
+      const categoryLabel = formatBuildingCategory(b.primaryType, b.archetype);
+
+      if (geom.alongTrackMeters > -10 && geom.distanceMeters <= 450) {
+        seenAheadSet.add(b.placeId);
+      }
+
+      let status: BuildingPassStatus = 'approaching';
+      const inPassingZone =
+        geom.alongTrackMeters >= -32 &&
+        geom.alongTrackMeters <= 45 &&
+        Math.abs(geom.lateralMeters) <= 220;
+
+      if (alreadyPassedIds.has(b.placeId)) {
+        status = 'passed';
+      } else if (inPassingZone) {
+        status = 'passing';
+      } else if (geom.alongTrackMeters < -32 && Math.abs(geom.lateralMeters) <= 260) {
+        status = 'passed';
+        // Record as newly passed if we either saw it ahead/passing earlier OR drove closely past it
+        if (seenAheadSet.has(b.placeId) || geom.distanceMeters <= 170) {
+          newlyPassed.push({
+            placeId: b.placeId,
+            name: b.name,
+            categoryLabel,
+            archetype: b.archetype,
+            side: geom.side,
+            distanceMeters: geom.distanceMeters,
+            roadName: currentRoadName,
+            passedAt: nowMs,
+            passedTimeLabel: formatShortTime(nowMs),
+          });
+          alreadyPassedIds.add(b.placeId);
+        }
+      }
+
+      return {
+        ...b,
+        categoryLabel,
+        side: geom.side,
+        distanceMeters: geom.distanceMeters,
+        alongTrackMeters: geom.alongTrackMeters,
+        lateralMeters: geom.lateralMeters,
+        status,
+      };
+    })
+    .sort((a, b) => a.distanceMeters - b.distanceMeters);
+
+  const passingCandidates = trackedBuildings.filter((b) => b.status === 'passing');
+  const passingNowBuilding = passingCandidates[0] ?? null;
+
+  const passedBuildings =
+    newlyPassed.length > 0
+      ? [
+          ...newlyPassed,
+          ...prev.passedBuildings.filter(
+            (existing) => !newlyPassed.some((n) => n.placeId === existing.placeId)
+          ),
+        ].slice(0, 20)
+      : prev.passedBuildings;
+
+  const justPassedBuilding = passedBuildings[0] ?? prev.justPassedBuilding;
+
+  return {
+    currentRoadName,
+    justPassedRoad,
+    passedRoads,
+    trackedBuildings,
+    passingNowBuilding,
+    justPassedBuilding,
+    passedBuildings,
+    seenAheadIds: Array.from(seenAheadSet).slice(-60),
+  };
+}
+
+/**
+ * Smoothly samples a point & compass heading at an exact distance (in meters) along a route polyline.
+ */
+export function sampleRoutePointAtDistance(
+  path: LatLngLiteral[],
+  distanceMeters: number
+): {
+  position: LatLngLiteral;
+  headingDeg: number;
+  reachedEnd: boolean;
+  totalLengthMeters: number;
+} {
+  if (path.length === 0) {
+    return {
+      position: { lat: 0, lng: 0 },
+      headingDeg: 0,
+      reachedEnd: true,
+      totalLengthMeters: 0,
+    };
+  }
+  if (path.length === 1) {
+    return {
+      position: path[0],
+      headingDeg: 0,
+      reachedEnd: true,
+      totalLengthMeters: 0,
+    };
+  }
+
+  let totalLengthMeters = 0;
+  const segLengths: number[] = [];
+  for (let i = 0; i < path.length - 1; i++) {
+    const segLen = haversineMeters(path[i], path[i + 1]);
+    segLengths.push(segLen);
+    totalLengthMeters += segLen;
+  }
+
+  const clampedDist = Math.max(0, Math.min(distanceMeters, totalLengthMeters));
+  let walked = 0;
+  for (let i = 0; i < segLengths.length; i++) {
+    const segLen = segLengths[i];
+    if (walked + segLen >= clampedDist || i === segLengths.length - 1) {
+      const t = segLen > 0.01 ? Math.max(0, Math.min(1, (clampedDist - walked) / segLen)) : 0;
+      const a = path[i];
+      const b = path[i + 1];
+      return {
+        position: {
+          lat: a.lat + (b.lat - a.lat) * t,
+          lng: a.lng + (b.lng - a.lng) * t,
+        },
+        headingDeg: computeBearingDegrees(a, b),
+        reachedEnd: distanceMeters >= totalLengthMeters - 1,
+        totalLengthMeters,
+      };
+    }
+    walked += segLen;
+  }
+
+  const lastIdx = path.length - 1;
+  return {
+    position: path[lastIdx],
+    headingDeg: computeBearingDegrees(path[lastIdx - 1], path[lastIdx]),
+    reachedEnd: true,
+    totalLengthMeters,
   };
 }

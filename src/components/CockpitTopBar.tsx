@@ -1,9 +1,17 @@
 import React from 'react';
 import { CloudRain, CloudFog, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
-import { CockpitLayoutMode, GearState, WeatherCondition } from '../types/trip';
+import {
+  AccelerationTelemetry,
+  CockpitLayoutMode,
+  DrivingState,
+  GearState,
+  WeatherCondition,
+} from '../types/trip';
 
 interface CockpitTopBarProps {
   gear: GearState;
+  drivingState: DrivingState;
+  acceleration: AccelerationTelemetry;
   weather: WeatherCondition;
   soundEnabled: boolean;
   layoutMode: CockpitLayoutMode;
@@ -36,8 +44,62 @@ const MOBILE_PANES: Array<{ id: 'reality' | 'map' | 'camera' | 'controls'; label
   { id: 'controls', label: 'Drive & Alerts' },
 ];
 
+function getActiveGearStyle(
+  gear: GearState,
+  drivingState: DrivingState,
+  accel: AccelerationTelemetry
+): { activeClass: string; dynamicsBadgeClass: string; dynamicsText: string } {
+  if (drivingState === 'stop_and_wait') {
+    return {
+      activeClass:
+        'text-amber-200 font-semibold px-2 py-0.5 bg-amber-950/75 border border-amber-500/70 rounded cockpit-pulse-hold',
+      dynamicsBadgeClass: 'text-amber-300 border-amber-500/40 bg-amber-950/45',
+      dynamicsText: 'HOLD',
+    };
+  }
+  if (gear === 'D') {
+    if (accel.state === 'accelerating') {
+      return {
+        activeClass:
+          'text-emerald-200 font-semibold px-2 py-0.5 bg-emerald-950/80 border border-emerald-400/75 rounded cockpit-pulse-accel',
+        dynamicsBadgeClass: 'text-emerald-300 border-emerald-500/45 bg-emerald-950/45',
+        dynamicsText: `ACCEL ${accel.mps2 >= 0 ? '+' : ''}${accel.mps2.toFixed(1)}`,
+      };
+    }
+    if (accel.state === 'braking') {
+      return {
+        activeClass:
+          'text-rose-100 font-semibold px-2 py-0.5 bg-rose-950/85 border border-rose-500/80 rounded cockpit-pulse-brake',
+        dynamicsBadgeClass: 'text-rose-300 border-rose-500/50 bg-rose-950/50',
+        dynamicsText: `BRAKE ${accel.mps2.toFixed(1)}`,
+      };
+    }
+    return {
+      activeClass:
+        'text-sky-100 font-semibold px-2 py-0.5 bg-sky-950/75 border border-sky-400/65 rounded cockpit-pulse-cruise',
+      dynamicsBadgeClass: 'text-sky-300 border-sky-500/40 bg-sky-950/40',
+      dynamicsText: 'CRUISE',
+    };
+  }
+  if (accel.state === 'braking') {
+    return {
+      activeClass:
+        'text-rose-100 font-semibold px-2 py-0.5 bg-rose-950/80 border border-rose-500/75 rounded cockpit-pulse-brake',
+      dynamicsBadgeClass: 'text-rose-300 border-rose-500/45 bg-rose-950/45',
+      dynamicsText: 'YIELD BRAKE',
+    };
+  }
+  return {
+    activeClass: 'text-white font-semibold px-2 py-0.5 bg-[#1E2430] border border-[#334155] rounded',
+    dynamicsBadgeClass: 'text-slate-400 border-[#263042] bg-[#141821]',
+    dynamicsText: 'STANDBY',
+  };
+}
+
 export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   gear,
+  drivingState,
+  acceleration,
   weather,
   soundEnabled,
   layoutMode,
@@ -52,25 +114,29 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
     onChangeWeather(WEATHERS[(idx + 1) % WEATHERS.length].id);
   };
   const activeWeather = WEATHERS.find((w) => w.id === weather) ?? WEATHERS[0];
+  const gearStyle = getActiveGearStyle(gear, drivingState, acceleration);
 
   return (
     <header className="shrink-0 border-b border-[#232834] bg-[#0E1117]">
       <div className="h-12 md:h-14 px-3 md:px-5 flex items-center justify-between gap-4 md:gap-8">
-        {/* Zone 1: Brand Title + Gear Indicator */}
-        <div className="flex items-center gap-3.5 shrink-0">
+        {/* Zone 1: Brand Title + Dynamic Acceleration Gear Indicator */}
+        <div className="flex items-center gap-3 shrink-0">
           <span className="font-display text-sm md:text-base font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
             IndiaDrive AI
           </span>
           <div
             className="hidden sm:flex items-center gap-1 text-xs font-mono-tabular text-slate-500"
-            aria-label={`Vehicle gear ${gear}`}
+            aria-label={`Vehicle gear ${gear}, ${acceleration.label}`}
+            data-testid="gear-status-strip"
+            data-accel-state={acceleration.state}
           >
             {(['P', 'R', 'N', 'D'] as GearState[]).map((g) => (
               <span
                 key={g}
+                data-active-gear={g === gear ? 'true' : undefined}
                 className={
                   g === gear
-                    ? 'text-white font-semibold px-1.5 py-0.5 bg-[#1E2430] rounded'
+                    ? `${gearStyle.activeClass} transition-colors duration-300`
                     : 'px-1 py-0.5 text-slate-600'
                 }
               >
@@ -78,6 +144,12 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
               </span>
             ))}
           </div>
+          <span
+            className={`hidden md:inline-flex items-center px-2 py-0.5 text-[10px] font-mono-tabular font-semibold rounded border transition-colors duration-300 whitespace-nowrap ${gearStyle.dynamicsBadgeClass}`}
+            data-testid="topbar-accel-badge"
+          >
+            {gearStyle.dynamicsText}
+          </span>
         </div>
 
         {/* Zone 2: Clean Single-Line Layout Links */}

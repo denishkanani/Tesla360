@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Large AI Model Weights & Datasets (download locally via scripts)
+models/*.pt
+models/*.onnx
+models/*.engine
+datasets/*
+!datasets/.gitkeep
+!models/.gitkeep
+
+# Frontend (Stage 13)
+frontend/node_modules/
+frontend/dist/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
