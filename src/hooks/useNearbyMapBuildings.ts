@@ -27,19 +27,12 @@ export function mapPlaceTypeToArchetype(primaryType: string | null | undefined):
   return 'apartment';
 }
 
-function isQuotaError(err: unknown): boolean {
-  const msg = String(err instanceof Error ? err.message : err);
-  return (
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('OVER_QUERY_LIMIT') ||
-    msg.includes('429') ||
-    msg.includes('Quota')
-  );
-}
+const PLACES_QUOTA_OR_BILLING_RE =
+  /quota|maps-no-account|over_query_limit|request_denied|billing|apinotactivated|not authorized|resource_exhausted|429/i;
 
 /**
  * Fetches genuine nearby buildings and landmarks around the active vehicle location
- * using Google Maps Places API (New) `Place.searchNearby`, throttled cleanly (>= 350m move)
+ * using Google Maps Places API (New) `Place.searchNearby`, throttled cleanly (>= 260m move)
  * with zero retry storms and strict zero-hallucination provenance.
  */
 export function useNearbyMapBuildings(
@@ -66,7 +59,7 @@ export function useNearbyMapBuildings(
     if (lastFetchedKeyRef.current === posKey) return;
 
     const prevPos = lastPosRef.current;
-    if (prevPos && haversineMeters(prevPos, position) < 160) {
+    if (prevPos && haversineMeters(prevPos, position) < 260) {
       return;
     }
 
@@ -142,16 +135,8 @@ export function useNearbyMapBuildings(
       .catch((err: unknown) => {
         if (cancelled) return;
         lastFetchedKeyRef.current = posKey;
-        if (isQuotaError(err)) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          serviceBlockedRef.current = true;
-        }
         const msg = String(err instanceof Error ? err.message : err);
-        if (
-          msg.includes('REQUEST_DENIED') ||
-          msg.includes('Billing') ||
-          msg.includes('ApiNotActivated')
-        ) {
+        if (PLACES_QUOTA_OR_BILLING_RE.test(msg)) {
           serviceBlockedRef.current = true;
         }
       });

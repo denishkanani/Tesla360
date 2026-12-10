@@ -20,6 +20,7 @@ import {
   estimateDistanceMeters,
   estimateLaneIndex,
   evaluatePersonAuthenticity,
+  formatRealObjectLabel,
   mapCocoClass,
 } from '../utils/perceptionEngine';
 
@@ -34,6 +35,7 @@ interface LiveCameraFeedProps {
   onSelectSlot: (slot: CameraSlot) => void;
   onTogglePrototypeTest: () => void;
   onModelStatusChange?: (status: 'idle' | 'loading' | 'ready' | 'fastapi') => void;
+  onRegisterSnapshotter?: (fn: (() => string | null) | null) => void;
   onDetectionsUpdate: (
     objects: DetectedPerceptionObject[],
     source: VisionEngineSource,
@@ -59,6 +61,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   onSelectSlot,
   onTogglePrototypeTest,
   onModelStatusChange,
+  onRegisterSnapshotter,
   onDetectionsUpdate,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -91,6 +94,34 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   useEffect(() => {
     onModelStatusChange?.(modelStatus);
   }, [modelStatus, onModelStatusChange]);
+
+  useEffect(() => {
+    if (!onRegisterSnapshotter) return;
+    const captureFrame = (): string | null => {
+      try {
+        const snap = document.createElement('canvas');
+        snap.width = 640;
+        snap.height = 360;
+        const ctx = snap.getContext('2d');
+        if (!ctx) return null;
+        ctx.fillStyle = '#0B0F17';
+        ctx.fillRect(0, 0, snap.width, snap.height);
+        const video = videoRef.current;
+        if (cameraActive && video && video.readyState >= 2) {
+          ctx.drawImage(video, 0, 0, snap.width, snap.height);
+        }
+        const overlay = overlayCanvasRef.current;
+        if (overlay) {
+          ctx.drawImage(overlay, 0, 0, snap.width, snap.height);
+        }
+        return snap.toDataURL('image/jpeg', 0.78);
+      } catch {
+        return null;
+      }
+    };
+    onRegisterSnapshotter(captureFrame);
+    return () => onRegisterSnapshotter(null);
+  }, [cameraActive, onRegisterSnapshotter]);
 
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -293,8 +324,12 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           waterlogging: 'WATER',
           speed_breaker: 'BUMP',
           debris: 'DEBRIS',
+          stop_sign: 'STOP SIGN',
         };
-        const name = shortClass[obj.className] ?? obj.className.toUpperCase();
+        const name =
+          obj.className === 'real_object'
+            ? (obj.rawCocoClass ?? obj.label).toUpperCase().slice(0, 14)
+            : shortClass[obj.className] ?? obj.className.toUpperCase();
         return `${name} · ${confPct}% · ${obj.distanceMeters}m`;
       };
 
@@ -563,10 +598,20 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
                   if (mapped !== 'pedestrian' && p.score < minConfRef.current) return;
 
+                  const prettyLabel =
+                    mapped === 'real_object'
+                      ? formatRealObjectLabel(p.class)
+                      : mapped === 'stop_sign'
+                      ? 'Stop Sign'
+                      : wrongSide
+                      ? `Oncoming ${mapped}`
+                      : formatRealObjectLabel(mapped.replace('_', ' '));
+
                   detected.push({
                     id: `tf-${idx}-${mapped}`,
                     className: mapped,
-                    label: wrongSide ? `Oncoming ${mapped}` : mapped.replace('_', ' '),
+                    label: prettyLabel,
+                    rawCocoClass: p.class,
                     confidence: Number(p.score.toFixed(2)),
                     bboxNorm: [nx, ny, nw, nh],
                     laneIndex: estimateLaneIndex(cx),
@@ -576,7 +621,12 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                       relSpeedKmh < -10 ? Number((dist / Math.abs(relSpeedKmh / 3.6)).toFixed(1)) : null,
                     wrongSide,
                     aggressiveWeave,
-                    riskLevel: wrongSide || aggressiveWeave || dist < 9 ? 'critical' : dist < 16 ? 'caution' : 'nominal',
+                    riskLevel:
+                      wrongSide || aggressiveWeave || (mapped !== 'real_object' && dist < 9)
+                        ? 'critical'
+                        : dist < 16
+                        ? 'caution'
+                        : 'nominal',
                     cameraSlot: activeSlot,
                     source: 'live_ai',
                     trackedFrames,

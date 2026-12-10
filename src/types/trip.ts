@@ -89,6 +89,38 @@ export type VisionEngineSource =
 
 export type GpsSourceMode = 'waiting' | 'live_device' | 'manual_origin' | 'route_preview';
 
+export type WorldRenderMode = 'auto_real' | 'live_objects_only' | 'map_corridor';
+
+export type FloatingMiniMode = 'none' | 'camera' | '3d';
+
+export interface SceneContextSummary {
+  environmentType: 'live_objects' | 'urban_corridor' | 'open_road' | 'standby';
+  label: string;
+  detail: string;
+  realObjectsCount: number;
+  realBuildingsCount: number;
+}
+
+export interface TripComputerMetrics {
+  tripDistanceMeters: number;
+  maxSpeedKmh: number;
+  avgSpeedKmh: number;
+  driveSeconds: number;
+  estimatedWhPerKm: number;
+}
+
+export interface IncidentSnapshot {
+  id: string;
+  capturedAt: string;
+  timestampMs: number;
+  roadName: string;
+  speedKmh: number;
+  visionSource: VisionEngineSource;
+  summary: string;
+  objectsCount: number;
+  imageDataUrl: string | null;
+}
+
 export type DetectedObjectClass =
   | 'car'
   | 'motorcycle'
@@ -98,6 +130,8 @@ export type DetectedObjectClass =
   | 'pedestrian'
   | 'animal'
   | 'traffic_light'
+  | 'stop_sign'
+  | 'real_object'
   | 'pothole'
   | 'speed_breaker'
   | 'waterlogging'
@@ -177,6 +211,8 @@ export interface DetectedPerceptionObject {
   authenticity?: PersonAuthenticityStatus;
   /** Plain-language explanation for the verification verdict */
   authenticityReason?: string;
+  /** Original raw COCO/YOLO class name for real-world physical objects (e.g., chair, laptop, stop sign) */
+  rawCocoClass?: string;
 }
 
 export interface SafetyAlert {

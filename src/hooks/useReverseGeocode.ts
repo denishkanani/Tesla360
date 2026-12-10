@@ -14,12 +14,19 @@ const INITIAL_UNAVAILABLE: LiveRoadContext = {
   updatedAt: null,
 };
 
+const QUOTA_OR_BILLING_RE =
+  /quota|maps-no-account|over_query_limit|request_denied|billing|apinotactivated|not authorized|resource_exhausted|429/i;
+
 /**
  * Reverse-geocodes the active GPS or manual coordinate via genuine Google Maps Geocoding API.
- * Throttles API calls (>= 45m move or >= 15s elapsed) and returns explicit unavailable status
- * whenever GPS position or network connectivity is absent.
+ * Skips redundant calls when route steps already provide genuine road names, throttles live GPS
+ * calls (>= 180m move and >= 30s elapsed), and latches cleanly on quota/billing errors.
  */
-export function useReverseGeocode(position: LatLngLiteral | null, online: boolean): LiveRoadContext {
+export function useReverseGeocode(
+  position: LatLngLiteral | null,
+  online: boolean,
+  skipGeocode = false
+): LiveRoadContext {
   const geocodingLib = useMapsLibrary('geocoding');
   const [context, setContext] = useState<LiveRoadContext>(INITIAL_UNAVAILABLE);
 
@@ -35,7 +42,7 @@ export function useReverseGeocode(position: LatLngLiteral | null, online: boolea
       return;
     }
 
-    if (serviceBlockedRef.current || !geocodingLib) return;
+    if (skipGeocode || serviceBlockedRef.current || !geocodingLib) return;
     if (!geocoderRef.current) {
       geocoderRef.current = new geocodingLib.Geocoder();
     }
@@ -45,7 +52,7 @@ export function useReverseGeocode(position: LatLngLiteral | null, online: boolea
     const distMoved = prevPos ? haversineMeters(prevPos, position) : Infinity;
     const elapsedMs = now - lastQueryTsRef.current;
 
-    if (prevPos && distMoved < 45 && elapsedMs < 15000) {
+    if (prevPos && (distMoved < 180 || elapsedMs < 30000)) {
       return;
     }
 
@@ -62,13 +69,7 @@ export function useReverseGeocode(position: LatLngLiteral | null, online: boolea
       .catch((err: unknown) => {
         if (cancelled) return;
         const msg = String(err instanceof Error ? err.message : err);
-        if (
-          msg.includes('Billing') ||
-          msg.includes('REQUEST_DENIED') ||
-          msg.includes('ApiNotActivated') ||
-          msg.includes('not authorized') ||
-          msg.includes('OVER_QUERY_LIMIT')
-        ) {
+        if (QUOTA_OR_BILLING_RE.test(msg)) {
           serviceBlockedRef.current = true;
         }
         setContext((prev) =>
@@ -79,7 +80,7 @@ export function useReverseGeocode(position: LatLngLiteral | null, online: boolea
     return () => {
       cancelled = true;
     };
-  }, [position?.lat, position?.lng, online, geocodingLib]);
+  }, [position?.lat, position?.lng, online, skipGeocode, geocodingLib]);
 
   return context;
 }

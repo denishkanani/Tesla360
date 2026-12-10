@@ -3,6 +3,7 @@ import { Loader2, MapPin, RotateCcw, Search, X } from 'lucide-react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { useAutocompleteSuggestions } from '../hooks/useAutocompleteSuggestions';
 import { LatLngLiteral, RealPlace } from '../types/trip';
+import { isValidLatLng, sanitizePlaceQuery } from '../utils/validation';
 
 interface PlaceSearchInputProps {
   label: string;
@@ -39,8 +40,9 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
     return opts;
   }, [biasCenter]);
 
+  const sanitizedQuery = useMemo(() => sanitizePlaceQuery(inputValue, 120), [inputValue]);
   const { suggestions, isLoading, error, retry, resetSession } = useAutocompleteSuggestions(
-    inputValue,
+    sanitizedQuery,
     requestOptions
   );
 
@@ -64,14 +66,24 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
           return;
         }
 
+        const coords = { lat: loc.lat(), lng: loc.lng() };
+        if (!isValidLatLng(coords)) {
+          setDetailError('Selected place returned invalid coordinates.');
+          setFetchingDetails(false);
+          return;
+        }
+
         const resolved: RealPlace = {
-          placeId: place.id || suggestion.placePrediction.placeId || `${loc.lat()},${loc.lng()}`,
-          name: place.displayName || suggestion.placePrediction.mainText?.text || 'Selected Location',
-          address: place.formattedAddress || suggestion.placePrediction.text.text,
-          location: {
-            lat: loc.lat(),
-            lng: loc.lng(),
-          },
+          placeId: place.id || suggestion.placePrediction.placeId || `${coords.lat},${coords.lng}`,
+          name: sanitizePlaceQuery(
+            place.displayName || suggestion.placePrediction.mainText?.text || 'Selected Location',
+            140
+          ),
+          address: sanitizePlaceQuery(
+            place.formattedAddress || suggestion.placePrediction.text.text,
+            240
+          ),
+          location: coords,
         };
 
         setInputValue('');

@@ -7,7 +7,9 @@ import {
   ArrowRight,
   Building2,
   CircleDot,
+  Move3d,
   Navigation,
+  RotateCcw,
   ShieldAlert,
   Users,
 } from 'lucide-react';
@@ -23,19 +25,24 @@ import {
   NearbyMapBuilding,
   PassByTrackerState,
   RouteSummary,
+  SceneContextSummary,
   TrackedMapBuilding,
   TrafficDensityStatus,
   TrafficSignalState,
   VisionEngineSource,
   WeatherCondition,
+  WorldRenderMode,
 } from '../types/trip';
 import {
+  createBarkTexture,
   createBuildingSignboardTexture,
   createHighwaySignTexture,
   createIndianAsphaltTextures,
   createIndianBuildingFacadeTexture,
   createKerbsTexture,
+  createSidewalkPaverTexture,
   createSkyDomeTexture,
+  createTreeFoliageTexture,
   createVergeGroundTexture,
 } from '../three/proceduralTextures';
 import {
@@ -43,21 +50,13 @@ import {
   createIndianBuildingGroup,
   createIndianStreetlight,
   createPerceptionActorGroup,
+  createRealisticAvenueTree,
   createTeslaEgoVehicle,
 } from '../three/realityModels';
 import { formatDistanceKm } from '../utils/tripEngine';
 
 const LANE_X = [-3.6, 0, 3.6];
 const CHUNK_WRAP_SPAN = 144; // -120 to +24
-
-const ARCHETYPE_FALLBACK_ORDER: BuildingArchetype[] = [
-  'it_tower',
-  'shop_complex',
-  'apartment',
-  'heritage',
-  'hospital_civic',
-  'mall_plaza',
-];
 
 const ARCHETYPE_ACCENT_HEX: Record<BuildingArchetype, string> = {
   it_tower: '#38bdf8',
@@ -86,9 +85,14 @@ interface RealityView3DProps {
   trafficDensity: TrafficDensityStatus;
   parkingMode: boolean;
   cameraViewMode: 'chase' | 'overhead';
+  cameraElevationPct?: number;
+  worldMode?: WorldRenderMode;
+  sceneContext?: SceneContextSummary;
+  compactMini?: boolean;
   blindSpotLeftBlocked: boolean;
   blindSpotRightBlocked: boolean;
   onSelectCameraAngle?: (mode: 'chase' | 'overhead') => void;
+  onChangeWorldMode?: (mode: WorldRenderMode) => void;
   onRequestLaneChange?: (direction: LaneChangeDirection) => void;
   onSelectObjectClass?: (slot: CameraSlot) => void;
 }
@@ -106,62 +110,85 @@ interface WeatherLightingPreset {
   sunColor: number;
   sunIntensity: number;
   asphaltRoughness: number;
+  headlightOpacity: number;
+  skylineColor: number;
+  exposure: number;
 }
 
-// Authentic dark Tesla FSD / Waymo automotive perception lighting calibrated to horizon fog
+// Natural real-world daylight / monsoon / fog / urban night outdoor lighting calibrated to horizon fog
 const WEATHER_LIGHTING: Record<WeatherCondition, WeatherLightingPreset> = {
   clear: {
-    fogColor: 0x172235,
-    fogNear: 46,
-    fogFar: 155,
-    hemiSky: 0x94b8e0,
-    hemiGround: 0x161d29,
-    hemiIntensity: 0.95,
-    sunColor: 0xe6f0ff,
-    sunIntensity: 1.95,
-    asphaltRoughness: 0.78,
+    fogColor: 0xd0dfec,
+    fogNear: 58,
+    fogFar: 178,
+    hemiSky: 0xbad9f7,
+    hemiGround: 0x7c746a,
+    hemiIntensity: 1.08,
+    sunColor: 0xfff3de,
+    sunIntensity: 2.35,
+    asphaltRoughness: 0.84,
+    headlightOpacity: 0.12,
+    skylineColor: 0x9aaec2,
+    exposure: 1.06,
   },
   monsoon: {
-    fogColor: 0x1d2a3d,
-    fogNear: 34,
-    fogFar: 128,
-    hemiSky: 0x7a96b8,
-    hemiGround: 0x121822,
-    hemiIntensity: 0.85,
-    sunColor: 0xcbe0f8,
-    sunIntensity: 1.25,
-    asphaltRoughness: 0.18, // Wet rainwater specular sheen
+    fogColor: 0x6b7c8e,
+    fogNear: 36,
+    fogFar: 132,
+    hemiSky: 0x9ab0c4,
+    hemiGround: 0x454d56,
+    hemiIntensity: 0.94,
+    sunColor: 0xd8e5f2,
+    sunIntensity: 1.35,
+    asphaltRoughness: 0.16, // Wet rainwater specular sheen
+    headlightOpacity: 0.45,
+    skylineColor: 0x5c6d7e,
+    exposure: 1.0,
   },
   fog: {
-    fogColor: 0x2b384c,
-    fogNear: 20,
-    fogFar: 86,
-    hemiSky: 0xaabbd0,
-    hemiGround: 0x1e2736,
-    hemiIntensity: 1.05,
-    sunColor: 0xdbe6f2,
-    sunIntensity: 0.95,
-    asphaltRoughness: 0.65,
+    fogColor: 0xcfd9e2,
+    fogNear: 18,
+    fogFar: 82,
+    hemiSky: 0xdbe5ee,
+    hemiGround: 0x78828c,
+    hemiIntensity: 1.12,
+    sunColor: 0xf1f5f9,
+    sunIntensity: 1.15,
+    asphaltRoughness: 0.66,
+    headlightOpacity: 0.35,
+    skylineColor: 0xaab7c4,
+    exposure: 1.02,
   },
   night: {
-    fogColor: 0x0f1829,
-    fogNear: 38,
-    fogFar: 138,
-    hemiSky: 0x476184,
-    hemiGround: 0x090d14,
-    hemiIntensity: 0.68,
+    fogColor: 0x131d2e,
+    fogNear: 36,
+    fogFar: 136,
+    hemiSky: 0x49658a,
+    hemiGround: 0x111722,
+    hemiIntensity: 0.56,
     sunColor: 0x93c5fd,
-    sunIntensity: 1.05,
-    asphaltRoughness: 0.56,
+    sunIntensity: 0.85,
+    asphaltRoughness: 0.52,
+    headlightOpacity: 0.72,
+    skylineColor: 0x1a263a,
+    exposure: 1.04,
   },
 };
 
 export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglError, setWebglError] = useState(false);
+  const [isDraggingOrbit, setIsDraggingOrbit] = useState(false);
+  const [isOrbited, setIsOrbited] = useState(false);
+  const orbitRef = useRef({ yaw: 0, pitch: 0, zoom: 1 });
 
   const stateRef = useRef(props);
   stateRef.current = props;
+
+  const resetOrbit = () => {
+    orbitRef.current = { yaw: 0, pitch: 0, zoom: 1 };
+    setIsOrbited(false);
+  };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -195,7 +222,8 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    const initialPreset = WEATHER_LIGHTING[stateRef.current.weather];
+    renderer.toneMappingExposure = initialPreset.exposure;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -216,7 +244,6 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     const scene = new THREE.Scene();
-    const initialPreset = WEATHER_LIGHTING[stateRef.current.weather];
     scene.fog = new THREE.Fog(initialPreset.fogColor, initialPreset.fogNear, initialPreset.fogFar);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -224,13 +251,13 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(
-      52,
+      46,
       (container.clientWidth || 720) / (container.clientHeight || 560),
       0.2,
       260
     );
-    camera.position.set(0, 5.4, 11.8);
-    camera.lookAt(0, 1.1, -22);
+    camera.position.set(0, 3.6, 9.2);
+    camera.lookAt(0, 1.7, -26);
 
     // Dark Automotive Spatial Perception Sky Dome
     const skyTextures: Record<WeatherCondition, THREE.CanvasTexture> = {
@@ -270,16 +297,17 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     sunLight.shadow.normalBias = 0.02;
     scene.add(sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.72);
-    rimLight.position.set(-18, 14, -28);
+    const rimLight = new THREE.DirectionalLight(0xc2dcf5, 0.55);
+    rimLight.position.set(-22, 18, -28);
     scene.add(rimLight);
 
-    // 1. Calibrated Obsidian-Slate Architectural Spatial Ground Plane (Zero cartoon green grass)
+    // 1. Realistic Sunlit Urban Concrete & Stone Ground Plane (Zero sci-fi grid)
     const vergeTex = createVergeGroundTexture(maxAniso);
     const groundMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
       map: vergeTex,
-      roughness: 0.9,
-      metalness: 0.08,
+      roughness: 0.92,
+      metalness: 0.03,
     });
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(340, 340), groundMat);
     ground.rotation.x = -Math.PI / 2;
@@ -287,15 +315,16 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     ground.receiveShadow = true;
     scene.add(ground);
 
-    // 2. Dark Weathered Bitumen Multi-Lane Road Surface (PBR albedo, roughness & aggregate bump)
+    // 2. Weathered Indian Bitumen Multi-Lane Avenue Surface (PBR albedo, roughness & aggregate bump)
     const asphalt = createIndianAsphaltTextures(maxAniso);
     const roadMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
       map: asphalt.map,
       roughnessMap: asphalt.roughnessMap,
       bumpMap: asphalt.bumpMap,
-      bumpScale: 0.03,
+      bumpScale: 0.028,
       roughness: initialPreset.asphaltRoughness,
-      metalness: 0.12,
+      metalness: 0.08,
     });
     const roadSurface = new THREE.Mesh(new THREE.PlaneGeometry(11.6, 160), roadMat);
     roadSurface.rotation.x = -Math.PI / 2;
@@ -303,27 +332,16 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     roadSurface.receiveShadow = true;
     scene.add(roadSurface);
 
-    // Calibrated LiDAR / FSD Metric Distance Range Arcs on the Road Surface (10m, 20m, 35m)
-    [10, 20, 35].forEach((dist) => {
-      const arc = new THREE.Mesh(
-        new THREE.RingGeometry(dist - 0.05, dist + 0.05, 48, 1, Math.PI * 0.25, Math.PI * 0.5),
-        new THREE.MeshBasicMaterial({
-          color: 0x38bdf8,
-          side: THREE.DoubleSide,
-          transparent: true,
-          opacity: dist === 10 ? 0.24 : dist === 20 ? 0.16 : 0.1,
-          depthWrite: false,
-        })
-      );
-      arc.rotation.x = -Math.PI / 2;
-      arc.position.set(0, 0.017, 0);
-      scene.add(arc);
-    });
-
-    // Dark Architectural Concrete Sidewalks + Weathered Kerbstones
+    // Authentic Indian Interlocking Footpath Pavers + Weathered Kerbstones
     const kerbTex = createKerbsTexture(maxAniso);
-    const kerbMat = new THREE.MeshStandardMaterial({ map: kerbTex, roughness: 0.8 });
-    const sidewalkMat = new THREE.MeshStandardMaterial({ color: 0x1c2330, roughness: 0.88, metalness: 0.06 });
+    const sidewalkTex = createSidewalkPaverTexture(maxAniso);
+    const kerbMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: kerbTex, roughness: 0.85 });
+    const sidewalkMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: sidewalkTex,
+      roughness: 0.9,
+      metalness: 0.02,
+    });
 
     [-6.05, 6.05].forEach((kx) => {
       const kerb = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 160), kerbMat);
@@ -331,30 +349,18 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       kerb.receiveShadow = true;
       scene.add(kerb);
     });
-    [-7.3, 7.3].forEach((sx) => {
-      const walk = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.12, 160), sidewalkMat);
+    [-7.65, 7.65].forEach((sx) => {
+      const walk = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.12, 160), sidewalkMat);
       walk.position.set(sx, 0.04, -52);
       walk.receiveShadow = true;
       scene.add(walk);
     });
 
-    // Galvanized Dark-Steel Highway Crash-Barrier W-Beam Guardrail
-    const guardrailMat = new THREE.MeshStandardMaterial({
-      color: 0x475569,
-      metalness: 0.82,
-      roughness: 0.32,
-    });
-    [-6.38, 6.38].forEach((gx) => {
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.22, 160), guardrailMat);
-      beam.position.set(gx, 0.62, -52);
-      scene.add(beam);
-    });
-
-    // Crisp Painted Highway Lane Markings
+    // Crisp Painted Indian Road Markings (Double-amber center/edge + crisp white lane dashes)
     const addPaintedLine = (xPos: number, colorHex: number, w: number) => {
       const mat = new THREE.MeshStandardMaterial({
         color: colorHex,
-        roughness: 0.65,
+        roughness: 0.72,
         polygonOffset: true,
         polygonOffsetFactor: -1,
         polygonOffsetUnits: -1,
@@ -364,16 +370,15 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       strip.position.set(xPos, 0.012, -52);
       scene.add(strip);
     };
-    addPaintedLine(-5.46, 0xd97706, 0.1);
-    addPaintedLine(-5.24, 0xd97706, 0.1);
-    addPaintedLine(5.46, 0xcbd5e1, 0.11);
+    addPaintedLine(-5.46, 0xeab308, 0.1);
+    addPaintedLine(-5.24, 0xeab308, 0.1);
+    addPaintedLine(5.46, 0xf1f5f9, 0.11);
 
-    // Scrolling White Dashed Lane Dividers + Junction Zebra Crossings
-    const dashGeo = new THREE.PlaneGeometry(0.13, 2.4);
+    const dashGeo = new THREE.PlaneGeometry(0.14, 2.5);
     dashGeo.rotateX(-Math.PI / 2);
     const dashMat = new THREE.MeshStandardMaterial({
-      color: 0xdbe4f0,
-      roughness: 0.68,
+      color: 0xf1f5f9,
+      roughness: 0.72,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -401,34 +406,41 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     }
     scene.add(crosswalkGroup);
 
-    // Distant Monochrome Urban Skyline Silhouette along Horizon
+    // Distant horizon skyline group (ONLY visible when genuine real map buildings exist in corridor)
+    const skylineGroup = new THREE.Group();
     const skylineMat = new THREE.MeshStandardMaterial({
-      color: 0x0e1522,
-      roughness: 0.9,
-      metalness: 0.1,
+      color: initialPreset.skylineColor,
+      roughness: 0.92,
+      metalness: 0.05,
     });
     const skylineSpecs: Array<[number, number, number]> = [
-      [-58, 28, 16],
-      [-42, 36, 14],
-      [-26, 22, 12],
-      [-12, 30, 10],
-      [14, 34, 12],
-      [28, 26, 13],
-      [44, 40, 15],
-      [62, 24, 16],
+      [-62, 30, 16],
+      [-44, 42, 14],
+      [-28, 25, 13],
+      [-12, 34, 11],
+      [14, 38, 13],
+      [30, 28, 14],
+      [46, 44, 15],
+      [64, 26, 16],
     ];
     skylineSpecs.forEach(([sx, sh, sw]) => {
       const tower = new THREE.Mesh(new THREE.BoxGeometry(sw, sh, 10), skylineMat);
-      tower.position.set(sx, sh / 2, -132);
-      scene.add(tower);
+      tower.position.set(sx, sh / 2, -142);
+      skylineGroup.add(tower);
     });
+    skylineGroup.visible = false;
+    scene.add(skylineGroup);
 
-    // Scrolling Sleek Architectural Streetlights + NHAI Highway Gantry (ZERO cartoon trees or flower balls!)
-    const scrollingProps: Array<{ obj: THREE.Object3D; baseZ: number }> = [];
-    const registerScrollProp = (obj: THREE.Object3D, baseZ: number) => {
+    const shadowTex = createContactShadowTexture();
+    const foliageTex = createTreeFoliageTexture();
+    const barkTex = createBarkTexture();
+
+    // Scrolling Galvanized Streetlights + Grounded Multi-Part Botanical Avenue Trees + NHAI Overhead Gantry
+    const scrollingProps: Array<{ obj: THREE.Object3D; baseZ: number; kind: 'light' | 'tree' | 'gantry' }> = [];
+    const registerScrollProp = (obj: THREE.Object3D, baseZ: number, kind: 'light' | 'tree' | 'gantry') => {
       obj.position.z = baseZ;
       scene.add(obj);
-      scrollingProps.push({ obj, baseZ });
+      scrollingProps.push({ obj, baseZ, kind });
     };
 
     const facadeByArchetype: Record<BuildingArchetype, THREE.CanvasTexture> = {
@@ -445,24 +457,38 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       const bz = 14 - idx * 24;
 
       const slLeft = createIndianStreetlight(-1, stateRef.current.weather === 'night');
-      slLeft.position.set(-6.5, 0, bz);
-      registerScrollProp(slLeft, bz);
+      slLeft.position.set(-6.55, 0, bz);
+      registerScrollProp(slLeft, bz, 'light');
 
       const slRight = createIndianStreetlight(1, stateRef.current.weather === 'night');
-      slRight.position.set(6.5, 0, bz - 12);
-      registerScrollProp(slRight, bz - 12);
+      slRight.position.set(6.55, 0, bz - 12);
+      registerScrollProp(slRight, bz - 12, 'light');
+
+      const treeLeft = createRealisticAvenueTree(idx * 2 + 1, shadowTex, foliageTex, barkTex);
+      treeLeft.position.set(-8.25, 0.08, bz - 12);
+      registerScrollProp(treeLeft, bz - 12, 'tree');
+
+      const treeRight = createRealisticAvenueTree(idx * 2 + 4, shadowTex, foliageTex, barkTex);
+      treeRight.position.set(8.25, 0.08, bz);
+      registerScrollProp(treeRight, bz, 'tree');
     }
 
-    // Dynamic Multi-Part Monochrome Architectural 3D Buildings synced with real Google Maps nearby places
+    // Genuine-Only 3D Buildings Group — NEVER spawns fake fallback buildings when none exist nearby!
     const buildingsGroup = new THREE.Group();
     scene.add(buildingsGroup);
-    let scrollingBuildings: Array<{ obj: THREE.Object3D; baseZ: number }> = [];
+    let scrollingBuildings: Array<{
+      obj: THREE.Object3D;
+      baseZ: number;
+      placeId?: string;
+      geoSynced?: boolean;
+    }> = [];
     let dynamicSignTextures: THREE.CanvasTexture[] = [];
     let lastBuildingsSig = '';
 
     const rebuildBuildings = (
       nearby: NearbyMapBuilding[],
-      tracked: TrackedMapBuilding[]
+      tracked: TrackedMapBuilding[],
+      worldMode: WorldRenderMode
     ) => {
       while (buildingsGroup.children.length > 0) {
         buildingsGroup.remove(buildingsGroup.children[0]);
@@ -471,12 +497,56 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       dynamicSignTextures = [];
       scrollingBuildings = [];
 
-      const leftPool = tracked.length > 0
-        ? tracked.filter((b) => b.side === 'left')
-        : nearby.filter((_, i) => i % 2 === 0);
-      const rightPool = tracked.length > 0
-        ? tracked.filter((b) => b.side === 'right')
-        : nearby.filter((_, i) => i % 2 === 1);
+      // In live_objects_only mode or when no genuine Google Maps buildings exist, render ZERO synthetic buildings!
+      if (worldMode === 'live_objects_only') {
+        skylineGroup.visible = false;
+        return;
+      }
+
+      const realCount = tracked.length > 0 ? tracked.length : nearby.length;
+      if (realCount === 0) {
+        skylineGroup.visible = false;
+        return;
+      }
+
+      skylineGroup.visible = realCount >= 4;
+
+      // 1:1 Geo-Synced Building Placement when live tracked map coordinates exist
+      if (tracked.length > 0) {
+        tracked.slice(0, 12).forEach((tb, idx) => {
+          const archetype: BuildingArchetype = tb.archetype;
+          const sideSign: -1 | 1 = tb.side === 'left' ? -1 : 1;
+          const signTexForBuilding = createBuildingSignboardTexture(
+            tb.name,
+            ARCHETYPE_ACCENT_HEX[archetype],
+            maxAniso
+          );
+          dynamicSignTextures.push(signTexForBuilding);
+
+          const bGroup = createIndianBuildingGroup({
+            archetype,
+            sideSign,
+            seed: idx * 3 + tb.name.length,
+            facadeTexture: facadeByArchetype[archetype],
+            signTexture: signTexForBuilding,
+            shadowTex,
+          });
+          const lateralDist = Math.max(15.5, Math.min(28, Math.abs(tb.lateralMeters) * 0.32 + 15.5));
+          const mappedZ = Math.max(-118, Math.min(24, -tb.alongTrackMeters * 0.55));
+          bGroup.position.set(sideSign * lateralDist, 0, mappedZ);
+          buildingsGroup.add(bGroup);
+          scrollingBuildings.push({
+            obj: bGroup,
+            baseZ: mappedZ,
+            placeId: tb.placeId,
+            geoSynced: true,
+          });
+        });
+        return;
+      }
+
+      const leftPool = nearby.filter((_, i) => i % 2 === 0);
+      const rightPool = nearby.filter((_, i) => i % 2 === 1);
 
       let leftIdx = 0;
       let rightIdx = 0;
@@ -488,32 +558,29 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
             sideSign === -1
               ? leftPool[leftIdx++] ?? null
               : rightPool[rightIdx++] ?? null;
-          const archetype: BuildingArchetype = mapPlace
-            ? mapPlace.archetype
-            : ARCHETYPE_FALLBACK_ORDER[(idx * 2 + sIdx) % ARCHETYPE_FALLBACK_ORDER.length];
+          if (!mapPlace) return;
 
-          let signTexForBuilding: THREE.CanvasTexture | null = null;
-          if (mapPlace) {
-            signTexForBuilding = createBuildingSignboardTexture(
-              mapPlace.name,
-              ARCHETYPE_ACCENT_HEX[archetype],
-              maxAniso
-            );
-            dynamicSignTextures.push(signTexForBuilding);
-          }
+          const archetype: BuildingArchetype = mapPlace.archetype;
+          const signTexForBuilding = createBuildingSignboardTexture(
+            mapPlace.name,
+            ARCHETYPE_ACCENT_HEX[archetype],
+            maxAniso
+          );
+          dynamicSignTextures.push(signTexForBuilding);
 
           const bGroup = createIndianBuildingGroup({
             archetype,
             sideSign,
-            seed: idx * 3 + sIdx + (mapPlace ? mapPlace.name.length : 0),
+            seed: idx * 3 + sIdx + mapPlace.name.length,
             facadeTexture: facadeByArchetype[archetype],
             signTexture: signTexForBuilding,
+            shadowTex,
           });
           const baseZ = bz - sIdx * 10;
           const lateralDist =
             archetype === 'mall_plaza' || archetype === 'hospital_civic'
-              ? 17.8
-              : 16.0 + (idx % 2) * 1.6;
+              ? 18.0
+              : 16.4 + (idx % 2) * 1.4;
           bGroup.position.set(sideSign * lateralDist, 0, baseZ);
           buildingsGroup.add(bGroup);
           scrollingBuildings.push({ obj: bGroup, baseZ });
@@ -523,29 +590,30 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
 
     const initialNearby = stateRef.current.nearbyBuildings ?? [];
     const initialTracked = stateRef.current.passByState?.trackedBuildings ?? [];
-    lastBuildingsSig = (initialTracked.length > 0 ? initialTracked : initialNearby)
+    const initialWorldMode: WorldRenderMode = stateRef.current.worldMode ?? 'auto_real';
+    lastBuildingsSig = `${initialWorldMode}|${(initialTracked.length > 0 ? initialTracked : initialNearby)
       .slice(0, 12)
       .map((b) => `${b.placeId}:${b.archetype}`)
-      .join('|');
-    rebuildBuildings(initialNearby, initialTracked);
+      .join('|')}`;
+    rebuildBuildings(initialNearby, initialTracked, initialWorldMode);
 
     // Authentic Dark-Reflective NHAI Overhead Highway Gantry (synced to real Google Maps road name)
-    let signTex = createHighwaySignTexture('NH 48 · EXPRESSWAY', 'LIVE SUPERVISED CORRIDOR', maxAniso);
-    let lastGantryLabel = 'NH 48 · EXPRESSWAY|LIVE SUPERVISED CORRIDOR';
+    let signTex = createHighwaySignTexture('TESLA360 · LIVE', 'REAL-TIME PERCEPTION STAGE', maxAniso);
+    let lastGantryLabel = 'TESLA360 · LIVE|REAL-TIME PERCEPTION STAGE';
     const gantry = new THREE.Group();
-    const poleMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.78, roughness: 0.34 });
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x7a8594, metalness: 0.72, roughness: 0.34 });
     [-6.1, 6.1].forEach((px) => {
-      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.17, 9.2, 8), poleMat);
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 9.2, 8), poleMat);
       mast.position.set(px, 4.6, 0);
       gantry.add(mast);
     });
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(12.6, 0.24, 0.24), poleMat);
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(12.6, 0.26, 0.26), poleMat);
     beam.position.set(0, 8.8, 0);
-    const boardMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.42, metalness: 0.18 });
+    const boardMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: signTex, roughness: 0.42, metalness: 0.14 });
     const board = new THREE.Mesh(new THREE.PlaneGeometry(6.8, 2.0), boardMat);
     board.position.set(0, 8.7, 0.16);
     gantry.add(beam, board);
-    registerScrollProp(gantry, -64);
+    registerScrollProp(gantry, -64, 'gantry');
 
     // Dynamic Tesla Blue S-Curve Lane Guidance Path Ribbon
     const buildRibbonGeometry = (shiftX: number) => {
@@ -599,15 +667,63 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
     sonarRing.position.y = 0.03;
     parkingGroup.add(bayLeft, bayRight, sonarRing);
 
-    // Ego Tesla Vehicle
-    const shadowTex = createContactShadowTexture();
+    // Ego Vehicle (headlight beam opacity adapts to weather lighting)
     const ego = createTeslaEgoVehicle(shadowTex);
+    (ego.headlightBeam.material as THREE.MeshBasicMaterial).opacity = initialPreset.headlightOpacity;
     scene.add(ego.group);
 
     // Dynamic Perception Objects Pool
     const actorPool = new Map<string, { key: string; mesh: THREE.Group }>();
     const actorsGroup = new THREE.Group();
     scene.add(actorsGroup);
+
+    // Interactive Drag-to-Orbit & Wheel-to-Zoom 360° Camera Movement on Main 3D Screen
+    let pointerActive = false;
+    let lastPtrX = 0;
+    let lastPtrY = 0;
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      pointerActive = true;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      setIsDraggingOrbit(true);
+      try {
+        renderer.domElement.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore capture errors
+      }
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (!pointerActive) return;
+      const dx = e.clientX - lastPtrX;
+      const dy = e.clientY - lastPtrY;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      orbitRef.current.yaw = Math.max(-2.2, Math.min(2.2, orbitRef.current.yaw - dx * 0.0075));
+      orbitRef.current.pitch = Math.max(-0.22, Math.min(0.68, orbitRef.current.pitch + dy * 0.0055));
+      setIsOrbited(true);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!pointerActive) return;
+      pointerActive = false;
+      setIsDraggingOrbit(false);
+      try {
+        renderer.domElement.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 1.07 : 0.93;
+      orbitRef.current.zoom = Math.max(0.65, Math.min(1.85, orbitRef.current.zoom * factor));
+      setIsOrbited(true);
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerUp);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
 
     const handleResize = () => {
       if (!container) return;
@@ -681,31 +797,47 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
         sunLight.color.setHex(p.sunColor);
         sunLight.intensity = p.sunIntensity;
         roadMat.roughness = p.asphaltRoughness;
+        skylineMat.color.setHex(p.skylineColor);
+        renderer.toneMappingExposure = p.exposure;
+        (ego.headlightBeam.material as THREE.MeshBasicMaterial).opacity = p.headlightOpacity;
         lastAppliedWeather = cur.weather;
       }
 
       const curNearby = cur.nearbyBuildings ?? [];
       const curTracked = cur.passByState?.trackedBuildings ?? [];
-      const nextBuildingsSig = (curTracked.length > 0 ? curTracked : curNearby)
+      const activeWorldMode: WorldRenderMode = cur.worldMode ?? 'auto_real';
+      const nextBuildingsSig = `${activeWorldMode}|${(curTracked.length > 0 ? curTracked : curNearby)
         .slice(0, 12)
         .map((b) => `${b.placeId}:${b.archetype}`)
-        .join('|');
+        .join('|')}`;
       if (nextBuildingsSig !== lastBuildingsSig) {
         lastBuildingsSig = nextBuildingsSig;
-        rebuildBuildings(curNearby, curTracked);
+        rebuildBuildings(curNearby, curTracked, activeWorldMode);
       }
+
+      const hideDecor = activeWorldMode === 'live_objects_only';
+      const hasRealRoadContext = Boolean(cur.passByState?.currentRoadName || cur.liveRoadContext?.roadName);
+      scrollingProps.forEach((item) => {
+        if (item.kind === 'tree') {
+          item.obj.visible = !hideDecor;
+        } else if (item.kind === 'gantry') {
+          item.obj.visible = !hideDecor && hasRealRoadContext;
+        } else {
+          item.obj.visible = !hideDecor;
+        }
+      });
 
       const activeRoadLabel =
         cur.passByState?.currentRoadName ??
         cur.liveRoadContext?.roadName ??
-        'NH 48 · EXPRESSWAY';
+        'TESLA360 · LIVE';
       const liveRoadTitle = activeRoadLabel.toUpperCase().slice(0, 22);
       const liveRoadSub = (
         cur.passByState?.passingNowBuilding
           ? `PASSING: ${cur.passByState.passingNowBuilding.name}`
           : cur.liveRoadContext?.city
           ? `${cur.liveRoadContext.city} · LIVE CORRIDOR`
-          : 'LIVE SUPERVISED CORRIDOR'
+          : 'REAL-TIME PERCEPTION STAGE'
       )
         .toUpperCase()
         .slice(0, 26);
@@ -727,6 +859,7 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       asphalt.map.offset.y = -texLoopOffset;
       asphalt.roughnessMap.offset.y = -texLoopOffset;
       asphalt.bumpMap.offset.y = -texLoopOffset;
+      sidewalkTex.offset.y = -(totalDistanceM / 6.2) % 1;
       vergeTex.offset.y = -(totalDistanceM / 15.5) % 1;
       kerbTex.offset.x = (totalDistanceM / 4.4) % 1;
 
@@ -751,8 +884,21 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       scrollingProps.forEach((item) => {
         item.obj.position.z = wrapZ(item.baseZ);
       });
+      const trackedById = new Map(curTracked.map((tb) => [tb.placeId, tb]));
       scrollingBuildings.forEach((item) => {
-        item.obj.position.z = wrapZ(item.baseZ);
+        if (item.geoSynced && item.placeId) {
+          const live = trackedById.get(item.placeId);
+          if (live) {
+            const targetZ = Math.max(-118, Math.min(24, -live.alongTrackMeters * 0.55));
+            const sideSign = live.side === 'left' ? -1 : 1;
+            const targetX = sideSign * Math.max(15.5, Math.min(28, Math.abs(live.lateralMeters) * 0.32 + 15.5));
+            item.obj.position.z = THREE.MathUtils.damp(item.obj.position.z, targetZ, 7, dt);
+            item.obj.position.x = THREE.MathUtils.damp(item.obj.position.x, targetX, 7, dt);
+            item.obj.visible = live.alongTrackMeters > -45 && live.alongTrackMeters < 220;
+          }
+        } else {
+          item.obj.position.z = wrapZ(item.baseZ);
+        }
       });
 
       ego.wheels.forEach((w) => {
@@ -816,7 +962,7 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       cur.objects.forEach((obj) => {
         seenIds.add(obj.id);
         const isLead = obj.id === leadId;
-        const sigKey = `${obj.className}:${isLead}:${obj.riskLevel}:${obj.wrongSide}:${obj.aggressiveWeave}:${obj.signalState ?? 'green'}:${Boolean(obj.crossingRoad)}:${obj.appearanceSeed ?? 0}`;
+        const sigKey = `${obj.className}:${isLead}:${obj.riskLevel}:${obj.wrongSide}:${obj.aggressiveWeave}:${obj.signalState ?? 'green'}:${Boolean(obj.crossingRoad)}:${obj.appearanceSeed ?? 0}:${obj.rawCocoClass ?? ''}`;
         const targetX =
           typeof obj.lateralMeters === 'number'
             ? obj.lateralMeters
@@ -840,6 +986,8 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
               signalState: obj.signalState,
               crossingRoad: obj.crossingRoad,
               appearanceSeed: obj.appearanceSeed,
+              label: obj.label,
+              rawCocoClass: obj.rawCocoClass,
             },
             shadowTex
           );
@@ -893,20 +1041,28 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
         }
       }
 
+      const orb = orbitRef.current;
       if (cur.parkingMode) {
         _camTarget.set(0, 14, 11.5);
         _lookTarget.set(0, 0, -1.5);
       } else if (cur.cameraViewMode === 'overhead') {
-        _camTarget.set(0, 21, 14);
+        _camTarget.set(0, 21 * orb.zoom, 14 * orb.zoom);
         _lookTarget.set(0, 0, -14);
       } else {
-        _camTarget.set(0, 5.4, 11.8);
-        _lookTarget.set(0, 1.1, -22);
+        const elev = Math.max(0, Math.min(100, cur.cameraElevationPct ?? 28)) / 100;
+        const baseRadius = (9.4 + elev * 6.4) * orb.zoom;
+        const baseY = (3.2 + elev * 7.2 + orb.pitch * 11) * orb.zoom;
+        const clampedY = Math.max(1.7, Math.min(28, baseY));
+        const sinY = Math.sin(orb.yaw);
+        const cosY = Math.cos(orb.yaw);
+        _camTarget.set(sinY * baseRadius, clampedY, cosY * baseRadius);
+        const lookY = 1.9 - elev * 1.1;
+        _lookTarget.set(0, lookY, Math.abs(orb.yaw) > 0.15 ? -6 : -28);
       }
 
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camTarget.x, 6, dt);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camTarget.y, 6, dt);
-      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camTarget.z, 6, dt);
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camTarget.x, 7, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camTarget.y, 7, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camTarget.z, 7, dt);
       camera.lookAt(_lookTarget);
 
       renderer.render(scene, camera);
@@ -920,14 +1076,22 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       ro.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerUp);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       Object.values(skyTextures).forEach((t) => t.dispose());
       asphalt.map.dispose();
       asphalt.roughnessMap.dispose();
       asphalt.bumpMap.dispose();
+      sidewalkTex.dispose();
       vergeTex.dispose();
       kerbTex.dispose();
+      foliageTex.dispose();
+      barkTex.dispose();
       facadePool.forEach((f) => f.dispose());
       dynamicSignTextures.forEach((t) => t.dispose());
       signTex.dispose();
@@ -991,8 +1155,9 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       <div
         ref={mountRef}
         data-testid="reality-view-3d"
-        className="w-full h-full"
-        aria-label="Real-life automotive spatial perception 3D view showing architectural buildings, traffic, crossing pedestrians, and road hazards"
+        className={`w-full h-full ${isDraggingOrbit ? 'cursor-grabbing' : 'cursor-grab'}`}
+        title="Drag to rotate 360° · Scroll to zoom"
+        aria-label="Tesla360 interactive 3D real-world perception view — drag to move camera 360 degrees"
       />
 
       {/* Top-Left Tesla FSD Instrument Stack (Speed HUD + High-Priority Signal/Crossing Alert) */}
@@ -1109,25 +1274,90 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
         />
       )}
 
-      {/* Top-Right Compact Perspective Toggle + Live Passed Road & Building Overlay */}
-      <div className="absolute top-3 right-3 z-10 flex flex-col items-end gap-1.5 max-w-[46%] sm:max-w-[240px]">
-        {props.onSelectCameraAngle && (
-          <div className="flex items-center gap-1 bg-[#0D1119]/92 border border-[#232A38] p-1 rounded-lg">
-            {(['chase', 'overhead'] as const).map((angle) => (
-              <button
-                key={angle}
-                type="button"
-                onClick={() => props.onSelectCameraAngle?.(angle)}
-                aria-pressed={props.cameraViewMode === angle}
-                className={`px-2.5 py-1 text-[11px] font-medium capitalize rounded transition-colors cursor-pointer ${
-                  props.cameraViewMode === angle
-                    ? 'bg-[#3B82F6] text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {angle}
-              </button>
-            ))}
+      {/* Top-Right Compact Perspective, Real-World Mode Toggle & 360° Orbit Reset */}
+      {!props.compactMini && (
+      <div className="absolute top-3 right-3 z-10 flex flex-col items-end gap-1.5 max-w-[48%] sm:max-w-[260px]">
+        <div className="flex flex-wrap items-center justify-end gap-1">
+          {props.onSelectCameraAngle && (
+            <div className="flex items-center gap-1 bg-[#0D1119]/92 border border-[#232A38] p-1 rounded-lg">
+              {(['chase', 'overhead'] as const).map((angle) => (
+                <button
+                  key={angle}
+                  type="button"
+                  onClick={() => {
+                    props.onSelectCameraAngle?.(angle);
+                    resetOrbit();
+                  }}
+                  aria-pressed={props.cameraViewMode === angle}
+                  className={`px-2 py-0.5 text-[10.5px] font-medium capitalize rounded transition-colors cursor-pointer ${
+                    props.cameraViewMode === angle
+                      ? 'bg-[#3B82F6] text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {angle}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {isOrbited && (
+            <button
+              type="button"
+              onClick={resetOrbit}
+              data-testid="reset-3d-orbit-btn"
+              className="px-2 py-1 text-[10px] font-medium text-[#38BDF8] bg-[#0D1119]/92 border border-[#38BDF8]/50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+              <span>Reset 360°</span>
+            </button>
+          )}
+        </div>
+
+        {/* Real-World 3D Scene Filter: Never force fake buildings */}
+        {props.onChangeWorldMode && (
+          <div
+            className="flex items-center gap-0.5 bg-[#0D1119]/92 border border-[#232A38] p-0.5 rounded-lg"
+            data-testid="world-mode-switcher"
+          >
+            {(
+              [
+                { id: 'auto_real', label: 'Real Auto' },
+                { id: 'live_objects_only', label: 'Objects Only' },
+                { id: 'map_corridor', label: 'Map Bldgs' },
+              ] as const
+            ).map((wm) => {
+              const active = (props.worldMode ?? 'auto_real') === wm.id;
+              return (
+                <button
+                  key={wm.id}
+                  type="button"
+                  data-testid={`world-mode-${wm.id}`}
+                  aria-pressed={active}
+                  onClick={() => props.onChangeWorldMode?.(wm.id)}
+                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                    active ? 'bg-[#1D4ED8] text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {wm.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {props.sceneContext && (
+          <div
+            className="bg-[#0B0F18]/90 border border-[#223046] rounded-lg px-2 py-1 text-right pointer-events-none"
+            data-testid="scene-context-badge"
+          >
+            <div className="flex items-center justify-end gap-1 text-[10px] font-semibold text-emerald-300">
+              <Move3d className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{props.sceneContext.label}</span>
+            </div>
+            <div className="text-[9px] text-slate-400 truncate">
+              Drag view to rotate 360° · Zero fake bldgs
+            </div>
           </div>
         )}
 
@@ -1183,9 +1413,10 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
           </div>
         )}
       </div>
+      )}
 
       {/* Bottom-Left 360° Blind-Spot & Supervised Lane-Change Assist Bar */}
-      {props.onRequestLaneChange && !props.parkingMode && (
+      {!props.compactMini && props.onRequestLaneChange && !props.parkingMode && (
         <div
           className="absolute bottom-3 left-3 z-10 max-w-[calc(100%-24px)] md:max-w-[calc(100%-178px)] bg-[#0D1119]/94 border border-[#232A38] rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2"
           data-testid="lane-change-assist-dock"

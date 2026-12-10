@@ -10,6 +10,7 @@ import {
   RealityVerificationSummary,
   RoadConditionSummary,
   SafetyAlert,
+  SceneContextSummary,
   TrafficSignalState,
   VisionEngineSource,
   WeatherCondition,
@@ -24,6 +25,8 @@ const CLASS_REAL_HEIGHT_M: Record<DetectedObjectClass, number> = {
   pedestrian: 1.7,
   animal: 1.25,
   traffic_light: 0.85,
+  stop_sign: 0.85,
+  real_object: 0.8,
   pothole: 0.25,
   speed_breaker: 0.18,
   waterlogging: 0.1,
@@ -37,16 +40,113 @@ const COCO_TO_DOMAIN_CLASS: Record<string, DetectedObjectClass> = {
   bicycle: 'bicycle',
   bus: 'bus',
   truck: 'truck',
+  train: 'truck',
+  boat: 'car',
   person: 'pedestrian',
   cow: 'animal',
   dog: 'animal',
+  cat: 'animal',
   horse: 'animal',
   sheep: 'animal',
+  bird: 'animal',
   'traffic light': 'traffic_light',
+  'stop sign': 'stop_sign',
+  'fire hydrant': 'real_object',
+  'parking meter': 'real_object',
+  bench: 'real_object',
+  chair: 'real_object',
+  couch: 'real_object',
+  'potted plant': 'real_object',
+  bed: 'real_object',
+  'dining table': 'real_object',
+  tv: 'real_object',
+  laptop: 'real_object',
+  keyboard: 'real_object',
+  'cell phone': 'real_object',
+  backpack: 'real_object',
+  umbrella: 'real_object',
+  handbag: 'real_object',
+  suitcase: 'real_object',
+  bottle: 'real_object',
+  cup: 'real_object',
+  book: 'real_object',
 };
 
 export function mapCocoClass(rawClass: string): DetectedObjectClass | null {
-  return COCO_TO_DOMAIN_CLASS[rawClass.toLowerCase()] ?? null;
+  return COCO_TO_DOMAIN_CLASS[rawClass.toLowerCase().trim()] ?? null;
+}
+
+export function formatRealObjectLabel(rawClass: string): string {
+  const cleaned = rawClass.trim();
+  if (!cleaned) return 'Object';
+  return cleaned
+    .split(/\s+/)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function classifyLiveSceneContext(params: {
+  visionSource: VisionEngineSource;
+  objects: DetectedPerceptionObject[];
+  nearbyBuildingsCount: number;
+  speedKmh: number;
+}): SceneContextSummary {
+  const { visionSource, objects, nearbyBuildingsCount, speedKmh } = params;
+  const liveObjs = objects.filter((o) => o.source === 'live_ai');
+  const realObjectsCount = liveObjs.length;
+
+  if (visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo') {
+    if (realObjectsCount > 0) {
+      return {
+        environmentType: 'live_objects',
+        label: `Live Camera · ${realObjectsCount} Real ${realObjectsCount === 1 ? 'Object' : 'Objects'}`,
+        detail:
+          nearbyBuildingsCount > 0
+            ? `Live camera objects synced with ${nearbyBuildingsCount} real map buildings`
+            : 'Showing real-time detected objects only (no synthetic buildings)',
+        realObjectsCount,
+        realBuildingsCount: nearbyBuildingsCount,
+      };
+    }
+    return {
+      environmentType: nearbyBuildingsCount > 0 ? 'urban_corridor' : 'open_road',
+      label:
+        nearbyBuildingsCount > 0
+          ? `Live Camera · ${nearbyBuildingsCount} Real Bldgs`
+          : 'Live Camera · Open View',
+      detail: 'Camera active — point at people, vehicles, or real objects to track live',
+      realObjectsCount: 0,
+      realBuildingsCount: nearbyBuildingsCount,
+    };
+  }
+
+  if (nearbyBuildingsCount > 0) {
+    return {
+      environmentType: 'urban_corridor',
+      label: `Real Map Corridor · ${nearbyBuildingsCount} Bldgs`,
+      detail: 'Only real Google Maps buildings along your active corridor are shown',
+      realObjectsCount,
+      realBuildingsCount: nearbyBuildingsCount,
+    };
+  }
+
+  if (speedKmh >= 3) {
+    return {
+      environmentType: 'open_road',
+      label: 'Open Road · Clear Horizon',
+      detail: 'No buildings detected nearby — open road view without fake structures',
+      realObjectsCount,
+      realBuildingsCount: 0,
+    };
+  }
+
+  return {
+    environmentType: 'standby',
+    label: 'Clear Stage · Real-Only Mode',
+    detail: 'Zero fake buildings — start live camera or drive a real route to populate real objects',
+    realObjectsCount,
+    realBuildingsCount: 0,
+  };
 }
 
 export function estimateDistanceMeters(

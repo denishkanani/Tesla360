@@ -8,7 +8,8 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Box, Compass, LocateFixed, Maximize2, Radio } from 'lucide-react';
+import { Box, Compass, LocateFixed, Maximize2, Navigation, Radio, Zap } from 'lucide-react';
+import type { EvChargingStation } from '../types/platform';
 import {
   DrivingState,
   GpsReading,
@@ -468,6 +469,30 @@ const BuildingPinMarker: React.FC<BuildingPinMarkerProps> = ({ building, onSelec
   );
 };
 
+interface ChargerPinMarkerProps {
+  charger: EvChargingStation;
+  onSelect: (c: EvChargingStation, anchor: google.maps.marker.AdvancedMarkerElement) => void;
+}
+
+const ChargerPinMarker: React.FC<ChargerPinMarkerProps> = ({ charger, onSelect }) => {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  return (
+    <AdvancedMarker
+      ref={markerRef}
+      position={charger.location}
+      title={`${charger.name} · ${(charger.distanceMeters / 1000).toFixed(1)} km`}
+      zIndex={70}
+      onClick={() => {
+        if (marker) onSelect(charger, marker);
+      }}
+    >
+      <div className="w-7 h-7 rounded-full flex items-center justify-center bg-emerald-600 border-2 border-emerald-200 text-white shadow-md hover:scale-110 transition-transform cursor-pointer">
+        <Zap className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
+      </div>
+    </AdvancedMarker>
+  );
+};
+
 interface RealIndiaMapProps {
   vehiclePosition: LatLngLiteral | null;
   gpsReading: GpsReading | null;
@@ -475,11 +500,16 @@ interface RealIndiaMapProps {
   waypoints: TripWaypoint[];
   nearbyBuildings?: NearbyMapBuilding[];
   trackedBuildings?: TrackedMapBuilding[];
+  evChargers?: EvChargingStation[];
+  showEvChargers?: boolean;
   drivingState: DrivingState;
   showTrafficLayer: boolean;
   followVehicle: boolean;
   onToggleTraffic: () => void;
+  onToggleEvChargers?: () => void;
   onToggleFollowVehicle: () => void;
+  onMapClickSelectLocation?: (pos: LatLngLiteral) => void;
+  onRouteToCharger?: (charger: EvChargingStation) => void;
   onRouteComputed: (summary: RouteSummary | null, errorMsg: string | null) => void;
 }
 
@@ -490,11 +520,16 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
   waypoints,
   nearbyBuildings = [],
   trackedBuildings = [],
+  evChargers = [],
+  showEvChargers = true,
   drivingState,
   showTrafficLayer,
   followVehicle,
   onToggleTraffic,
+  onToggleEvChargers,
   onToggleFollowVehicle,
+  onMapClickSelectLocation,
+  onRouteToCharger,
   onRouteComputed,
 }) => {
   const [recenterNonce, setRecenterNonce] = useState(0);
@@ -505,6 +540,9 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
     useState<google.maps.marker.AdvancedMarkerElement | null>(null);
   const [selectedBuilding, setSelectedBuilding] = useState<TrackedMapBuilding | null>(null);
   const [selectedBuildingAnchor, setSelectedBuildingAnchor] =
+    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
+  const [selectedCharger, setSelectedCharger] = useState<EvChargingStation | null>(null);
+  const [selectedChargerAnchor, setSelectedChargerAnchor] =
     useState<google.maps.marker.AdvancedMarkerElement | null>(null);
 
   const activeOrigin = vehiclePosition ?? manualOrigin?.location ?? null;
@@ -523,6 +561,12 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
         disableDefaultUI
         clickableIcons
         internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+        onClick={(ev) => {
+          const latLng = ev.detail?.latLng;
+          if (latLng && onMapClickSelectLocation) {
+            onMapClickSelectLocation({ lat: latLng.lat, lng: latLng.lng });
+          }
+        }}
         className="w-full h-full"
       >
         <TrafficLayerManager enabled={showTrafficLayer} />
@@ -663,10 +707,81 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
             </div>
           </InfoWindow>
         )}
+        {/* Nearby Real EV Charging Stations */}
+        {showEvChargers &&
+          evChargers.slice(0, 10).map((ch) => (
+            <ChargerPinMarker
+              key={ch.placeId}
+              charger={ch}
+              onSelect={(chosen, anchor) => {
+                setSelectedWp(null);
+                setSelectedAnchor(null);
+                setSelectedBuilding(null);
+                setSelectedBuildingAnchor(null);
+                setSelectedCharger(chosen);
+                setSelectedChargerAnchor(anchor);
+              }}
+            />
+          ))}
+
+        {selectedCharger && selectedChargerAnchor && (
+          <InfoWindow
+            anchor={selectedChargerAnchor}
+            pixelOffset={[0, -4]}
+            onCloseClick={() => {
+              setSelectedCharger(null);
+              setSelectedChargerAnchor(null);
+            }}
+          >
+            <div className="text-slate-900 max-w-[230px] p-0.5">
+              <div className="text-xs font-semibold flex items-center gap-1">
+                <Zap className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
+                <span>{selectedCharger.name}</span>
+              </div>
+              <div className="text-[11px] text-slate-600 mt-0.5">{selectedCharger.address}</div>
+              <div className="text-[10px] font-medium text-emerald-700 mt-1">
+                {(selectedCharger.distanceMeters / 1000).toFixed(1)} km away
+                {selectedCharger.rating ? ` · ★ ${selectedCharger.rating}` : ''}
+              </div>
+              {onRouteToCharger && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRouteToCharger(selectedCharger);
+                    setSelectedCharger(null);
+                    setSelectedChargerAnchor(null);
+                  }}
+                  className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium cursor-pointer"
+                >
+                  <Navigation className="w-3 h-3" aria-hidden="true" />
+                  <span>Route to Charger</span>
+                </button>
+              )}
+            </div>
+          </InfoWindow>
+        )}
       </GoogleMap>
 
       {/* Top-Right Compact Map Utility Controls */}
       <div className="absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-end gap-1.5 pointer-events-none">
+        {onToggleEvChargers && (
+          <button
+            type="button"
+            onClick={onToggleEvChargers}
+            aria-pressed={showEvChargers}
+            data-testid="toggle-ev-chargers-btn"
+            title="Show nearby real EV charging stations on map"
+            className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              showEvChargers
+                ? 'bg-emerald-950/95 border-emerald-400 text-emerald-100'
+                : 'bg-[#10141C]/92 border-[#252C3B] text-slate-300 hover:text-white'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+            <span>EV Chargers{evChargers.length > 0 ? ` (${evChargers.length})` : ''}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setTilt3D((t) => !t)}

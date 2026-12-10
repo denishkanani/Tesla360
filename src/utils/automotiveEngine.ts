@@ -1,0 +1,343 @@
+import type {
+  ComparisonCategoryWinner,
+  MaintenanceComponentForecast,
+  MaintenanceInput,
+  MaintenancePredictionResult,
+  RangeFactorDelta,
+  RangePredictionInput,
+  RangePredictionResult,
+  VehicleSpec,
+} from '../types/platform';
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+/**
+ * Physics-grounded EV Range Prediction model accounting for aerodynamic drag,
+ * ambient temperature, HVAC load, road weather, terrain grade, and payload mass.
+ */
+export function predictEvRange(
+  input: RangePredictionInput,
+  electricityRateInrPerKwh = 9.5
+): RangePredictionResult {
+  const batteryKwh = clamp(input.batteryKwh, 15, 250);
+  const baseWhPerKm = clamp(input.efficiencyWhPerKm, 95, 360);
+  const batteryPct = clamp(input.batteryPct, 2, 100);
+  const speedKmh = clamp(input.speedKmh, 15, 180);
+  const ambientTempC = clamp(input.ambientTempC, -15, 52);
+  const payloadKg = clamp(input.payloadKg, 60, 600);
+
+  // 94% usable pack window (buffer protection)
+  const usablePackKwh = batteryKwh * 0.94;
+  const availableKwh = usablePackKwh * (batteryPct / 100);
+  const baselineKm = (availableKwh * 1000) / baseWhPerKm;
+
+  // 1. Speed aerodynamic drag factor (optimal sweet spot ~62 km/h)
+  let speedFactor = 1.0;
+  if (speedKmh > 70) {
+    const excess = (speedKmh - 70) / 100;
+    speedFactor = 1 + excess * 0.34 + excess * excess * 0.42;
+  } else if (speedKmh < 40) {
+    speedFactor = 0.94; // low aero drag
+  }
+
+  // 2. Ambient temperature battery chemistry & air density penalty
+  let tempFactor = 1.0;
+  if (ambientTempC < 10) {
+    tempFactor = 1 + ((10 - ambientTempC) / 25) * 0.22;
+  } else if (ambientTempC > 34) {
+    tempFactor = 1 + ((ambientTempC - 34) / 20) * 0.11;
+  }
+
+  // 3. HVAC draw (cooling above 26°C or heating below 15°C)
+  let hvacFactor = 1.0;
+  if (input.hvacOn) {
+    if (ambientTempC > 32 || ambientTempC < 8) {
+      hvacFactor = 1.11;
+    } else {
+      hvacFactor = 1.055;
+    }
+  }
+
+  // 4. Weather rolling resistance & auxiliary lights/wipers
+  const weatherFactor =
+    input.weather === 'monsoon'
+      ? 1.09
+      : input.weather === 'fog'
+      ? 1.04
+      : input.weather === 'night'
+      ? 1.02
+      : 1.0;
+
+  // 5. Terrain & regen recovery
+  const terrainFactor =
+    input.terrain === 'hilly'
+      ? 1.16
+      : input.terrain === 'highway'
+      ? 1.06
+      : input.terrain === 'city_traffic'
+      ? 0.93
+      : 1.0;
+
+  // 6. Payload mass impact
+  const payloadFactor = 1 + Math.max(0, payloadKg - 85) * 0.00022;
+
+  const totalMultiplier =
+    speedFactor * tempFactor * hvacFactor * weatherFactor * terrainFactor * payloadFactor;
+
+  const effectiveWhPerKm = Math.round(baseWhPerKm * totalMultiplier);
+  const estimatedRangeKm = Math.max(4, Math.round((availableKwh * 1000) / effectiveWhPerKm));
+  const safeArrivalRangeKm = Math.max(0, Math.round(estimatedRangeKm * 0.88));
+
+  const deltaFromFactor = (factor: number): number => {
+    const soloRange = (availableKwh * 1000) / (baseWhPerKm * factor);
+    return Math.round(soloRange - baselineKm);
+  };
+
+  const makeDelta = (label: string, factor: number): RangeFactorDelta => {
+    const d = deltaFromFactor(factor);
+    return {
+      label,
+      deltaKm: d,
+      impact: d > 3 ? 'positive' : d < -3 ? 'negative' : 'neutral',
+    };
+  };
+
+  const factorBreakdown: RangeFactorDelta[] = [
+    makeDelta(`Cruise Speed (${Math.round(speedKmh)} km/h)`, speedFactor),
+    makeDelta(`Climate & Temp (${Math.round(ambientTempC)}°C)`, tempFactor * hvacFactor),
+    makeDelta(
+      `Terrain (${input.terrain.replace('_', ' ')})`,
+      terrainFactor
+    ),
+    makeDelta(`Road Weather (${input.weather})`, weatherFactor),
+  ];
+
+  const ratio = effectiveWhPerKm / baseWhPerKm;
+  const efficiencyRating: RangePredictionResult['efficiencyRating'] =
+    ratio <= 1.04 ? 'Optimal' : ratio <= 1.2 ? 'Balanced' : 'High Draw';
+
+  const kwhToTopUp = Math.max(0, usablePackKwh * 0.8 - availableKwh);
+  const estimatedChargeCostInr = Math.round(kwhToTopUp * electricityRateInrPerKwh);
+
+  let chargingAdvice = 'Battery reserve is comfortable for urban and intercity travel.';
+  if (batteryPct <= 20) {
+    chargingAdvice =
+      'Low state of charge: route to the nearest DC fast charger immediately to preserve battery health.';
+  } else if (estimatedRangeKm < 90) {
+    chargingAdvice =
+      'Plan a 20-minute DC top-up within the next 60 km for comfortable reserve margin.';
+  } else if (speedKmh > 105) {
+    chargingAdvice =
+      'Reducing highway cruise speed by 15 km/h will recover roughly 12–16% additional driving range.';
+  }
+
+  return {
+    estimatedRangeKm,
+    safeArrivalRangeKm,
+    effectiveWhPerKm,
+    usableKwh: Number(availableKwh.toFixed(1)),
+    estimatedChargeCostInr,
+    efficiencyRating,
+    factorBreakdown,
+    chargingAdvice,
+  };
+}
+
+/**
+ * Predictive EV Maintenance Engine estimating wear across EV-specific subsystems
+ * (accounting for regenerative braking pad preservation, EV torque tire wear,
+ * battery thermal SOH, cabin HEPA filtration, and 12V auxiliary lifecycle).
+ */
+export function predictVehicleMaintenance(
+  input: MaintenanceInput
+): MaintenancePredictionResult {
+  const odo = clamp(input.odometerKm, 0, 500_000);
+  const ageMonths = clamp(input.vehicleAgeMonths, 0, 180);
+  const soh = clamp(input.batterySohPct, 65, 100);
+  const lastService = clamp(input.lastServiceKm, 0, odo);
+
+  const styleWear =
+    input.drivingStyle === 'spirited' ? 1.32 : input.drivingStyle === 'chill' ? 0.85 : 1.0;
+  const climateStress =
+    input.climate === 'monsoon_dusty'
+      ? 1.28
+      : input.climate === 'hot_humid'
+      ? 1.15
+      : input.climate === 'cold'
+      ? 1.12
+      : 1.0;
+  const regenBrakeRelief = input.regenBrakingLevel === 'high' ? 0.62 : 0.88;
+
+  const buildComponent = (
+    component: string,
+    intervalKm: number,
+    usedSinceResetKm: number,
+    wearMultiplier: number,
+    estimatedCostInr: number,
+    adviceDue: string,
+    adviceOk: string
+  ): MaintenanceComponentForecast => {
+    const effectiveInterval = Math.max(4000, Math.round(intervalKm / wearMultiplier));
+    const cycleUsed = usedSinceResetKm % effectiveInterval;
+    const remainingKm = Math.max(0, effectiveInterval - cycleUsed);
+    const remainingLifePct = Math.round(clamp((remainingKm / effectiveInterval) * 100, 5, 100));
+    const status: MaintenanceComponentForecast['status'] =
+      remainingLifePct <= 22 ? 'service_due' : remainingLifePct <= 45 ? 'monitor' : 'healthy';
+
+    return {
+      component,
+      remainingLifePct,
+      remainingKm,
+      status,
+      recommendation: status === 'healthy' ? adviceOk : adviceDue,
+      estimatedCostInr,
+    };
+  };
+
+  const kmSinceService = Math.max(0, odo - lastService);
+
+  const tires = buildComponent(
+    'EV Tires & Wheel Alignment',
+    38000,
+    odo,
+    styleWear * (input.climate === 'monsoon_dusty' ? 1.1 : 1.0),
+    18500,
+    'Schedule tire rotation, tread depth check (<3mm), and 4-wheel laser alignment.',
+    'Tread wear nominal. Rotate every 10,000 km to balance high EV torque.'
+  );
+
+  const brakes = buildComponent(
+    'Brake Pads, Calipers & Fluid',
+    75000,
+    odo,
+    styleWear * regenBrakeRelief * (input.climate === 'monsoon_dusty' ? 1.15 : 1.0),
+    7200,
+    'Inspect pads, lubricate caliper pins against monsoon corrosion, and flush DOT-4 fluid.',
+    'Regenerative braking is preserving friction pads effectively.'
+  );
+
+  const cabinFilter = buildComponent(
+    'Cabin HEPA & Bioweapon Filter',
+    18000,
+    kmSinceService,
+    climateStress,
+    3400,
+    'Replace dual activated-carbon HEPA cabin filter for optimal air quality & HVAC efficiency.',
+    'Airflow and filtration efficiency remain within nominal range.'
+  );
+
+  const coolant = buildComponent(
+    'Battery Thermal & Coolant Loop',
+    60000,
+    odo,
+    input.climate === 'hot_humid' ? 1.18 : 1.0,
+    6500,
+    'Pressure-test battery coolant loop and inspect radiator louvres for debris.',
+    'Battery thermal management loop operating cleanly.'
+  );
+
+  const auxMonthsLeft = Math.max(0, 42 - (ageMonths % 42));
+  const auxPct = Math.round(clamp((auxMonthsLeft / 42) * 100, 8, 100));
+  const aux12v: MaintenanceComponentForecast = {
+    component: '12V / Low-Voltage Aux Battery',
+    remainingLifePct: auxPct,
+    remainingKm: Math.round(auxMonthsLeft * 1100),
+    status: auxPct <= 25 ? 'service_due' : auxPct <= 48 ? 'monitor' : 'healthy',
+    recommendation:
+      auxPct <= 48
+        ? 'Run load-voltage check on low-voltage battery to prevent sudden lockout.'
+        : 'Low-voltage system voltage stable.',
+    estimatedCostInr: 8900,
+  };
+
+  const hvStatus: MaintenanceComponentForecast['status'] =
+    soh < 82 ? 'service_due' : soh < 90 ? 'monitor' : 'healthy';
+  const hvBattery: MaintenanceComponentForecast = {
+    component: 'HV Traction Battery Pack (SOH)',
+    remainingLifePct: Math.round(soh),
+    remainingKm: Math.max(15000, Math.round((soh - 70) * 9500)),
+    status: hvStatus,
+    recommendation:
+      hvStatus === 'healthy'
+        ? `Strong cell balance (${soh}% SOH). Keep daily charging between 20% and 80%.`
+        : 'Run cell balancing AC charge to 100% once monthly and schedule HV diagnostics.',
+    estimatedCostInr: hvStatus === 'service_due' ? 12000 : 0,
+  };
+
+  const components = [tires, brakes, cabinFilter, coolant, aux12v, hvBattery];
+
+  const avgLife =
+    components.reduce((acc, c) => acc + c.remainingLifePct, 0) / components.length;
+  const dueCount = components.filter((c) => c.status === 'service_due').length;
+  const healthScore = Math.round(clamp(avgLife - dueCount * 4, 25, 100));
+
+  const riskTier: MaintenancePredictionResult['riskTier'] =
+    dueCount >= 2 || healthScore < 55
+      ? 'Action Required'
+      : dueCount === 1 || healthScore < 76
+      ? 'Service Soon'
+      : 'Healthy';
+
+  const nextServiceInKm = Math.min(...components.map((c) => c.remainingKm));
+  const estimatedNextServiceCostInr = components
+    .filter((c) => c.status !== 'healthy')
+    .reduce((acc, c) => acc + c.estimatedCostInr, 0) || 3400;
+
+  return {
+    healthScore,
+    riskTier,
+    nextServiceInKm,
+    estimatedNextServiceCostInr,
+    components,
+  };
+}
+
+/**
+ * Computes objective category winners across 2–3 compared vehicles.
+ */
+export function computeVehicleComparisonWinners(
+  vehicles: VehicleSpec[]
+): ComparisonCategoryWinner[] {
+  if (vehicles.length < 2) return [];
+
+  const bestRange = [...vehicles].sort((a, b) => b.realWorldRangeKm - a.realWorldRangeKm)[0];
+  const fastest = [...vehicles].sort((a, b) => a.zeroToHundredSec - b.zeroToHundredSec)[0];
+  const bestValue = [...vehicles].sort((a, b) => a.priceInrLakhs - b.priceInrLakhs)[0];
+  const fastestCharge = [...vehicles].sort((a, b) => b.peakChargeKw - a.peakChargeKw)[0];
+  const mostEfficient = [...vehicles].sort((a, b) => a.efficiencyWhPerKm - b.efficiencyWhPerKm)[0];
+
+  return [
+    {
+      metric: 'Longest Real-World Range',
+      winnerId: bestRange.id,
+      winnerLabel: `${bestRange.make} ${bestRange.model}`,
+      bestValueLabel: `${bestRange.realWorldRangeKm} km`,
+    },
+    {
+      metric: 'Fastest 0–100 km/h',
+      winnerId: fastest.id,
+      winnerLabel: `${fastest.make} ${fastest.model}`,
+      bestValueLabel: `${fastest.zeroToHundredSec}s`,
+    },
+    {
+      metric: 'Best Value Entry Price',
+      winnerId: bestValue.id,
+      winnerLabel: `${bestValue.make} ${bestValue.model}`,
+      bestValueLabel: `₹${bestValue.priceInrLakhs}L`,
+    },
+    {
+      metric: 'Fastest Peak DC Charging',
+      winnerId: fastestCharge.id,
+      winnerLabel: `${fastestCharge.make} ${fastestCharge.model}`,
+      bestValueLabel: `${fastestCharge.peakChargeKw} kW`,
+    },
+    {
+      metric: 'Highest Energy Efficiency',
+      winnerId: mostEfficient.id,
+      winnerLabel: `${mostEfficient.make} ${mostEfficient.model}`,
+      bestValueLabel: `${mostEfficient.efficiencyWhPerKm} Wh/km`,
+    },
+  ];
+}

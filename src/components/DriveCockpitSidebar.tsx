@@ -3,17 +3,20 @@ import {
   Activity,
   AlertTriangle,
   Building2,
+  Camera,
   CheckCircle2,
   Clock,
   Compass,
   Flag,
   FlaskConical,
+  Gauge,
   Locate,
   MapPin,
   Navigation,
   PauseCircle,
   Play,
   Plus,
+  RotateCcw,
   Route,
   ShieldAlert,
   Star,
@@ -32,6 +35,7 @@ import {
   GpsPermissionStatus,
   GpsReading,
   GpsSourceMode,
+  IncidentSnapshot,
   LatLngLiteral,
   LiveNavigationProgress,
   LiveRoadContext,
@@ -47,6 +51,7 @@ import {
   SpeedAdvisory,
   TrafficDensityStatus,
   TrafficSignalState,
+  TripComputerMetrics,
   TripLogEntry,
   TripWaypoint,
   VisionEngineSource,
@@ -93,6 +98,11 @@ interface DriveCockpitSidebarProps {
   preferences: PersonalizedPreferences;
   previewDriving: boolean;
   tripLogs: TripLogEntry[];
+  tripComputer?: TripComputerMetrics;
+  incidents?: IncidentSnapshot[];
+  onCaptureSnapshot?: () => void;
+  onDeleteIncident?: (id: string) => void;
+  onResetTripComputer?: () => void;
   onRequestGps: () => void;
   onTogglePrototypeTest: () => void;
   onSelectOrigin: (place: RealPlace) => void;
@@ -186,6 +196,11 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   preferences,
   previewDriving,
   tripLogs,
+  tripComputer,
+  incidents = [],
+  onCaptureSnapshot,
+  onDeleteIncident,
+  onResetTripComputer,
   onRequestGps,
   onTogglePrototypeTest,
   onSelectOrigin,
@@ -1318,6 +1333,71 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
               </section>
             )}
 
+            {/* Tesla360 Automotive Trip Computer & Dashcam Snapshot */}
+            {tripComputer && (
+              <section
+                className="pt-4 border-t border-[#1D2330] space-y-2.5"
+                data-testid="trip-computer-panel"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-sm font-semibold text-white inline-flex items-center gap-1.5">
+                    <Gauge className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                    <span>Trip Computer &amp; Dashcam</span>
+                  </h2>
+                  <div className="flex items-center gap-1">
+                    {onCaptureSnapshot && (
+                      <button
+                        type="button"
+                        data-testid="capture-snapshot-btn"
+                        onClick={onCaptureSnapshot}
+                        className="px-2 py-1 text-[10.5px] font-medium bg-[#142033] hover:bg-[#1C2D47] border border-[#38BDF8]/50 text-[#7DD3FC] rounded-md inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Camera className="w-3 h-3" aria-hidden="true" />
+                        <span>Snapshot</span>
+                      </button>
+                    )}
+                    {onResetTripComputer && (
+                      <button
+                        type="button"
+                        onClick={onResetTripComputer}
+                        aria-label="Reset trip computer"
+                        className="p-1 text-slate-400 hover:text-white bg-[#141923] border border-[#222938] rounded-md cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 bg-[#141923] border border-[#222938] rounded-lg p-2 text-center">
+                  <div>
+                    <div className="text-[9.5px] text-slate-400">Trip</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-white mt-0.5">
+                      {(tripComputer.tripDistanceMeters / 1000).toFixed(2)} km
+                    </div>
+                  </div>
+                  <div className="border-l border-[#222938]">
+                    <div className="text-[9.5px] text-slate-400">Max</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-emerald-300 mt-0.5">
+                      {tripComputer.maxSpeedKmh}
+                    </div>
+                  </div>
+                  <div className="border-l border-[#222938]">
+                    <div className="text-[9.5px] text-slate-400">Avg</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[#38BDF8] mt-0.5">
+                      {tripComputer.avgSpeedKmh}
+                    </div>
+                  </div>
+                  <div className="border-l border-[#222938]">
+                    <div className="text-[9.5px] text-slate-400">Wh/km</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-amber-300 mt-0.5">
+                      {tripComputer.estimatedWhPerKm}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
             {/* Personalized Drive Profile */}
             <section className="pt-4 border-t border-[#1D2330] space-y-2">
               <div className="flex items-center justify-between text-xs">
@@ -1462,32 +1542,94 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
         )}
 
         {activeTab === 'log' && (
-          <section className="space-y-3">
-            <h2 className="font-display text-sm font-semibold text-white">
-              Live Trip &amp; Perception Log
-            </h2>
-            <ul className="divide-y divide-[#1C222E]">
-              {tripLogs.map((entry) => (
-                <li key={entry.id} className="py-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={
-                        entry.severity === 'warning'
-                          ? 'text-amber-300 font-medium'
-                          : entry.severity === 'active'
-                          ? 'text-[#38BDF8] font-medium'
-                          : 'text-slate-200'
-                      }
+          <section className="space-y-4">
+            {/* Dashcam Incident Snapshots Vault */}
+            <div className="space-y-2" data-testid="incident-vault-section">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Dashcam Snapshots ({incidents.length})
+                </h2>
+                {onCaptureSnapshot && (
+                  <button
+                    type="button"
+                    onClick={onCaptureSnapshot}
+                    className="px-2 py-1 text-[10.5px] font-medium bg-[#142033] hover:bg-[#1C2D47] border border-[#38BDF8]/50 text-[#7DD3FC] rounded inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Camera className="w-3 h-3" aria-hidden="true" />
+                    <span>Capture Now</span>
+                  </button>
+                )}
+              </div>
+              {incidents.length === 0 ? (
+                <p className="text-[11px] text-slate-400 bg-[#121722] border border-[#1E2534] rounded-lg p-2.5">
+                  No dashcam snapshots saved yet. Click Snapshot to save the current frame, road name, speed, and detected objects.
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {incidents.map((inc) => (
+                    <li
+                      key={inc.id}
+                      className="rounded-lg border border-[#222B3B] bg-[#121722] p-2 space-y-1.5"
                     >
-                      {entry.message}
-                    </span>
-                    <span className="font-mono-tabular text-[10px] text-slate-500 shrink-0">
-                      {entry.timestamp}
-                    </span>
-                  </div>
-                </li>
-              ))}
-            </ul>
+                      {inc.imageDataUrl && (
+                        <img
+                          src={inc.imageDataUrl}
+                          alt={`Snapshot on ${inc.roadName}`}
+                          className="w-full h-24 object-cover rounded border border-[#1E293B]"
+                        />
+                      )}
+                      <div className="flex items-start justify-between gap-2 text-[11px]">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">{inc.roadName}</div>
+                          <div className="text-[10px] text-slate-400">
+                            {inc.speedKmh} km/h · {inc.objectsCount} objs · {inc.capturedAt}
+                          </div>
+                          <div className="text-[10px] text-slate-300 mt-0.5">{inc.summary}</div>
+                        </div>
+                        {onDeleteIncident && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteIncident(inc.id)}
+                            aria-label="Delete snapshot"
+                            className="p-1 text-slate-500 hover:text-rose-400 shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-[#1D2330] space-y-2">
+              <h2 className="font-display text-sm font-semibold text-white">
+                Live Trip &amp; Perception Log
+              </h2>
+              <ul className="divide-y divide-[#1C222E]">
+                {tripLogs.map((entry) => (
+                  <li key={entry.id} className="py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={
+                          entry.severity === 'warning'
+                            ? 'text-amber-300 font-medium'
+                            : entry.severity === 'active'
+                            ? 'text-[#38BDF8] font-medium'
+                            : 'text-slate-200'
+                        }
+                      >
+                        {entry.message}
+                      </span>
+                      <span className="font-mono-tabular text-[10px] text-slate-500 shrink-0">
+                        {entry.timestamp}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
           </section>
         )}
       </div>

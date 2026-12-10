@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Eye,
   FlaskConical,
+  LayoutGrid,
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
@@ -18,12 +19,24 @@ interface RealityVerificationBarProps {
   onToggleExpanded: () => void;
   showDualSplitControl: boolean;
   showMapSplitControl: boolean;
+  cameraScreenVisible: boolean;
+  reality3DScreenVisible: boolean;
+  mapScreenVisible: boolean;
+  sidebarVisible: boolean;
   cameraSplitPct: number;
   leftPaneSplitPct: number;
+  sidebarWidthPx: number;
+  cameraElevationPct: number;
   minConfidence: number;
   strictLiveness: boolean;
+  onToggleCameraScreen: () => void;
+  onToggle3DScreen: () => void;
+  onToggleMapScreen: () => void;
+  onToggleSidebarScreen: () => void;
   onChangeCameraSplit: (pct: number) => void;
   onChangeLeftPaneSplit: (pct: number) => void;
+  onChangeSidebarWidth: (px: number) => void;
+  onChangeCameraElevation: (pct: number) => void;
   onChangeMinConfidence: (val: number) => void;
   onToggleStrictLiveness: () => void;
   onResetLayout: () => void;
@@ -35,12 +48,24 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
   onToggleExpanded,
   showDualSplitControl,
   showMapSplitControl,
+  cameraScreenVisible,
+  reality3DScreenVisible,
+  mapScreenVisible,
+  sidebarVisible,
   cameraSplitPct,
   leftPaneSplitPct,
+  sidebarWidthPx,
+  cameraElevationPct,
   minConfidence,
   strictLiveness,
+  onToggleCameraScreen,
+  onToggle3DScreen,
+  onToggleMapScreen,
+  onToggleSidebarScreen,
   onChangeCameraSplit,
   onChangeLeftPaneSplit,
+  onChangeSidebarWidth,
+  onChangeCameraElevation,
   onChangeMinConfidence,
   onToggleStrictLiveness,
   onResetLayout,
@@ -66,7 +91,7 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
       className="relative z-30 border-b border-[#1A202C] bg-[#0B0F17] shrink-0"
       data-testid="reality-verification-bar"
     >
-      {/* Always-visible 1-line Real-vs-Not Status + Adjustable Drawer Toggle */}
+      {/* Always-visible 1-line Real-vs-Not Status + Adjustable All-Screens Drawer Toggle */}
       <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
         <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] leading-tight">
           {summary.feedStatus === 'real_live_camera' ? (
@@ -109,13 +134,13 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
         </button>
       </div>
 
-      {/* Floating Expandable Adjustable Main Screen + Real-Person Inspector Panel */}
+      {/* Floating Expandable Adjustable All-Screens + Real-Person Inspector Panel */}
       {expanded && (
         <div
-          className="absolute left-0 right-0 top-full z-40 px-3 py-2.5 border-b border-[#253147] bg-[#0C111B]/98 backdrop-blur-md shadow-2xl space-y-2.5 text-[11px] max-h-[66vh] overflow-y-auto"
+          className="absolute left-0 right-0 top-full z-40 px-3 py-2.5 border-b border-[#253147] bg-[#0C111B]/98 shadow-2xl space-y-2.5 text-[11px] max-h-[70vh] overflow-y-auto"
           data-testid="reality-adjust-drawer"
         >
-          {/* Row 1: Feed Provenance Explanation & Quick Screen Split Sliders */}
+          {/* Row 1: Feed Provenance Explanation & Reset All Screens */}
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#18202E]">
             <p className="text-[11px] text-slate-300 min-w-0">
               <span className={`font-semibold ${feedTone}`}>
@@ -126,14 +151,67 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
             <button
               type="button"
               onClick={onResetLayout}
+              data-testid="reset-all-screens-btn"
               className="px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:text-white bg-[#151C28] border border-[#253045] rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
-              <span>Reset Layout</span>
+              <span>Reset All Screens</span>
             </button>
           </div>
 
-          {/* Row 2: Adjustable Main Screen Pane Proportions & AI Verification Thresholds */}
+          {/* Row 1.5: Quick Show / Hide Toggle for ALL 4 Cockpit Screens */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#18202E]">
+            <span className="text-[10px] font-semibold text-slate-300 inline-flex items-center gap-1.5">
+              <LayoutGrid className="w-3 h-3 text-[#38BDF8]" aria-hidden="true" />
+              <span>All Screens (Show / Hide or Drag Any Divider)</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1">
+              {[
+                {
+                  id: 'cam',
+                  label: 'Camera AI',
+                  active: cameraScreenVisible,
+                  onClick: onToggleCameraScreen,
+                },
+                {
+                  id: '3d',
+                  label: '3D Reality',
+                  active: reality3DScreenVisible,
+                  onClick: onToggle3DScreen,
+                },
+                {
+                  id: 'map',
+                  label: 'India Map',
+                  active: mapScreenVisible,
+                  onClick: onToggleMapScreen,
+                },
+                {
+                  id: 'console',
+                  label: 'Drive Console',
+                  active: sidebarVisible,
+                  onClick: onToggleSidebarScreen,
+                },
+              ].map((scr) => (
+                <button
+                  key={scr.id}
+                  type="button"
+                  data-testid={`screen-toggle-${scr.id}`}
+                  aria-pressed={scr.active}
+                  onClick={scr.onClick}
+                  className={`px-2 py-0.5 text-[10px] font-medium rounded border transition-colors cursor-pointer ${
+                    scr.active
+                      ? 'bg-[#1E3A8A]/70 border-[#3B82F6] text-white'
+                      : 'bg-[#121824] border-[#242F42] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {scr.active ? '✓ ' : '+ '}
+                  {scr.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Row 2: Adjustable Screen Proportions, 3D Camera Angle & AI Verification Thresholds */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {showDualSplitControl && (
               <div className="space-y-1">
@@ -158,7 +236,7 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
                 />
                 <div className="flex items-center gap-1 pt-0.5">
                   {[
-                    { label: '3D Focus', pct: 28 },
+                    { label: '3D Focus', pct: 26 },
                     { label: '50 / 50', pct: 48 },
                     { label: 'Cam Focus', pct: 60 },
                   ].map((preset) => (
@@ -193,12 +271,64 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
                   id="reality-map-split-slider"
                   data-testid="reality-map-split-slider"
                   type="range"
-                  min={30}
-                  max={70}
+                  min={26}
+                  max={74}
                   step={2}
                   value={leftPaneSplitPct}
                   onChange={(e) => onChangeLeftPaneSplit(Number(e.target.value))}
                   className="w-full accent-[#3B82F6] h-1.5 bg-[#1B2433] rounded-lg cursor-pointer"
+                />
+              </div>
+            )}
+
+            {sidebarVisible && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="sidebar-width-slider" className="text-[10px] text-slate-400">
+                    Drive Console Width
+                  </label>
+                  <span className="text-[10px] font-mono-tabular text-slate-200">
+                    {sidebarWidthPx} px
+                  </span>
+                </div>
+                <input
+                  id="sidebar-width-slider"
+                  data-testid="sidebar-width-slider"
+                  type="range"
+                  min={280}
+                  max={520}
+                  step={10}
+                  value={sidebarWidthPx}
+                  onChange={(e) => onChangeSidebarWidth(Number(e.target.value))}
+                  className="w-full accent-[#3B82F6] h-1.5 bg-[#1B2433] rounded-lg cursor-pointer"
+                />
+              </div>
+            )}
+
+            {reality3DScreenVisible && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="camera-elevation-slider" className="text-[10px] text-slate-400">
+                    3D Street Camera Height / Zoom
+                  </label>
+                  <span className="text-[10px] font-mono-tabular text-[#38BDF8]">
+                    {cameraElevationPct <= 20
+                      ? 'Low Street'
+                      : cameraElevationPct <= 55
+                      ? 'Realistic Chase'
+                      : 'Elevated'}
+                  </span>
+                </div>
+                <input
+                  id="camera-elevation-slider"
+                  data-testid="camera-elevation-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={4}
+                  value={cameraElevationPct}
+                  onChange={(e) => onChangeCameraElevation(Number(e.target.value))}
+                  className="w-full accent-[#38BDF8] h-1.5 bg-[#1B2433] rounded-lg cursor-pointer"
                 />
               </div>
             )}
