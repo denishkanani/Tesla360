@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
-import { Camera, X } from 'lucide-react';
+import { Camera, Map, Navigation2, X } from 'lucide-react';
+import { CockpitTelemetryBar } from './components/CockpitTelemetryBar';
 import { CockpitTopBar } from './components/CockpitTopBar';
 import { DriveCockpitSidebar } from './components/DriveCockpitSidebar';
 import { GeocodeSync } from './components/GeocodeSync';
-import { LiveCameraFeed } from './components/LiveCameraFeed';
+import {
+  LiveCameraFeed,
+  type CameraControlHandle,
+  type CameraMetaSnapshot,
+} from './components/LiveCameraFeed';
 import { MapSyncedRealView } from './components/MapSyncedRealView';
 import { MovableMiniScreen } from './components/MovableMiniScreen';
 import { RealIndiaMap } from './components/RealIndiaMap';
 import { RealityVerificationBar } from './components/RealityVerificationBar';
 import { RealityView3D } from './components/RealityView3D';
 import { Tesla360Hub } from './components/Tesla360Hub';
+import { VehicleIntelligenceCentre } from './components/intelligence/VehicleIntelligenceCentre';
+import { Tesla360EngineeringLab } from './components/lab/Tesla360EngineeringLab';
 import { useLiveGps } from './hooks/useLiveGps';
 import { platformApi } from './services/platformApi';
 import type {
@@ -19,9 +26,11 @@ import type {
   PlatformUser,
   SavedComparison,
   VehicleSpec,
+  WorkspaceMode,
 } from './types/platform';
 import {
   AccelerationTelemetry,
+  CameraFacingMode,
   CameraSlot,
   CockpitLayoutMode,
   CockpitViewTab,
@@ -139,11 +148,23 @@ export default function App() {
     }
   }, [preferences]);
 
-  const { gpsStatus, gpsReading, gpsError, requestGps } = useLiveGps();
+  const {
+    gpsStatus,
+    gpsReading,
+    gpsError,
+    lastUpdatedAt: lastGpsUpdatedAt,
+    accuracyEval: gpsAccuracyEval,
+    isWatching: gpsIsWatching,
+    isSecureContext: gpsSecureContext,
+    requestGps,
+    stopGps,
+  } = useLiveGps();
 
-  const [layoutMode, setLayoutMode] = useState<CockpitLayoutMode>('split');
+  // Default main driving screen is the real physical camera; Google Maps lives in the separate Navigation Map screen
+  const [layoutMode, setLayoutMode] = useState<CockpitLayoutMode>('camera');
+  const [navigationViewMode, setNavigationViewMode] = useState<'map' | 'streetview'>('map');
   const [activeTab, setActiveTab] = useState<CockpitViewTab>('cockpit');
-  const [mobilePane, setMobilePane] = useState<'reality' | 'map' | 'camera' | 'controls'>('reality');
+  const [mobilePane, setMobilePane] = useState<'reality' | 'map' | 'camera' | 'controls'>('camera');
   const [weather, setWeather] = useState<WeatherCondition>('clear');
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState(false);
@@ -193,13 +214,14 @@ export default function App() {
   });
   const lastTripPosRef = useRef<{ lat: number; lng: number; ts: number } | null>(null);
 
-  const [manualOrigin, setManualOrigin] = useState<RealPlace | null>(DEMO_INDIAN_ORIGIN);
+  // Never silently seed demo coordinates as live GPS — starts null until real GPS or explicit manual fallback
+  const [manualOrigin, setManualOrigin] = useState<RealPlace | null>(null);
   const [waypoints, setWaypoints] = useState<TripWaypoint[]>([]);
   const [routeSummary, setRouteSummary] = useState<RouteSummary | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
 
   // Tesla360 Platform State (Workspace, Hub Tabs, SQLite Catalog, Auth strictly in memory, EV Chargers)
-  const [workspaceMode, setWorkspaceMode] = useState<'cockpit' | 'hub'>('cockpit');
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('cockpit');
   const [hubTab, setHubTab] = useState<HubSectionTab>('discover');
   const [vehicles, setVehicles] = useState<VehicleSpec[]>([]);
   const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
@@ -338,9 +360,22 @@ export default function App() {
   const [previewReading, setPreviewReading] = useState<GpsReading | null>(null);
   const previewIndexRef = useRef(0);
 
-  // Live Vision & 360 Camera state — Default to 'map_real' so Main Screen matches Google Map 1-to-1 immediately
+  // Live Vision & Physical Camera state (defaults to rear/environment-facing camera on mobile)
   const [cameraSlot, setCameraSlot] = useState<CameraSlot>('front');
-  const [centralRealityMode, setCentralRealityMode] = useState<'map_real' | 'dual' | '3d' | 'camera'>('map_real');
+  const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('environment');
+  const [selectedCameraDeviceId, setSelectedCameraDeviceId] = useState<string>('');
+  const cameraControlRef = useRef<CameraControlHandle | null>(null);
+  const [cameraMeta, setCameraMeta] = useState<CameraMetaSnapshot>({
+    status: 'standby',
+    error: null,
+    facingMode: 'environment',
+    selectedDeviceId: '',
+    activeDeviceLabel: null,
+    devices: [],
+    backendNote: 'Ready · FastAPI YOLOv8 with TF.js COCO-SSD fallback',
+    lastDetectionAt: null,
+  });
+  const [centralRealityMode, setCentralRealityMode] = useState<'map_real' | 'dual' | '3d' | 'camera'>('3d');
   const [aiModelStatus, setAiModelStatus] = useState<'idle' | 'loading' | 'ready' | 'fastapi'>('idle');
   const [networkOnline, setNetworkOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -509,8 +544,9 @@ export default function App() {
   }, []);
 
   const handleResetMainLayout = useCallback(() => {
-    setLayoutMode('split');
-    setCentralRealityMode('map_real');
+    setLayoutMode('camera');
+    setCentralRealityMode('3d');
+    setNavigationViewMode('map');
     setCameraSplitPct(36);
     setLeftPaneSplitPct(48);
     setSidebarWidthPx(370);
@@ -1347,7 +1383,7 @@ export default function App() {
 
   return (
     <div
-      className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#F8FAFC] overflow-hidden"
+      className="h-screen w-screen flex flex-col bg-[#06080C] text-[#F4F6FA] overflow-hidden"
       data-driving-state={drivingState}
       data-speed={activeReading?.speedKmh ?? 0}
       data-vision-source={visionSource}
@@ -1392,7 +1428,16 @@ export default function App() {
         layoutMode={layoutMode}
         sidebarVisible={sidebarVisible}
         mobilePane={mobilePane}
-        onChangeLayout={setLayoutMode}
+        gpsStatus={gpsStatus}
+        gpsAccuracyMeters={gpsReading?.accuracyMeters ?? null}
+        cameraStatus={cameraMeta.status}
+        networkOnline={networkOnline}
+        onChangeLayout={(mode) => {
+          setLayoutMode(mode);
+          if (mode === 'camera') setMobilePane('camera');
+          else if (mode === 'map') setMobilePane('map');
+          else if (mode === 'reality' || mode === 'parking') setMobilePane('reality');
+        }}
         onToggleSidebar={() => setSidebarVisible((v) => !v)}
         onToggleFloatingMini={() =>
           setFloatingMiniMode((prev) => (prev === 'none' ? 'camera' : 'none'))
@@ -1414,24 +1459,12 @@ export default function App() {
         onToggleSound={() => setSoundEnabled((s) => !s)}
       />
 
-      {!apiKey && workspaceMode === 'cockpit' ? (
-        <main className="flex-1 flex items-center justify-center p-6 text-center">
-          <div className="max-w-md border border-[#232834] bg-[#10141C] rounded-xl p-6">
-            <h1 className="font-display text-lg font-semibold text-white">
-              Google Maps API Key Required
-            </h1>
-            <p className="text-xs text-slate-400 mt-2">
-              Configure VITE_GOOGLE_MAPS_API_KEY in the environment to load live India maps and route guidance.
-            </p>
-          </div>
-        </main>
-      ) : (
-        <APIProvider
-          apiKey={apiKey}
-          language="en"
-          region="IN"
-          libraries={['places', 'routes', 'marker', 'geocoding', 'streetView']}
-        >
+      <APIProvider
+        apiKey={apiKey}
+        language="en"
+        region="IN"
+        libraries={['places', 'routes', 'marker', 'geocoding', 'streetView']}
+      >
           <GeocodeSync
             position={activeVehiclePos}
             online={networkOnline}
@@ -1487,9 +1520,26 @@ export default function App() {
                   location: charger.location,
                 });
                 setWorkspaceMode('cockpit');
-                setLayoutMode('split');
+                setLayoutMode('map');
+                setMobilePane('map');
+                setNavigationViewMode('map');
                 setShowEvChargers(true);
               }}
+            />
+          ) : workspaceMode === 'intelligence' ? (
+            <VehicleIntelligenceCentre
+              vehicles={vehicles}
+              selectedVehicle={selectedVehicle}
+              onSelectVehicle={handleSelectVehicle}
+              batteryPct={batteryPct}
+              onChangeBatteryPct={setBatteryPct}
+              tripComputer={tripComputer}
+              weather={weather}
+            />
+          ) : workspaceMode === 'lab' ? (
+            <Tesla360EngineeringLab
+              activePosition={activeVehiclePos}
+              activeRoadName={passByState.currentRoadName ?? liveRoadContext.roadName ?? null}
             />
           ) : (
           <main ref={mainWorkspaceRef} className="flex-1 min-h-0 flex relative overflow-hidden">
@@ -1522,21 +1572,21 @@ export default function App() {
               >
                 {/* Central Fusion View Switcher (1:1 Map Real View / Dual Camera + 3D / 3D Reality / Camera AI) */}
                 {!layoutMode.includes('parking') && (
-                  <div className="px-3 py-1.5 border-b border-[#1A202C] bg-[#0D1017] flex items-center justify-between gap-2 shrink-0">
-                    <span className="hidden sm:inline text-[11px] font-medium text-slate-300 truncate">
+                  <div className="px-4 py-2 border-b border-white/[0.08] bg-[#080B10] flex items-center justify-between gap-2 shrink-0">
+                    <span className="hidden sm:inline text-xs font-medium text-zinc-400 truncate">
                       {centralRealityMode === 'map_real'
                         ? '1:1 Map-Synced Real View'
                         : centralRealityMode === 'dual'
-                        ? 'Dual Live Camera AI + 3D Reality'
+                        ? 'Dual Camera + 3D Perception'
                         : centralRealityMode === '3d'
-                        ? '3D Spatial Perception View'
+                        ? '3D Spatial Perception'
                         : 'Live Optical Camera AI'}
                     </span>
-                    <div className="flex items-center gap-1 bg-[#141923] border border-[#232B3B] p-0.5 rounded-lg shrink-0 w-full sm:w-auto justify-between sm:justify-start">
+                    <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full shrink-0 w-full sm:w-auto justify-between sm:justify-start">
                       {(
                         [
-                          { id: 'map_real', label: 'Map Real 1:1' },
-                          { id: 'dual', label: 'Dual 3D + Cam' },
+                          { id: 'map_real', label: 'Map 1:1' },
+                          { id: 'dual', label: 'Dual 3D' },
                           { id: '3d', label: '3D Only' },
                           { id: 'camera', label: 'Cam AI' },
                         ] as const
@@ -1547,10 +1597,10 @@ export default function App() {
                           onClick={() => setCentralRealityMode(m.id)}
                           aria-pressed={centralRealityMode === m.id}
                           data-testid={`central-mode-${m.id}`}
-                          className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                             centralRealityMode === m.id
-                              ? 'bg-[#2563EB] text-white'
-                              : 'text-slate-400 hover:text-white'
+                              ? 'bg-white text-black'
+                              : 'text-zinc-400 hover:text-white'
                           }`}
                         >
                           {m.label}
@@ -1647,9 +1697,9 @@ export default function App() {
                         if (e.key === 'ArrowUp') setCameraSplitPct((p) => Math.max(24, p - 4));
                         if (e.key === 'ArrowDown') setCameraSplitPct((p) => Math.min(62, p + 4));
                       }}
-                      className="h-2.5 bg-[#0D1119] hover:bg-[#1E293B] border-y border-[#1E2533] cursor-row-resize flex items-center justify-center shrink-0 transition-colors group"
+                      className="h-2 bg-[#080B10] hover:bg-white/[0.06] border-y border-white/[0.08] cursor-row-resize flex items-center justify-center shrink-0 transition-colors group"
                     >
-                      <span className="w-10 h-0.5 rounded-full bg-slate-600 group-hover:bg-[#38BDF8] transition-colors" />
+                      <span className="w-8 h-0.5 rounded-full bg-zinc-700 group-hover:bg-white transition-colors" />
                     </div>
                   )}
 
@@ -1791,88 +1841,198 @@ export default function App() {
                     if (e.key === 'ArrowLeft') setLeftPaneSplitPct((p) => Math.max(26, p - 4));
                     if (e.key === 'ArrowRight') setLeftPaneSplitPct((p) => Math.min(74, p + 4));
                   }}
-                  className="hidden lg:flex w-2 bg-[#0D1119] hover:bg-[#1E293B] border-x border-[#1E2430] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
+                  className="hidden lg:flex w-1.5 bg-[#080B10] hover:bg-white/[0.06] border-x border-white/[0.07] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
                 >
-                  <span className="h-10 w-0.5 rounded-full bg-slate-600 group-hover:bg-[#38BDF8] transition-colors" />
+                  <span className="h-8 w-0.5 rounded-full bg-zinc-700 group-hover:bg-white transition-colors" />
                 </div>
               )}
 
-              {/* Full 360 Camera AI View */}
+              {/* Main Driving Screen: Edge-to-Edge Real Physical Camera Feed + Bottom Telemetry Bar */}
               <section
-                aria-label="360 Live Camera AI Detection"
+                aria-label="Physical Live Camera Driving Screen"
+                data-testid="main-camera-screen"
                 className={`${
-                  mobilePane === 'camera'
-                    ? 'flex w-full'
-                    : showCameraFull
-                    ? 'hidden lg:flex lg:flex-1'
-                    : 'hidden'
-                } min-w-0 h-full p-3 md:p-4 bg-[#0B0D11]`}
+                  mobilePane === 'camera' ? 'flex w-full' : 'hidden'
+                } ${
+                  showCameraFull ? 'lg:flex lg:flex-1 lg:w-auto' : 'lg:hidden'
+                } min-w-0 h-full flex-col bg-[#06080C] overflow-hidden`}
               >
                 {(showCameraFull || mobilePane === 'camera') && (
-                  <LiveCameraFeed
-                    activeSlot={cameraSlot}
-                    autoStartSignal={drivingState === 'driving_active'}
-                    prototypeTestActive={prototypeTestActive}
-                    minConfidence={minConfidence}
-                    strictLiveness={strictLiveness}
-                    onSelectSlot={setCameraSlot}
-                    onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                    onModelStatusChange={setAiModelStatus}
-                    onDetectionsUpdate={handleDetectionsUpdate}
-                  />
+                  <>
+                    <div className="flex-1 min-h-0 flex">
+                      <LiveCameraFeed
+                        activeSlot={cameraSlot}
+                        autoStartSignal={false}
+                        prototypeTestActive={prototypeTestActive}
+                        minConfidence={minConfidence}
+                        strictLiveness={strictLiveness}
+                        facingMode={cameraFacingMode}
+                        selectedDeviceId={selectedCameraDeviceId}
+                        onChangeFacingMode={setCameraFacingMode}
+                        onChangeSelectedDeviceId={setSelectedCameraDeviceId}
+                        cameraControlRef={cameraControlRef}
+                        onCameraMetaChange={setCameraMeta}
+                        onSelectSlot={setCameraSlot}
+                        onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
+                        onModelStatusChange={setAiModelStatus}
+                        onRegisterSnapshotter={handleRegisterSnapshotter}
+                        onDetectionsUpdate={handleDetectionsUpdate}
+                      />
+                    </div>
+                    <CockpitTelemetryBar
+                      gpsStatus={gpsStatus}
+                      gpsReading={gpsReading}
+                      accuracyEval={gpsAccuracyEval}
+                      lastGpsUpdatedAt={lastGpsUpdatedAt}
+                      onRequestGps={requestGps}
+                      cameraStatus={cameraMeta.status}
+                      visionSource={visionSource}
+                      detectedObjects={visibleObjects}
+                      laneDetected={laneMeta.laneDetected}
+                      lastDetectionAt={cameraMeta.lastDetectionAt}
+                      previewDriving={previewDriving}
+                    />
+                  </>
                 )}
               </section>
 
-              {/* Live India Google Map Viewport */}
+              {/* Separate Navigation Screen: Google Maps, Satellite, Street View, Routes & EV Chargers */}
               <section
-                aria-label="Live India Google Map"
+                aria-label="Google Maps Navigation Screen"
+                data-testid="navigation-map-screen"
                 className={`${
-                  mobilePane === 'map'
-                    ? 'flex w-full'
-                    : showMapPanel
-                    ? 'hidden lg:flex lg:flex-1'
-                    : 'hidden'
-                } min-w-0 h-full relative`}
+                  mobilePane === 'map' ? 'flex w-full' : 'hidden'
+                } ${
+                  showMapPanel ? 'lg:flex lg:flex-1 lg:w-auto' : 'lg:hidden'
+                } min-w-0 h-full flex-col relative bg-[#06080C]`}
               >
-                <RealIndiaMap
-                  vehiclePosition={activeVehiclePos}
-                  gpsReading={activeReading}
-                  manualOrigin={manualOrigin}
-                  waypoints={waypoints}
-                  nearbyBuildings={nearbyBuildings}
-                  trackedBuildings={passByState.trackedBuildings}
-                  evChargers={chargerState.chargers}
-                  showEvChargers={showEvChargers}
-                  drivingState={drivingState}
-                  showTrafficLayer={preferences.showTrafficLayer}
-                  followVehicle={followVehicle}
-                  onToggleTraffic={() =>
-                    setPreferences((p) => ({ ...p, showTrafficLayer: !p.showTrafficLayer }))
-                  }
-                  onToggleEvChargers={() => setShowEvChargers((s) => !s)}
-                  onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
-                  onMapClickSelectLocation={(pos) => {
-                    if (previewDriving) setPreviewDriving(false);
-                    setPreviewReading(null);
-                    setManualOrigin({
-                      placeId: `map-click-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
-                      name: 'Map Selected Street',
-                      address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
-                      location: pos,
-                    });
-                    setFollowVehicle(true);
-                    pushLog('gps', 'active', `Synced 1:1 Main View to map point (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`);
-                  }}
-                  onRouteToCharger={(charger) => {
-                    handleSetDestination({
-                      placeId: charger.placeId,
-                      name: charger.name,
-                      address: charger.address,
-                      location: charger.location,
-                    });
-                  }}
-                  onRouteComputed={handleRouteComputed}
-                />
+                {/* Clean Obsidian Navigation Sub-Bar */}
+                <div className="px-4 py-2 border-b border-white/[0.08] bg-[#080B10] flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full">
+                    <button
+                      type="button"
+                      onClick={() => setNavigationViewMode('map')}
+                      aria-pressed={navigationViewMode === 'map'}
+                      data-testid="nav-submode-map"
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
+                        navigationViewMode === 'map'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <Map className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Map &amp; Routes</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNavigationViewMode('streetview')}
+                      aria-pressed={navigationViewMode === 'streetview'}
+                      data-testid="nav-submode-streetview"
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
+                        navigationViewMode === 'streetview'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <Navigation2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Street View &amp; Satellite</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLayoutMode('camera');
+                      setMobilePane('camera');
+                    }}
+                    data-testid="return-to-camera-btn"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-zinc-200 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Live Camera</span>
+                  </button>
+                </div>
+
+                {!apiKey ? (
+                  <div className="flex-1 flex items-center justify-center p-6 text-center">
+                    <div className="max-w-md border border-[#232834] bg-[#10141C] rounded-xl p-6">
+                      <h2 className="font-display text-base font-semibold text-white">
+                        Google Maps API Key Required for Navigation
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-2">
+                        Configure VITE_GOOGLE_MAPS_API_KEY to load interactive Google Maps, EV charging stations, and Street View. Your physical camera and GPS remain fully operational in the Live Camera screen.
+                      </p>
+                    </div>
+                  </div>
+                ) : navigationViewMode === 'streetview' ? (
+                  <div className="relative flex-1 min-h-0">
+                    <MapSyncedRealView
+                      position={activeVehiclePos}
+                      headingDeg={activeReading?.headingDeg ?? 78}
+                      speedKmh={activeReading?.speedKmh ?? 0}
+                      liveRoadContext={liveRoadContext}
+                      passByState={passByState}
+                      nearestCharger={chargerState.chargers[0] ?? null}
+                      onSyncLocationFromStreetView={(pos) => {
+                        if (!previewDriving) {
+                          setManualOrigin({
+                            placeId: `sv-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
+                            name: 'Manual Fallback (Street View Pin)',
+                            address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
+                            location: pos,
+                          });
+                        }
+                      }}
+                      onQuickStartDemo={handleQuickDriveIndianRoad}
+                    />
+                  </div>
+                ) : (
+                  <div className="relative flex-1 min-h-0">
+                    <RealIndiaMap
+                      vehiclePosition={activeVehiclePos}
+                      gpsReading={activeReading}
+                      manualOrigin={manualOrigin}
+                      waypoints={waypoints}
+                      nearbyBuildings={nearbyBuildings}
+                      trackedBuildings={passByState.trackedBuildings}
+                      evChargers={chargerState.chargers}
+                      showEvChargers={showEvChargers}
+                      drivingState={drivingState}
+                      showTrafficLayer={preferences.showTrafficLayer}
+                      followVehicle={followVehicle}
+                      onToggleTraffic={() =>
+                        setPreferences((p) => ({ ...p, showTrafficLayer: !p.showTrafficLayer }))
+                      }
+                      onToggleEvChargers={() => setShowEvChargers((s) => !s)}
+                      onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
+                      onMapClickSelectLocation={(pos) => {
+                        if (previewDriving) setPreviewDriving(false);
+                        setPreviewReading(null);
+                        setManualOrigin({
+                          placeId: `map-click-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
+                          name: 'Manual Fallback Pin',
+                          address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
+                          location: pos,
+                        });
+                        setFollowVehicle(true);
+                        pushLog(
+                          'gps',
+                          'active',
+                          `Manual fallback pin set on Navigation Map (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`
+                        );
+                      }}
+                      onRouteToCharger={(charger) => {
+                        handleSetDestination({
+                          placeId: charger.placeId,
+                          name: charger.name,
+                          address: charger.address,
+                          location: charger.location,
+                        });
+                      }}
+                      onRouteComputed={handleRouteComputed}
+                    />
+                  </div>
+                )}
               </section>
             </div>
 
@@ -1893,9 +2053,9 @@ export default function App() {
                   if (e.key === 'ArrowLeft') setSidebarWidthPx((w) => Math.min(520, w + 16));
                   if (e.key === 'ArrowRight') setSidebarWidthPx((w) => Math.max(280, w - 16));
                 }}
-                className="hidden lg:flex w-2 bg-[#0D1119] hover:bg-[#1E293B] border-x border-[#1E2430] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
+                className="hidden lg:flex w-1.5 bg-[#080B10] hover:bg-white/[0.06] border-l border-white/[0.07] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
               >
-                <span className="h-10 w-0.5 rounded-full bg-slate-600 group-hover:bg-[#38BDF8] transition-colors" />
+                <span className="h-8 w-0.5 rounded-full bg-zinc-700 group-hover:bg-white transition-colors" />
               </div>
             )}
 
@@ -1924,7 +2084,37 @@ export default function App() {
                 gpsStatus={gpsStatus}
                 gpsSourceMode={gpsSourceMode}
                 gpsReading={activeReading}
+                realGpsReading={gpsReading}
                 gpsError={gpsError}
+                lastGpsUpdatedAt={lastGpsUpdatedAt}
+                gpsAccuracyEval={gpsAccuracyEval}
+                gpsIsWatching={gpsIsWatching}
+                gpsSecureContext={gpsSecureContext}
+                cameraMeta={cameraMeta}
+                cameraFacingMode={cameraFacingMode}
+                selectedCameraDeviceId={selectedCameraDeviceId}
+                minConfidence={minConfidence}
+                strictLiveness={strictLiveness}
+                onStartCamera={() => {
+                  setLayoutMode('camera');
+                  setMobilePane('camera');
+                  void cameraControlRef.current?.startCamera();
+                }}
+                onStopCamera={() => cameraControlRef.current?.stopCamera()}
+                onSwitchCameraFacing={(next) => {
+                  setCameraFacingMode(next);
+                  cameraControlRef.current?.switchFacing(next);
+                }}
+                onSelectCameraDevice={(deviceId) => {
+                  setSelectedCameraDeviceId(deviceId);
+                  cameraControlRef.current?.selectDevice(deviceId);
+                }}
+                onChangeMinConfidence={(val) => setMinConfidence(validateConfidenceFloor(val))}
+                onToggleStrictLiveness={() => setStrictLiveness((s) => !s)}
+                onOpenNavigationScreen={() => {
+                  setLayoutMode('map');
+                  setMobilePane('map');
+                }}
                 networkOnline={networkOnline}
                 aiModelStatus={aiModelStatus}
                 liveRoadContext={liveRoadContext}
@@ -1955,6 +2145,7 @@ export default function App() {
                 onDeleteIncident={handleDeleteIncident}
                 onResetTripComputer={handleResetTripComputer}
                 onRequestGps={requestGps}
+                onStopGps={stopGps}
                 onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
                 onSelectOrigin={handleSelectOrigin}
                 onClearManualOrigin={() => setManualOrigin(null)}
@@ -2047,7 +2238,6 @@ export default function App() {
           </main>
           )}
         </APIProvider>
-      )}
     </div>
   );
 }

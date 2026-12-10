@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+.gmp_cache/
+.aistudio/
+.playwright-cli/
+__pycache__/
+*.pyc
+*.db-wal
+*.db-shm
+

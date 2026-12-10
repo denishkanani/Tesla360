@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BatteryCharging,
   CheckCircle2,
   CloudRain,
   Gauge,
+  Plus,
   Thermometer,
+  Trash2,
   Wrench,
 } from 'lucide-react';
 import type {
+  EvDriveLog,
   MaintenanceInput,
   RangePredictionInput,
   VehicleSpec,
@@ -17,6 +21,7 @@ import {
   predictEvRange,
   predictVehicleMaintenance,
 } from '../../utils/automotiveEngine';
+import { platformApi } from '../../services/platformApi';
 
 interface EvRangeMaintenanceProps {
   vehicles: VehicleSpec[];
@@ -52,7 +57,31 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
   const [regenBrakingLevel, setRegenBrakingLevel] =
     useState<MaintenanceInput['regenBrakingLevel']>('high');
 
-  const rangeResult = useMemo(() => {
+  const [driveLogs, setDriveLogs] = useState<EvDriveLog[]>([]);
+  const [tripDistanceKm, setTripDistanceKm] = useState('85');
+  const [tripEnergyKwh, setTripEnergyKwh] = useState('14.2');
+  const [tripNotes, setTripNotes] = useState('');
+  const [logSaving, setLogSaving] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    platformApi
+      .getDriveLogs(active.id)
+      .then((res) => {
+        if (!cancelled) setDriveLogs(res.logs);
+      })
+      .catch(() => {
+        if (!cancelled) setDriveLogs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active?.id]);
+
+  // Baseline physics prediction (used as predictedWhPerKm reference when logging a real trip)
+  const physicsBaseline = useMemo(() => {
     if (!active) return null;
     return predictEvRange({
       batteryKwh: active.batteryKwh,
@@ -66,6 +95,61 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
       payloadKg,
     });
   }, [active, batteryPct, speedKmh, ambientTempC, weather, hvacOn, terrain, payloadKg]);
+
+  const rangeResult = useMemo(() => {
+    if (!active) return null;
+    return predictEvRange(
+      {
+        batteryKwh: active.batteryKwh,
+        efficiencyWhPerKm: active.efficiencyWhPerKm,
+        batteryPct,
+        speedKmh,
+        ambientTempC,
+        weather,
+        hvacOn,
+        terrain,
+        payloadKg,
+      },
+      9.5,
+      driveLogs
+    );
+  }, [active, batteryPct, speedKmh, ambientTempC, weather, hvacOn, terrain, payloadKg, driveLogs]);
+
+  const handleLogRealTrip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!active || !physicsBaseline) return;
+    setLogError(null);
+    setLogSaving(true);
+    try {
+      const res = await platformApi.createDriveLog({
+        vehicleId: active.id,
+        distanceKm: Number(tripDistanceKm),
+        energyConsumedKwh: Number(tripEnergyKwh),
+        predictedWhPerKm: physicsBaseline.effectiveWhPerKm,
+        avgSpeedKmh: speedKmh,
+        ambientTempC,
+        terrain,
+        weather,
+        hvacOn,
+        notes: tripNotes,
+      });
+      setDriveLogs((prev) => [res.log, ...prev]);
+      setTripNotes('');
+    } catch (err: unknown) {
+      setLogError(err instanceof Error ? err.message : 'Unable to save drive log.');
+    } finally {
+      setLogSaving(false);
+    }
+  };
+
+  const handleDeleteLog = async (id: string) => {
+    try {
+      await platformApi.deleteDriveLog(id);
+      setDriveLogs((prev) => prev.filter((item) => item.id !== id));
+    } catch {
+      // ignore transient delete error
+    }
+  };
 
   useEffect(() => {
     if (rangeResult) {
@@ -131,8 +215,13 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
                   <BatteryCharging className="w-4 h-4 text-emerald-400" aria-hidden="true" />
                   <span>EV Range Prediction</span>
                 </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Physics-based real-world range estimator for Indian driving conditions.
+                <p
+                  className="text-[11px] text-slate-400 mt-0.5"
+                  data-testid="range-model-mode-label"
+                >
+                  {rangeResult.modelMode === 'telemetry_calibrated'
+                    ? `Telemetry-Calibrated Model (n=${rangeResult.calibrationMetrics?.sampleCount ?? 0} real trips)`
+                    : 'Rule-Based Physics Baseline (Log 2+ trips to calibrate)'}
                 </p>
               </div>
               <div className="text-right">
@@ -142,7 +231,13 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
                 >
                   {rangeResult.estimatedRangeKm} km
                 </div>
-                <div className="text-[10px] text-slate-400 font-mono-tabular mt-1">
+                <div
+                  className="text-[11px] text-sky-300 font-mono-tabular mt-1"
+                  data-testid="predicted-range-ci"
+                >
+                  {rangeResult.confidenceLevelPct}% CI: {rangeResult.rangeLowKm}–{rangeResult.rangeHighKm} km
+                </div>
+                <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
                   Safe reserve: {rangeResult.safeArrivalRangeKm} km · {rangeResult.effectiveWhPerKm} Wh/km
                 </div>
               </div>
@@ -315,6 +410,121 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
             </div>
             <div className="text-[11px] text-slate-300 bg-[#0C1018] border border-[#1E2738] rounded-lg px-3 py-2">
               {rangeResult.chargingAdvice}
+            </div>
+            <div className="text-[10.5px] text-slate-400 bg-[#0A0E16] border border-[#1B2333] rounded-lg px-3 py-2">
+              {rangeResult.modelDisclaimer}
+            </div>
+
+            {/* Real-World Trip Consumption Logger & Error Evaluation */}
+            <div className="pt-3 border-t border-[#1E2738] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-white flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                  <span>Calibrate With Real Trip Data</span>
+                </div>
+                {rangeResult.calibrationMetrics && (
+                  <div
+                    className="text-[10px] font-mono-tabular text-emerald-300"
+                    data-testid="range-calibration-metrics"
+                  >
+                    MAE {rangeResult.calibrationMetrics.maeWhPerKm} · RMSE{' '}
+                    {rangeResult.calibrationMetrics.rmseWhPerKm} Wh/km · MAPE{' '}
+                    {rangeResult.calibrationMetrics.mapePct}%
+                  </div>
+                )}
+              </div>
+
+              <form
+                onSubmit={(e) => void handleLogRealTrip(e)}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+                data-testid="log-real-trip-form"
+              >
+                <div className="sm:col-span-3">
+                  <label htmlFor="trip-dist-input" className="block text-[10px] text-slate-400 mb-1">
+                    Distance (km)
+                  </label>
+                  <input
+                    id="trip-dist-input"
+                    type="number"
+                    min={2}
+                    max={2000}
+                    step="0.1"
+                    required
+                    value={tripDistanceKm}
+                    onChange={(e) => setTripDistanceKm(e.target.value)}
+                    className="w-full bg-[#0C1018] border border-[#242F44] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono-tabular"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label htmlFor="trip-kwh-input" className="block text-[10px] text-slate-400 mb-1">
+                    Energy Used (kWh)
+                  </label>
+                  <input
+                    id="trip-kwh-input"
+                    type="number"
+                    min={0.3}
+                    max={350}
+                    step="0.1"
+                    required
+                    value={tripEnergyKwh}
+                    onChange={(e) => setTripEnergyKwh(e.target.value)}
+                    className="w-full bg-[#0C1018] border border-[#242F44] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono-tabular"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label htmlFor="trip-notes-input" className="block text-[10px] text-slate-400 mb-1">
+                    Route Note (Optional)
+                  </label>
+                  <input
+                    id="trip-notes-input"
+                    type="text"
+                    placeholder="e.g. Mumbai–Pune Expressway"
+                    value={tripNotes}
+                    onChange={(e) => setTripNotes(e.target.value)}
+                    className="w-full bg-[#0C1018] border border-[#242F44] rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    disabled={logSaving}
+                    data-testid="log-real-trip-submit"
+                    className="w-full inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{logSaving ? 'Saving' : 'Log'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {logError && <div className="text-[11px] text-rose-400">{logError}</div>}
+
+              {driveLogs.length > 0 && (
+                <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
+                  {driveLogs.slice(0, 5).map((log) => (
+                    <div
+                      key={log.id}
+                      className="flex items-center justify-between gap-2 text-[10.5px] bg-[#0C1018] border border-[#1E2738] rounded-lg px-2.5 py-1.5"
+                    >
+                      <span className="text-slate-300 truncate">
+                        {log.distanceKm} km · {log.energyConsumedKwh} kWh{' '}
+                        <span className="font-mono-tabular text-sky-300">
+                          ({log.actualWhPerKm} vs {log.predictedWhPerKm} Wh/km)
+                        </span>
+                        {log.notes ? ` · ${log.notes}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteLog(log.id)}
+                        aria-label="Delete trip log"
+                        className="text-slate-500 hover:text-rose-400 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -503,11 +713,17 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
             </div>
           </div>
 
-          <div className="pt-3 border-t border-[#1E2738] flex items-center justify-between text-xs">
-            <span className="text-slate-400">Est. Next Service Budget</span>
-            <span className="font-mono-tabular font-semibold text-white">
-              ₹{maintResult.estimatedNextServiceCostInr.toLocaleString()}
-            </span>
+          <div className="pt-3 border-t border-[#1E2738] space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-400">Est. Next Service Budget</span>
+              <span className="font-mono-tabular font-semibold text-white">
+                ₹{maintResult.estimatedNextServiceCostInr.toLocaleString()}
+              </span>
+            </div>
+            <div className="text-[10.5px] text-slate-400 bg-[#0A0E16] border border-[#1B2333] rounded-lg px-3 py-2">
+              <span className="text-slate-300 font-medium">{maintResult.modelBasis}.</span>{' '}
+              {maintResult.varianceNote}
+            </div>
           </div>
         </section>
       </div>

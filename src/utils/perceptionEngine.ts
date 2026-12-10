@@ -1,5 +1,7 @@
 import {
+  BlindSpotZoneStatus,
   CameraSlot,
+  CameraVisibilityEstimate,
   DetectedObjectClass,
   DetectedPerceptionObject,
   FeedRealityStatus,
@@ -26,6 +28,7 @@ const CLASS_REAL_HEIGHT_M: Record<DetectedObjectClass, number> = {
   animal: 1.25,
   traffic_light: 0.85,
   stop_sign: 0.85,
+  speed_limit_sign: 0.75,
   real_object: 0.8,
   pothole: 0.25,
   speed_breaker: 0.18,
@@ -149,27 +152,180 @@ export function classifyLiveSceneContext(params: {
   };
 }
 
+export interface BrowserCameraIntrinsics {
+  id: string;
+  label: string;
+  fxNorm: number; // fx / width
+  fyNorm: number; // fy / height
+  cyNorm: number; // principal point y / height
+  cameraHeightMeters: number;
+  pitchDeg: number;
+  calibrated: boolean;
+}
+
+export const CAMERA_INTRINSICS_PRESETS: Record<string, BrowserCameraIntrinsics> = {
+  uncalibrated_default: {
+    id: 'uncalibrated_default',
+    label: 'Uncalibrated Approx',
+    fxNorm: 0.72,
+    fyNorm: 1.25,
+    cyNorm: 0.5,
+    cameraHeightMeters: 1.32,
+    pitchDeg: 4.0,
+    calibrated: false,
+  },
+  standard_dashcam: {
+    id: 'standard_dashcam',
+    label: 'Calibrated Dashcam (70° FOV)',
+    fxNorm: 0.72,
+    fyNorm: 1.28,
+    cyNorm: 0.5,
+    cameraHeightMeters: 1.32,
+    pitchDeg: 4.0,
+    calibrated: true,
+  },
+  wide_phone_mount: {
+    id: 'wide_phone_mount',
+    label: 'Calibrated Phone Mount (82° FOV)',
+    fxNorm: 0.58,
+    fyNorm: 1.03,
+    cyNorm: 0.5,
+    cameraHeightMeters: 1.22,
+    pitchDeg: 5.5,
+    calibrated: true,
+  },
+};
+
+const CLASS_HEIGHT_SIGMA_M: Partial<Record<DetectedObjectClass, number>> = {
+  car: 0.16,
+  motorcycle: 0.14,
+  bicycle: 0.12,
+  bus: 0.25,
+  truck: 0.35,
+  pedestrian: 0.14,
+  animal: 0.22,
+  traffic_light: 0.15,
+  stop_sign: 0.1,
+  speed_limit_sign: 0.08,
+  real_object: 0.28,
+  pothole: 0.08,
+};
+
+export interface CalibratedDistanceResult {
+  distanceMeters: number;
+  uncertaintyMeters: number;
+  calibrationStatus: 'calibrated' | 'uncalibrated_approx';
+  method: 'pinhole_ground_plane_fusion' | 'pinhole_height_prior';
+}
+
+export function estimateCalibratedDistanceBrowser(params: {
+  bboxHeightNorm: number;
+  bottomYNorm: number;
+  objectClass: DetectedObjectClass;
+  intrinsics?: BrowserCameraIntrinsics;
+}): CalibratedDistanceResult {
+  const {
+    bboxHeightNorm,
+    bottomYNorm,
+    objectClass,
+    intrinsics = CAMERA_INTRINSICS_PRESETS.uncalibrated_default,
+  } = params;
+  const realH = CLASS_REAL_HEIGHT_M[objectClass] ?? 1.5;
+  const classSigma = CLASS_HEIGHT_SIGMA_M[objectClass] ?? 0.25;
+  const clampedH = Math.max(0.03, Math.min(0.96, bboxHeightNorm));
+
+  // Pinhole vertical-extent estimate: Z = fyNorm * realH / bboxHeightNorm
+  const zPinhole = Math.max(1.2, Math.min(120, (intrinsics.fyNorm * realH) / clampedH));
+  const relFocalSigma = intrinsics.calibrated ? 0.03 : 0.14;
+  const boxSigmaNorm = intrinsics.calibrated ? 0.005 : 0.012;
+  const sigmaPinhole =
+    zPinhole *
+    Math.sqrt(
+      (classSigma / Math.max(0.1, realH)) ** 2 +
+        (boxSigmaNorm / clampedH) ** 2 +
+        relFocalSigma ** 2
+    );
+
+  // Ground-plane ray intersection for road-contact objects
+  const isRoadContact =
+    objectClass !== 'traffic_light' &&
+    objectClass !== 'stop_sign' &&
+    objectClass !== 'speed_limit_sign';
+  const pitchRad = (intrinsics.pitchDeg * Math.PI) / 180;
+  const rayAngle = Math.atan2(bottomYNorm - intrinsics.cyNorm, Math.max(0.2, intrinsics.fyNorm));
+  const depression = pitchRad + rayAngle;
+  const calibrationStatus = intrinsics.calibrated ? 'calibrated' : 'uncalibrated_approx';
+
+  if (isRoadContact && depression > (0.9 * Math.PI) / 180) {
+    const zGround = intrinsics.cameraHeightMeters / Math.tan(depression);
+    if (zGround >= 1.0 && zGround <= 140.0) {
+      const sigmaPitchRad = ((intrinsics.calibrated ? 0.5 : 1.6) * Math.PI) / 180;
+      const sigmaH = intrinsics.calibrated ? 0.04 : 0.12;
+      const sinT = Math.max(0.02, Math.sin(depression));
+      const sigmaGround = Math.hypot(
+        (intrinsics.cameraHeightMeters / (sinT * sinT)) * sigmaPitchRad,
+        sigmaH / Math.tan(depression)
+      );
+      const wp = 1 / Math.max(0.05, sigmaPinhole * sigmaPinhole);
+      const wg = 1 / Math.max(0.05, sigmaGround * sigmaGround);
+      const fusedZ = (wp * zPinhole + wg * zGround) / (wp + wg);
+      const fusedSigma = Math.hypot(Math.sqrt(1 / (wp + wg)), 0.35 * Math.abs(zPinhole - zGround));
+      return {
+        distanceMeters: Math.round(Math.max(1.2, Math.min(120, fusedZ)) * 10) / 10,
+        uncertaintyMeters: Math.round(Math.max(0.3, fusedSigma) * 10) / 10,
+        calibrationStatus,
+        method: 'pinhole_ground_plane_fusion',
+      };
+    }
+  }
+
+  return {
+    distanceMeters: Math.round(zPinhole * 10) / 10,
+    uncertaintyMeters: Math.round(Math.max(0.4, sigmaPinhole) * 10) / 10,
+    calibrationStatus,
+    method: 'pinhole_height_prior',
+  };
+}
+
+export function computeTtcWithUncertaintyBrowser(params: {
+  distanceMeters: number;
+  distanceUncertaintyMeters: number;
+  closingSpeedKmh: number;
+  velocityUncertaintyMps?: number;
+}): { ttcSeconds: number | null; ttcUncertaintySeconds: number | null } {
+  const {
+    distanceMeters,
+    distanceUncertaintyMeters,
+    closingSpeedKmh,
+    velocityUncertaintyMps = 1.1,
+  } = params;
+  const closingMps = closingSpeedKmh / 3.6;
+  if (closingMps <= 0.6 || distanceMeters <= 0) {
+    return { ttcSeconds: null, ttcUncertaintySeconds: null };
+  }
+  const ttc = distanceMeters / closingMps;
+  if (ttc > 30) {
+    return { ttcSeconds: null, ttcUncertaintySeconds: null };
+  }
+  const relZ = distanceUncertaintyMeters / Math.max(0.3, distanceMeters);
+  const relV = velocityUncertaintyMps / Math.max(0.3, closingMps);
+  const sigmaTtc = ttc * Math.sqrt(relZ * relZ + relV * relV);
+  return {
+    ttcSeconds: Math.round(ttc * 10) / 10,
+    ttcUncertaintySeconds: Math.round(Math.min(15, Math.max(0.1, sigmaTtc)) * 10) / 10,
+  };
+}
+
 export function estimateDistanceMeters(
   bboxHeightNorm: number,
   objectClass: DetectedObjectClass,
   bottomYNorm = 0.75
 ): number {
-  if (
-    objectClass === 'pothole' ||
-    objectClass === 'speed_breaker' ||
-    objectClass === 'waterlogging'
-  ) {
-    // Ground-plane perspective distance on lower camera trapezoid
-    const horizon = 0.45;
-    const clampedBottom = Math.max(horizon + 0.04, Math.min(0.99, bottomYNorm));
-    const groundDist = 4.2 / (clampedBottom - horizon);
-    return Math.max(2, Math.min(48, Math.round(groundDist * 10) / 10));
-  }
-
-  const realH = CLASS_REAL_HEIGHT_M[objectClass] ?? 1.5;
-  const clampedH = Math.max(0.035, Math.min(0.95, bboxHeightNorm));
-  const dist = (realH * 1.15) / clampedH;
-  return Math.max(1.5, Math.min(95, Math.round(dist * 10) / 10));
+  return estimateCalibratedDistanceBrowser({
+    bboxHeightNorm,
+    bottomYNorm,
+    objectClass,
+  }).distanceMeters;
 }
 
 export function estimateLaneIndex(centerXNorm: number): -1 | 0 | 1 {
@@ -894,6 +1050,23 @@ export function buildPrototypeTestScenario(
       cameraSlot: 'front',
       source: 'prototype_test',
     },
+    {
+      id: 'proto-speed-limit-60',
+      className: 'speed_limit_sign',
+      label: 'Speed Limit 60 km/h',
+      speedLimitKmh: 60,
+      confidence: 0.91,
+      bboxNorm: [0.82, 0.21, 0.075, 0.115],
+      laneIndex: 1,
+      distanceMeters: 24.5,
+      relativeSpeedKmh: 0,
+      ttcSeconds: null,
+      wrongSide: false,
+      aggressiveWeave: false,
+      riskLevel: 'nominal',
+      cameraSlot: 'front',
+      source: 'prototype_test',
+    },
   ];
 }
 
@@ -1141,4 +1314,144 @@ export function summarizeRealityVerification(params: {
     peopleChecks,
   };
 }
+
+/**
+ * Rain & Fog Visibility Estimator (Prototype).
+ * Analyses upper/mid scene pixel contrast, saturation veil, and luminance spread on an RGBA frame
+ * to estimate atmospheric visibility conditions. Unvalidated prototype — not for vehicle control.
+ */
+export function estimateCameraVisibility(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+}): CameraVisibilityEstimate {
+  const { rgba, width, height } = params;
+  if (width < 16 || height < 16 || rgba.length < width * height * 4) {
+    return {
+      condition: 'clear',
+      visibilityScorePct: 85,
+      label: 'Clear · Nominal',
+      contrastScore: 0.5,
+      meanLuminance: 120,
+      disclaimer: 'Prototype image-contrast heuristic — not weather-sensor certified.',
+    };
+  }
+
+  const yStart = Math.floor(height * 0.12);
+  const yEnd = Math.floor(height * 0.68);
+  let sumLum = 0;
+  let sumLumSq = 0;
+  let sumEdge = 0;
+  let brightLowSat = 0;
+  let samples = 0;
+
+  for (let y = yStart; y < yEnd; y += 2) {
+    for (let x = 2; x < width - 2; x += 2) {
+      const idx = (y * width + x) * 4;
+      const r = rgba[idx];
+      const g = rgba[idx + 1];
+      const b = rgba[idx + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+      const idxR = (y * width + (x + 2)) * 4;
+      const lumR = 0.299 * rgba[idxR] + 0.587 * rgba[idxR + 1] + 0.114 * rgba[idxR + 2];
+      sumEdge += Math.abs(lum - lumR);
+
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+      if (lum > 145 && sat < 0.16) {
+        brightLowSat += 1;
+      }
+
+      sumLum += lum;
+      sumLumSq += lum * lum;
+      samples += 1;
+    }
+  }
+
+  const meanLum = samples > 0 ? sumLum / samples : 120;
+  const variance = samples > 0 ? Math.max(0, sumLumSq / samples - meanLum * meanLum) : 0;
+  const stdDev = Math.sqrt(variance);
+  const meanEdge = samples > 0 ? sumEdge / samples : 18;
+  const veilRatio = samples > 0 ? brightLowSat / samples : 0;
+
+  // Normalized contrast score 0..1 combining luminance stdDev and spatial edges
+  const contrastScore = Number(
+    Math.max(0, Math.min(1, (stdDev / 58) * 0.55 + (meanEdge / 26) * 0.45)).toFixed(2)
+  );
+
+  let condition: CameraVisibilityEstimate['condition'] = 'clear';
+  let label = 'Clear · Good Visibility';
+  let visibilityScorePct = Math.round(Math.max(18, Math.min(98, 42 + contrastScore * 58)));
+
+  if (meanLum < 46) {
+    condition = 'low_light';
+    label = 'Low Light / Night Glare';
+    visibilityScorePct = Math.round(Math.max(22, Math.min(62, 28 + contrastScore * 40)));
+  } else if (veilRatio > 0.52 && contrastScore < 0.28) {
+    condition = 'heavy_rain_fog';
+    label = 'Heavy Fog / Monsoon Spray';
+    visibilityScorePct = Math.round(Math.max(15, Math.min(45, 16 + contrastScore * 75)));
+  } else if (veilRatio > 0.32 || contrastScore < 0.36) {
+    condition = 'haze_fog';
+    label = 'Moderate Haze / Mist';
+    visibilityScorePct = Math.round(Math.max(46, Math.min(74, 40 + contrastScore * 65)));
+  }
+
+  return {
+    condition,
+    visibilityScorePct,
+    label,
+    contrastScore,
+    meanLuminance: Math.round(meanLum),
+    disclaimer: 'Prototype image-contrast heuristic — not weather-sensor certified.',
+  };
+}
+
+/**
+ * Configurable Blind-Spot Monitoring Prototype.
+ * Evaluates left and right adjacent zones up to `alertRangeMeters` (6–18 m).
+ */
+export function evaluateBlindSpotZones(params: {
+  objects: DetectedPerceptionObject[];
+  alertRangeMeters: number;
+}): BlindSpotZoneStatus {
+  const alertRangeMeters = Math.max(6, Math.min(18, Math.round(params.alertRangeMeters)));
+  const relevantClasses = new Set<DetectedObjectClass>([
+    'car',
+    'motorcycle',
+    'bicycle',
+    'bus',
+    'truck',
+    'pedestrian',
+  ]);
+
+  const leftHits = params.objects
+    .filter(
+      (o) =>
+        relevantClasses.has(o.className) &&
+        ((o.laneIndex === -1 && o.distanceMeters <= alertRangeMeters) || o.cameraSlot === 'left')
+    )
+    .sort((a, b) => a.distanceMeters - b.distanceMeters);
+
+  const rightHits = params.objects
+    .filter(
+      (o) =>
+        relevantClasses.has(o.className) &&
+        ((o.laneIndex === 1 && o.distanceMeters <= alertRangeMeters) || o.cameraSlot === 'right')
+    )
+    .sort((a, b) => a.distanceMeters - b.distanceMeters);
+
+  return {
+    alertRangeMeters,
+    leftBlocked: leftHits.length > 0,
+    rightBlocked: rightHits.length > 0,
+    leftNearestLabel: leftHits[0]?.label ?? null,
+    rightNearestLabel: rightHits[0]?.label ?? null,
+    leftNearestMeters: leftHits[0]?.distanceMeters ?? null,
+    rightNearestMeters: rightHits[0]?.distanceMeters ?? null,
+  };
+}
+
 

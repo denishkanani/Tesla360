@@ -1,9 +1,11 @@
 import React from 'react';
 import {
   BatteryCharging,
+  Clock,
   MapPin,
   Navigation,
   RefreshCw,
+  ShieldCheck,
   Star,
   Zap,
 } from 'lucide-react';
@@ -18,6 +20,13 @@ interface EvChargingPanelProps {
   activeLocationLabel: string;
   onRescan: () => void;
   onRouteToCharger: (charger: EvChargingStation) => void;
+}
+
+function formatUpdatedTimestamp(iso: string | null): string | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
@@ -36,11 +45,12 @@ export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
         <div>
           <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
             <Zap className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-            <span>Real-Time EV Charging Locator</span>
+            <span>EV Charging Locator</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Live nearby charging stations via Google Maps Places around{' '}
-            <span className="text-slate-200 font-medium">{activeLocationLabel}</span>.
+            Nearby charging stations via Google Maps Places around{' '}
+            <span className="text-slate-200 font-medium">{activeLocationLabel}</span>. Connector power
+            & port availability are shown strictly when verified by the data provider.
           </p>
         </div>
 
@@ -89,10 +99,12 @@ export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
           {chargers.map((ch) => {
             const distKm = ch.distanceMeters / 1000;
             const reachable = distKm <= predictedRangeKm * 0.9;
+            const updatedClock = formatUpdatedTimestamp(ch.availabilityLastUpdateTime);
             return (
               <div
                 key={ch.placeId}
                 className="bg-[#111622] border border-[#222B3B] rounded-2xl p-4 flex flex-col justify-between gap-3"
+                data-testid="ev-charger-card"
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
@@ -107,13 +119,47 @@ export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
                     <span>{ch.address}</span>
                   </p>
 
-                  <div className="mt-3 pt-2.5 border-t border-[#1C2434] flex items-center justify-between text-[11px]">
-                    <span className="text-slate-300">{ch.connectorSummary}</span>
-                    {ch.rating !== null && (
-                      <span className="inline-flex items-center gap-1 text-amber-300 font-mono-tabular">
-                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" aria-hidden="true" />
-                        {ch.rating} ({ch.ratingCount})
+                  {/* Verified vs Unverified Connector & Power Details */}
+                  <div className="mt-3 pt-2.5 border-t border-[#1C2434] space-y-1.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 font-medium ${
+                          ch.providerDataVerified ? 'text-sky-300' : 'text-amber-300/90'
+                        }`}
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>{ch.connectorSummary}</span>
                       </span>
+                      {ch.rating !== null && (
+                        <span className="inline-flex items-center gap-1 text-amber-300 font-mono-tabular shrink-0">
+                          <Star className="w-3 h-3 fill-amber-400 text-amber-400" aria-hidden="true" />
+                          {ch.rating} ({ch.ratingCount})
+                        </span>
+                      )}
+                    </div>
+
+                    {ch.providerDataVerified ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono-tabular text-slate-300">
+                        <span>
+                          {ch.availableConnectorCount !== null && ch.totalConnectorCount !== null
+                            ? `${ch.availableConnectorCount}/${ch.totalConnectorCount} ports available`
+                            : ch.totalConnectorCount !== null
+                            ? `${ch.totalConnectorCount} total ports · live occupancy unavailable`
+                            : 'Live occupancy unavailable'}
+                          {ch.maxPowerKw ? ` · up to ${ch.maxPowerKw} kW` : ''}
+                        </span>
+                        {updatedClock && (
+                          <span className="inline-flex items-center gap-1 text-slate-400">
+                            <Clock className="w-3 h-3" aria-hidden="true" />
+                            Updated {updatedClock}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-slate-400">
+                        Google Places did not return live connector specs for this station; verify plug
+                        compatibility before arrival.
+                      </div>
                     )}
                   </div>
                 </div>

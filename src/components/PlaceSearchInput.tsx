@@ -108,13 +108,13 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
 
   return (
     <div className="relative">
-      <label htmlFor={inputId} className="block text-xs font-medium text-slate-300 mb-1.5">
+      <label htmlFor={inputId} className="block text-[11px] font-medium text-zinc-400 mb-1">
         {label}
       </label>
 
       <div className="relative flex items-center">
         <Search
-          className="w-4 h-4 text-slate-500 absolute left-3 pointer-events-none"
+          className="w-3.5 h-3.5 text-zinc-500 absolute left-3 pointer-events-none"
           aria-hidden="true"
         />
         <input
@@ -128,12 +128,12 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
           }}
           placeholder={placeholder}
           autoComplete="off"
-          className="w-full pl-9 pr-9 py-2.5 text-sm bg-[#12161F] border border-[#283040] focus:border-[#3B82F6] focus:outline-none rounded-lg text-white placeholder:text-slate-500 disabled:opacity-60"
+          className="w-full pl-8 pr-8 py-2 text-xs bg-white/[0.04] border border-white/[0.1] focus:border-white/30 focus:bg-white/[0.06] focus:outline-none rounded-lg text-white placeholder:text-zinc-500 disabled:opacity-60 transition-colors"
         />
 
         {(isLoading || fetchingDetails) && (
           <Loader2
-            className="w-4 h-4 text-[#38BDF8] animate-spin absolute right-3 pointer-events-none"
+            className="w-3.5 h-3.5 text-zinc-300 animate-spin absolute right-3 pointer-events-none"
             aria-label="Searching places"
           />
         )}
@@ -147,7 +147,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
               resetSession();
             }}
             aria-label={`Clear ${label}`}
-            className="absolute right-2.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+            className="absolute right-2 p-1 text-zinc-400 hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
@@ -157,7 +157,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
       {(error || detailError) && (
         <div
           role="alert"
-          className="mt-1.5 flex items-center justify-between gap-2 text-xs text-amber-300 bg-amber-950/40 border border-amber-800/50 rounded-md px-2.5 py-1.5"
+          className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-amber-200 bg-amber-950/35 border border-amber-500/30 rounded-lg px-2.5 py-1.5"
         >
           <span className="truncate">
             {detailError ?? 'Place search could not complete. Check connection or quota.'}
@@ -179,7 +179,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
         <ul
           role="listbox"
           aria-label={`${label} suggestions`}
-          className="absolute z-40 left-0 right-0 mt-1 max-h-60 overflow-y-auto bg-[#141923] border border-[#2D3648] rounded-lg shadow-xl divide-y divide-[#1F2533] cockpit-scroll"
+          className="absolute z-40 left-0 right-0 mt-1 max-h-60 overflow-y-auto bg-[#0D1119] border border-white/[0.12] rounded-xl shadow-2xl divide-y divide-white/[0.06] cockpit-scroll"
         >
           {suggestions.map((suggestion) => {
             const pred = suggestion.placePrediction;
@@ -193,16 +193,16 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
                   onClick={() => {
                     void handleSelectSuggestion(suggestion);
                   }}
-                  className="w-full text-left px-3 py-2.5 hover:bg-[#1E2534] transition-colors flex items-start gap-2.5 cursor-pointer"
+                  className="w-full text-left px-3 py-2.5 hover:bg-white/[0.06] transition-colors flex items-start gap-2.5 cursor-pointer"
                 >
                   <MapPin
-                    className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5"
+                    className="w-3.5 h-3.5 text-zinc-400 shrink-0 mt-0.5"
                     aria-hidden="true"
                   />
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-white truncate">{mainText}</div>
                     {secondaryText && (
-                      <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                      <div className="text-[11px] text-zinc-500 truncate mt-0.5">
                         {secondaryText}
                       </div>
                     )}

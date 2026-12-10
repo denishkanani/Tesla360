@@ -71,16 +71,27 @@ export const VehicleComparison: React.FC<VehicleComparisonProps> = ({
     render: (v: VehicleSpec) => string;
   }> = [
     {
-      label: 'Est. Price (INR)',
+      label: 'Price (INR) & Basis',
       key: 'price',
       winnerId: winnerFor('value'),
-      render: (v) => `₹${v.priceInrLakhs.toFixed(1)} Lakhs`,
+      render: (v) =>
+        `₹${v.priceInrLakhs.toFixed(1)}L (${
+          v.priceStatus === 'official_india_ex_showroom' ? 'Official Ex-Showroom' : 'Est. Import'
+        })`,
     },
     {
-      label: 'Real-World Range',
+      label: 'India Availability',
+      key: 'availability',
+      render: (v) =>
+        v.availabilityIndia === 'available_india'
+          ? 'Officially Sold in India'
+          : 'Not Launched (Global Ref)',
+    },
+    {
+      label: 'Real-World & Certified Range',
       key: 'range',
       winnerId: winnerFor('range'),
-      render: (v) => `${v.realWorldRangeKm} km (WLTP ${v.wltpRangeKm})`,
+      render: (v) => `${v.realWorldRangeKm} km (${v.wltpRangeKm} ${v.rangeTestCycle})`,
     },
     {
       label: '0–100 km/h Acceleration',
@@ -119,6 +130,11 @@ export const VehicleComparison: React.FC<VehicleComparisonProps> = ({
       label: 'Autonomy Level',
       key: 'autonomy',
       render: (v) => v.adasLevel,
+    },
+    {
+      label: 'Spec Verification',
+      key: 'verified',
+      render: (v) => `${v.specSourceName} (${v.verifiedDate})`,
     },
   ];
 

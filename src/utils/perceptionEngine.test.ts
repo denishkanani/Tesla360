@@ -255,3 +255,108 @@ test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish re
   assert.equal(summary.simulatedPeopleCount, 2);
 });
 
+test('estimateCalibratedDistanceBrowser and computeTtcWithUncertaintyBrowser propagate calibration uncertainty', async () => {
+  const {
+    CAMERA_INTRINSICS_PRESETS,
+    computeTtcWithUncertaintyBrowser,
+    estimateCalibratedDistanceBrowser,
+  } = await import('./perceptionEngine');
+
+  const uncal = estimateCalibratedDistanceBrowser({
+    bboxHeightNorm: 0.14,
+    bottomYNorm: 0.68,
+    objectClass: 'car',
+    intrinsics: CAMERA_INTRINSICS_PRESETS.uncalibrated_default,
+  });
+  const cal = estimateCalibratedDistanceBrowser({
+    bboxHeightNorm: 0.14,
+    bottomYNorm: 0.68,
+    objectClass: 'car',
+    intrinsics: CAMERA_INTRINSICS_PRESETS.standard_dashcam,
+  });
+
+  assert.equal(uncal.calibrationStatus, 'uncalibrated_approx');
+  assert.equal(cal.calibrationStatus, 'calibrated');
+  assert.ok(uncal.uncertaintyMeters > cal.uncertaintyMeters);
+
+  const ttc = computeTtcWithUncertaintyBrowser({
+    distanceMeters: 18,
+    distanceUncertaintyMeters: 1.5,
+    closingSpeedKmh: 36,
+  });
+  assert.equal(ttc.ttcSeconds, 1.8);
+  assert.ok((ttc.ttcUncertaintySeconds ?? 0) > 0.1);
+
+  const receding = computeTtcWithUncertaintyBrowser({
+    distanceMeters: 18,
+    distanceUncertaintyMeters: 1.5,
+    closingSpeedKmh: -10,
+  });
+  assert.equal(receding.ttcSeconds, null);
+  assert.equal(receding.ttcUncertaintySeconds, null);
+});
+
+test('estimateCameraVisibility distinguishes dense fog/rain veil, low light, and clear high-contrast scenes', async () => {
+  const { estimateCameraVisibility } = await import('./perceptionEngine');
+  const w = 64;
+  const h = 48;
+
+  // Dense fog: uniform bright grayish veil with almost zero contrast
+  const fogRgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    fogRgba[i * 4] = 192;
+    fogRgba[i * 4 + 1] = 194;
+    fogRgba[i * 4 + 2] = 196;
+    fogRgba[i * 4 + 3] = 255;
+  }
+  const fogRes = estimateCameraVisibility({ rgba: fogRgba, width: w, height: h });
+  assert.equal(fogRes.condition, 'heavy_rain_fog');
+  assert.ok(fogRes.visibilityScorePct < 45);
+
+  // Night / low light
+  const nightRgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    nightRgba[i * 4] = 18;
+    nightRgba[i * 4 + 1] = 22;
+    nightRgba[i * 4 + 2] = 30;
+    nightRgba[i * 4 + 3] = 255;
+  }
+  const nightRes = estimateCameraVisibility({ rgba: nightRgba, width: w, height: h });
+  assert.equal(nightRes.condition, 'low_light');
+
+  // Clear crisp scene with strong natural colour contrast
+  const clearRgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const hi = (x + y) % 4 < 2;
+      clearRgba[idx] = hi ? 210 : 45;
+      clearRgba[idx + 1] = hi ? 165 : 70;
+      clearRgba[idx + 2] = hi ? 60 : 140;
+      clearRgba[idx + 3] = 255;
+    }
+  }
+  const clearRes = estimateCameraVisibility({ rgba: clearRgba, width: w, height: h });
+  assert.equal(clearRes.condition, 'clear');
+  assert.ok(clearRes.visibilityScorePct >= 75);
+});
+
+test('evaluateBlindSpotZones respects configurable range and prototype scenario exposes speed limit sign', async () => {
+  const { evaluateBlindSpotZones } = await import('./perceptionEngine');
+  const proto = buildPrototypeTestScenario(2.0, 'red');
+  const speedSign = proto.find((o) => o.className === 'speed_limit_sign');
+  assert.ok(speedSign, 'Expected prototype speed_limit_sign object');
+  assert.equal(speedSign.speedLimitKmh, 60);
+
+  const tightZone = evaluateBlindSpotZones({ objects: proto, alertRangeMeters: 8 });
+  const wideZone = evaluateBlindSpotZones({ objects: proto, alertRangeMeters: 16 });
+  assert.equal(tightZone.alertRangeMeters, 8);
+  assert.equal(wideZone.alertRangeMeters, 16);
+  // Motorcycle in left lane at ~12.5m is outside 8m zone but inside 16m zone
+  assert.equal(tightZone.leftBlocked, false);
+  assert.equal(wideZone.leftBlocked, true);
+  assert.equal(wideZone.leftNearestLabel, 'Motorcycle');
+});
+
+
+

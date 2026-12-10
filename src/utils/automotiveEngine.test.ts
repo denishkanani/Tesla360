@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calibrateRangeModelFromLogs,
   computeVehicleComparisonWinners,
   predictEvRange,
   predictVehicleMaintenance,
 } from './automotiveEngine';
-import type { VehicleSpec } from '../types/platform';
+import type { EvDriveLog, VehicleSpec } from '../types/platform';
 
-test('predictEvRange decreases range with higher highway speed and monsoon + HVAC', () => {
+test('predictEvRange decreases range with higher highway speed and monsoon + HVAC and outputs 90% CI', () => {
   const ideal = predictEvRange({
     batteryKwh: 78,
     efficiencyWhPerKm: 140,
@@ -33,10 +34,72 @@ test('predictEvRange decreases range with higher highway speed and monsoon + HVA
   });
 
   assert.ok(ideal.estimatedRangeKm > demanding.estimatedRangeKm);
-  assert.ok(ideal.safeArrivalRangeKm < ideal.estimatedRangeKm);
+  assert.ok(ideal.rangeLowKm < ideal.estimatedRangeKm);
+  assert.ok(ideal.rangeHighKm > ideal.estimatedRangeKm);
+  assert.equal(ideal.confidenceLevelPct, 90);
+  assert.equal(ideal.modelMode, 'rule_based_physics');
   assert.equal(ideal.efficiencyRating, 'Optimal');
   assert.equal(demanding.efficiencyRating, 'High Draw');
   assert.equal(demanding.factorBreakdown.length, 4);
+});
+
+test('calibrateRangeModelFromLogs computes MAE/RMSE/MAPE and adapts predictEvRange to real trip consumption', () => {
+  const logs: EvDriveLog[] = [
+    {
+      id: 'l1',
+      vehicleId: 'mahindra-xev-9e-pack3',
+      distanceKm: 120,
+      energyConsumedKwh: 21.6,
+      actualWhPerKm: 180,
+      predictedWhPerKm: 150,
+      avgSpeedKmh: 85,
+      ambientTempC: 35,
+      terrain: 'highway',
+      weather: 'clear',
+      hvacOn: true,
+      notes: 'Expressway run',
+      recordedAt: '2025-05-01T10:00:00Z',
+    },
+    {
+      id: 'l2',
+      vehicleId: 'mahindra-xev-9e-pack3',
+      distanceKm: 100,
+      energyConsumedKwh: 18.6,
+      actualWhPerKm: 186,
+      predictedWhPerKm: 155,
+      avgSpeedKmh: 90,
+      ambientTempC: 36,
+      terrain: 'highway',
+      weather: 'clear',
+      hvacOn: true,
+      notes: 'Return trip',
+      recordedAt: '2025-05-02T10:00:00Z',
+    },
+  ];
+
+  const metrics = calibrateRangeModelFromLogs(logs);
+  assert.ok(metrics);
+  assert.equal(metrics.sampleCount, 2);
+  assert.ok(metrics.maeWhPerKm > 25);
+  assert.ok(metrics.rmseWhPerKm >= metrics.maeWhPerKm);
+  assert.ok(metrics.biasMultiplier > 1.05);
+
+  const baseInput = {
+    batteryKwh: 79,
+    efficiencyWhPerKm: 152,
+    batteryPct: 80,
+    speedKmh: 80,
+    weather: 'clear' as const,
+    ambientTempC: 32,
+    hvacOn: true,
+    terrain: 'highway' as const,
+    payloadKg: 140,
+  };
+  const uncal = predictEvRange(baseInput, 9.5, []);
+  const cal = predictEvRange(baseInput, 9.5, logs);
+  assert.equal(cal.modelMode, 'telemetry_calibrated');
+  assert.ok(cal.effectiveWhPerKm > uncal.effectiveWhPerKm);
+  assert.ok(cal.estimatedRangeKm < uncal.estimatedRangeKm);
 });
 
 test('predictEvRange provides low-battery charging warning below 20%', () => {
@@ -81,6 +144,7 @@ test('predictVehicleMaintenance flags high wear under spirited monsoon driving v
   assert.equal(gentle.riskTier, 'Healthy');
   assert.notEqual(heavy.riskTier, 'Healthy');
   assert.equal(heavy.components.length, 6);
+  assert.match(heavy.modelBasis, /Rule-Based/i);
 });
 
 test('computeVehicleComparisonWinners accurately identifies category leaders', () => {
@@ -90,10 +154,17 @@ test('computeVehicleComparisonWinners accurately identifies category leaders', (
       make: 'Tesla',
       model: 'Model 3',
       trim: 'LR',
-      year: 2026,
+      year: 2025,
       bodyStyle: 'sedan',
       priceInrLakhs: 56,
       priceUsd: 47000,
+      priceStatus: 'estimated_import_inr',
+      availabilityIndia: 'import_only_not_launched',
+      specSourceName: 'Tesla Official Specs',
+      specSourceUrl: 'https://www.tesla.com/model3',
+      verifiedDate: '2025-05-01',
+      rangeTestCycle: 'WLTP',
+      glbModelUrl: null,
       wltpRangeKm: 629,
       realWorldRangeKm: 548,
       batteryKwh: 78,
@@ -115,10 +186,17 @@ test('computeVehicleComparisonWinners accurately identifies category leaders', (
       make: 'Tata',
       model: 'Curvv.ev',
       trim: 'Empowered+',
-      year: 2026,
+      year: 2025,
       bodyStyle: 'suv',
       priceInrLakhs: 22,
       priceUsd: 26000,
+      priceStatus: 'official_india_ex_showroom',
+      availabilityIndia: 'available_india',
+      specSourceName: 'Tata.ev India',
+      specSourceUrl: 'https://ev.tatamotors.com/curvv/ev.html',
+      verifiedDate: '2025-05-01',
+      rangeTestCycle: 'MIDC (ARAI)',
+      glbModelUrl: null,
       wltpRangeKm: 502,
       realWorldRangeKm: 410,
       batteryKwh: 55,

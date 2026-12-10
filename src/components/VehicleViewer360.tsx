@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import {
+  Box,
   Car,
   ChevronDown,
   ChevronUp,
@@ -10,6 +12,7 @@ import {
   Eye,
   Lightbulb,
   RotateCcw,
+  Upload,
 } from 'lucide-react';
 import type { VehicleSpec } from '../types/platform';
 
@@ -121,12 +124,20 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
   heightClass = 'h-[360px] sm:h-[420px]',
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedPaint, setSelectedPaint] = useState<string>(vehicle.defaultColorHex || '#e2e8f0');
   const [preset, setPreset] = useState<ViewPreset>('front34');
   const [doorsOpen, setDoorsOpen] = useState(false);
   const [lightsOn, setLightsOn] = useState(true);
   const [dockExpanded, setDockExpanded] = useState(true);
   const [webglError, setWebglError] = useState(false);
+  const [modelSource, setModelSource] = useState<'procedural' | 'glb'>('procedural');
+  const [importedModelName, setImportedModelName] = useState<string | null>(null);
+  const [glbStatusMsg, setGlbStatusMsg] = useState<string | null>(null);
+  const loadGlbFnRef = useRef<((url: string, label: string, revokeAfterLoad: boolean) => void) | null>(
+    null
+  );
+  const resetProceduralFnRef = useRef<(() => void) | null>(null);
 
   const paintSwatches = React.useMemo(() => {
     const hasDefault = SHOWROOM_PAINTS.some(
@@ -141,7 +152,13 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
   useEffect(() => {
     setSelectedPaint(vehicle.defaultColorHex || '#e2e8f0');
     setDoorsOpen(false);
-  }, [vehicle.id, vehicle.defaultColorHex]);
+    setGlbStatusMsg(null);
+    if (vehicle.glbModelUrl && loadGlbFnRef.current) {
+      loadGlbFnRef.current(vehicle.glbModelUrl, `${vehicle.make} ${vehicle.model} GLB`, false);
+    } else if (resetProceduralFnRef.current) {
+      resetProceduralFnRef.current();
+    }
+  }, [vehicle.id, vehicle.defaultColorHex, vehicle.glbModelUrl, vehicle.make, vehicle.model]);
 
   const controlsStateRef = useRef({
     paintHex: selectedPaint,
@@ -167,6 +184,18 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
   useEffect(() => {
     triggerUpdateRef.current?.();
   }, [selectedPaint, preset, doorsOpen, lightsOn, vehicle.id]);
+
+  const handleGlbFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/\.(glb|gltf)$/i.test(file.name)) {
+      setGlbStatusMsg('Please choose a valid .glb or .gltf 3D vehicle file.');
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    loadGlbFnRef.current?.(objectUrl, file.name, true);
+  };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -350,6 +379,36 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
 
     const carRoot = new THREE.Group();
     scene.add(carRoot);
+
+    const glbRoot = new THREE.Group();
+    glbRoot.visible = false;
+    scene.add(glbRoot);
+
+    const gltfLoader = new GLTFLoader();
+    let activeGlbModel: THREE.Object3D | null = null;
+
+    const disposeObjectTree = (root: THREE.Object3D) => {
+      root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const mesh = obj as THREE.Mesh;
+          mesh.geometry?.dispose();
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          mats.forEach((m) => {
+            if (m && typeof m.dispose === 'function') m.dispose();
+          });
+        }
+      });
+    };
+
+    const clearGlbModel = () => {
+      if (activeGlbModel) {
+        glbRoot.remove(activeGlbModel);
+        disposeObjectTree(activeGlbModel);
+        activeGlbModel = null;
+      }
+      glbRoot.visible = false;
+      carRoot.visible = true;
+    };
 
     let leftDoorPivot: THREE.Group | null = null;
     let rightDoorPivot: THREE.Group | null = null;
@@ -668,6 +727,71 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
       scheduleRender();
     };
 
+    resetProceduralFnRef.current = () => {
+      clearGlbModel();
+      setModelSource('procedural');
+      setImportedModelName(null);
+      setGlbStatusMsg(null);
+      dirty = true;
+      scheduleRender();
+    };
+
+    loadGlbFnRef.current = (url: string, label: string, revokeAfterLoad: boolean) => {
+      setGlbStatusMsg(`Loading ${label}…`);
+      gltfLoader.load(
+        url,
+        (gltf) => {
+          if (revokeAfterLoad) URL.revokeObjectURL(url);
+          if (disposed) {
+            disposeObjectTree(gltf.scene);
+            return;
+          }
+          clearGlbModel();
+          const model = gltf.scene;
+          // Auto-normalize scale (~4.65m vehicle length) and ground cleanly onto turntable plinth
+          const box = new THREE.Box3().setFromObject(model);
+          const size = new THREE.Vector3();
+          const center = new THREE.Vector3();
+          box.getSize(size);
+          box.getCenter(center);
+          const maxHoriz = Math.max(size.x, size.z, 0.001);
+          const scaleFactor = 4.65 / maxHoriz;
+          model.scale.setScalar(scaleFactor);
+          model.position.set(
+            -center.x * scaleFactor,
+            -box.min.y * scaleFactor + 0.01,
+            -center.z * scaleFactor
+          );
+          model.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) {
+              child.castShadow = !isSoftwareGl;
+              child.receiveShadow = true;
+            }
+          });
+          activeGlbModel = model;
+          glbRoot.add(model);
+          glbRoot.visible = true;
+          carRoot.visible = false;
+          setModelSource('glb');
+          setImportedModelName(label);
+          setGlbStatusMsg(null);
+          dirty = true;
+          scheduleRender();
+        },
+        undefined,
+        () => {
+          if (revokeAfterLoad) URL.revokeObjectURL(url);
+          if (!disposed) {
+            setGlbStatusMsg('Could not parse GLB/GLTF file. Showing procedural representation.');
+          }
+        }
+      );
+    };
+
+    if (vehicle.glbModelUrl) {
+      loadGlbFnRef.current(vehicle.glbModelUrl, `${vehicle.make} ${vehicle.model} GLB`, false);
+    }
+
     const handleResize = () => {
       if (!container || disposed) return;
       const nw = container.clientWidth;
@@ -690,6 +814,9 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
       ro.disconnect();
       controls.dispose();
       triggerUpdateRef.current = null;
+      loadGlbFnRef.current = null;
+      resetProceduralFnRef.current = null;
+      clearGlbModel();
       envTex.dispose();
       shadowTex.dispose();
       screenTex.dispose();
@@ -735,15 +862,41 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
         />
       )}
 
-      {/* Minimal Top-Left Vehicle Title Readout */}
-      <div className="absolute top-3 left-3 pointer-events-none bg-[#0B0F18]/90 border border-[#232C3D] rounded-xl px-3 py-2">
-        <div className="text-xs font-semibold text-white">
+      {/* Top-Left Vehicle Title & Honest 3D Model Provenance Readout */}
+      <div
+        className="absolute top-3 left-3 pointer-events-none bg-[#0B0F18]/92 border border-[#232C3D] rounded-xl px-3 py-2 max-w-[260px]"
+        data-testid="viewer-model-provenance"
+      >
+        <div className="text-xs font-semibold text-white truncate">
           {vehicle.make} {vehicle.model} · {vehicle.trim}
         </div>
-        <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
-          Drag to orbit 360° · {preset === 'interior' ? 'Interior Cabin View' : 'Exterior Showroom'}
+        <div className="text-[10px] font-mono-tabular mt-0.5 flex items-center gap-1.5">
+          <Box
+            className={`w-3 h-3 shrink-0 ${
+              modelSource === 'glb' ? 'text-emerald-400' : 'text-amber-300'
+            }`}
+            aria-hidden="true"
+          />
+          <span className={modelSource === 'glb' ? 'text-emerald-300 truncate' : 'text-amber-200/90'}>
+            {modelSource === 'glb'
+              ? `Imported GLB: ${importedModelName ?? 'Licensed 3D Model'}`
+              : 'Procedural 3D Representation (Not OEM CAD)'}
+          </span>
         </div>
+        {glbStatusMsg && (
+          <div className="text-[10px] text-sky-300 mt-1">{glbStatusMsg}</div>
+        )}
       </div>
+
+      {/* Hidden GLB/GLTF File Picker for Licensed Manufacturer 3D Assets */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        onChange={handleGlbFileSelect}
+        className="hidden"
+        aria-label="Import licensed GLB or GLTF 3D vehicle model"
+      />
 
       {/* Top-Right Quick Exterior / Interior Toggle */}
       <div className="absolute top-3 right-3 flex items-center gap-1 bg-[#0B0F18]/90 border border-[#232C3D] p-1 rounded-lg">
@@ -829,6 +982,26 @@ export const VehicleViewer360: React.FC<VehicleViewer360Props> = ({
               <Lightbulb className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Lights</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              data-testid="viewer-import-glb-btn"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-lg border bg-[#131926] border-[#253045] text-sky-300 hover:text-white hover:border-[#38BDF8] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Import .GLB</span>
+            </button>
+
+            {modelSource === 'glb' && (
+              <button
+                type="button"
+                onClick={() => resetProceduralFnRef.current?.()}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-lg border bg-[#131926] border-amber-500/50 text-amber-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <span>Procedural</span>
+              </button>
+            )}
 
             <button
               type="button"

@@ -5,6 +5,11 @@
     --font-display: 'Outfit', system-ui, sans-serif;
     --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --surface-canvas: #06080C;
+    --surface-elevated: #0B0E14;
+    --surface-panel: #0E121A;
+    --border-hairline: rgba(255, 255, 255, 0.08);
+    --border-subtle: rgba(255, 255, 255, 0.13);
   }
 
   html,
@@ -13,8 +18,10 @@
     height: 100%;
     width: 100%;
     font-family: var(--font-sans);
-    background-color: #0B0D11;
-    color: #F8FAFC;
+    background-color: #06080C;
+    color: #F4F6FA;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 }
 
@@ -27,10 +34,18 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle cockpit scrollbars for right sidebar */
+/* Refined automotive glass surface */
+.cockpit-glass {
+  background: rgba(10, 13, 20, 0.78);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* Ultra-subtle cockpit scrollbars */
 .cockpit-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 
 .cockpit-scroll::-webkit-scrollbar-track {
@@ -38,65 +53,65 @@
 }
 
 .cockpit-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
 }
 
 .cockpit-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.38);
+  background: rgba(255, 255, 255, 0.28);
 }
 
 /* Subtle automotive pulse animations for speed & gear indicators */
 @keyframes cockpit-accel-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.36);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.28);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0);
   }
 }
 
 @keyframes cockpit-brake-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.44);
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.36);
   }
   50% {
-    box-shadow: 0 0 0 7px rgba(244, 63, 94, 0);
+    box-shadow: 0 0 0 6px rgba(244, 63, 94, 0);
   }
 }
 
 @keyframes cockpit-cruise-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.28);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.22);
   }
   50% {
-    box-shadow: 0 0 0 5px rgba(56, 189, 248, 0);
+    box-shadow: 0 0 0 4px rgba(56, 189, 248, 0);
   }
 }
 
 @keyframes cockpit-hold-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.36);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.28);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+    box-shadow: 0 0 0 5px rgba(245, 158, 11, 0);
   }
 }
 
 .cockpit-pulse-accel {
-  animation: cockpit-accel-pulse 1.6s ease-in-out infinite;
+  animation: cockpit-accel-pulse 1.8s ease-in-out infinite;
 }
 
 .cockpit-pulse-brake {
-  animation: cockpit-brake-pulse 1.15s ease-in-out infinite;
+  animation: cockpit-brake-pulse 1.2s ease-in-out infinite;
 }
 
 .cockpit-pulse-cruise {
-  animation: cockpit-cruise-pulse 2.6s ease-in-out infinite;
+  animation: cockpit-cruise-pulse 2.8s ease-in-out infinite;
 }
 
 .cockpit-pulse-hold {
-  animation: cockpit-hold-pulse 2.1s ease-in-out infinite;
+  animation: cockpit-hold-pulse 2.2s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -107,4 +122,3 @@
     animation: none;
   }
 }
-

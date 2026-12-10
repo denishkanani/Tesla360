@@ -1,8 +1,10 @@
 import type {
   ComparisonCategoryWinner,
+  EvDriveLog,
   MaintenanceComponentForecast,
   MaintenanceInput,
   MaintenancePredictionResult,
+  RangeCalibrationMetrics,
   RangeFactorDelta,
   RangePredictionInput,
   RangePredictionResult,
@@ -14,12 +16,77 @@ function clamp(val: number, min: number, max: number): number {
 }
 
 /**
- * Physics-grounded EV Range Prediction model accounting for aerodynamic drag,
- * ambient temperature, HVAC load, road weather, terrain grade, and payload mass.
+ * Evaluates historical real-world EV trip logs against physics baseline predictions,
+ * computing MAE, RMSE, MAPE, empirical residual std-dev, and a bounded online
+ * calibration bias multiplier.
+ */
+export function calibrateRangeModelFromLogs(
+  logs: EvDriveLog[]
+): RangeCalibrationMetrics | null {
+  const valid = logs.filter(
+    (l) =>
+      Number.isFinite(l.actualWhPerKm) &&
+      Number.isFinite(l.predictedWhPerKm) &&
+      l.actualWhPerKm > 40 &&
+      l.predictedWhPerKm > 40 &&
+      l.distanceKm > 0
+  );
+  if (valid.length === 0) return null;
+
+  let sumAbsErr = 0;
+  let sumSqErr = 0;
+  let sumApe = 0;
+  let weightedActual = 0;
+  let weightedPred = 0;
+
+  for (const log of valid) {
+    const err = log.actualWhPerKm - log.predictedWhPerKm;
+    sumAbsErr += Math.abs(err);
+    sumSqErr += err * err;
+    sumApe += Math.abs(err) / Math.max(1, log.actualWhPerKm);
+    const weight = Math.max(1, Math.min(400, log.distanceKm));
+    weightedActual += log.actualWhPerKm * weight;
+    weightedPred += log.predictedWhPerKm * weight;
+  }
+
+  const n = valid.length;
+  const maeWhPerKm = sumAbsErr / n;
+  const rmseWhPerKm = Math.sqrt(sumSqErr / n);
+  const mapePct = (sumApe / n) * 100;
+
+  // Online empirical bias multiplier (shrinks toward 1.0 when sample count is small)
+  const rawRatio = weightedActual / Math.max(1, weightedPred);
+  const shrinkage = n / (n + 3); // Bayesian shrinkage toward physics prior
+  const biasMultiplier = clamp(1 + shrinkage * (rawRatio - 1), 0.72, 1.38);
+
+  // Post-calibration residual standard deviation for empirical confidence interval width
+  let sumCalSqErr = 0;
+  for (const log of valid) {
+    const calPred = log.predictedWhPerKm * biasMultiplier;
+    const diff = log.actualWhPerKm - calPred;
+    sumCalSqErr += diff * diff;
+  }
+  const dof = Math.max(1, n - 1);
+  const residualStdWhPerKm = Math.sqrt(sumCalSqErr / dof);
+
+  return {
+    sampleCount: n,
+    maeWhPerKm: Number(maeWhPerKm.toFixed(1)),
+    rmseWhPerKm: Number(rmseWhPerKm.toFixed(1)),
+    mapePct: Number(mapePct.toFixed(1)),
+    residualStdWhPerKm: Number(residualStdWhPerKm.toFixed(1)),
+    biasMultiplier: Number(biasMultiplier.toFixed(3)),
+  };
+}
+
+/**
+ * Physics-grounded EV Range Prediction model with optional online telemetry calibration
+ * from recorded real-world trips, reporting explicit 90% confidence intervals and error metrics.
  */
 export function predictEvRange(
   input: RangePredictionInput,
-  electricityRateInrPerKwh = 9.5
+  electricityRateInrPerKwh = 9.5,
+  historicalLogs: EvDriveLog[] = []
 ): RangePredictionResult {
   const batteryKwh = clamp(input.batteryKwh, 15, 250);
   const baseWhPerKm = clamp(input.efficiencyWhPerKm, 95, 360);
@@ -86,9 +153,37 @@ export function predictEvRange(
   const totalMultiplier =
     speedFactor * tempFactor * hvacFactor * weatherFactor * terrainFactor * payloadFactor;
 
-  const effectiveWhPerKm = Math.round(baseWhPerKm * totalMultiplier);
+  const physicsWhPerKm = baseWhPerKm * totalMultiplier;
+  const calibrationMetrics = calibrateRangeModelFromLogs(historicalLogs);
+  const isCalibrated = Boolean(calibrationMetrics && calibrationMetrics.sampleCount >= 2);
+  const calibratedWhPerKm = isCalibrated
+    ? physicsWhPerKm * (calibrationMetrics?.biasMultiplier ?? 1)
+    : physicsWhPerKm;
+
+  const effectiveWhPerKm = Math.round(calibratedWhPerKm);
   const estimatedRangeKm = Math.max(4, Math.round((availableKwh * 1000) / effectiveWhPerKm));
-  const safeArrivalRangeKm = Math.max(0, Math.round(estimatedRangeKm * 0.88));
+
+  // 90% confidence interval (1.645 * sigma):
+  // - Rule-based physics prior without vehicle drive logs uses conservative ±12% relative spread
+  // - Telemetry-calibrated mode blends empirical post-calibration residual std-dev with minimum 4.5% road variance
+  const relSpread =
+    isCalibrated && calibrationMetrics
+      ? clamp(
+          (1.645 * Math.max(calibrationMetrics.residualStdWhPerKm, effectiveWhPerKm * 0.045)) /
+            Math.max(50, effectiveWhPerKm),
+          0.06,
+          0.22
+        )
+      : 0.12;
+
+  const whLowBound = Math.max(55, effectiveWhPerKm * (1 - relSpread));
+  const whHighBound = effectiveWhPerKm * (1 + relSpread);
+  const rangeLowKm = Math.max(3, Math.round((availableKwh * 1000) / whHighBound));
+  const rangeHighKm = Math.max(
+    estimatedRangeKm + 1,
+    Math.round((availableKwh * 1000) / whLowBound)
+  );
+  const safeArrivalRangeKm = Math.max(0, Math.min(rangeLowKm, Math.round(estimatedRangeKm * 0.88)));
 
   const deltaFromFactor = (factor: number): number => {
     const soloRange = (availableKwh * 1000) / (baseWhPerKm * factor);
@@ -107,10 +202,7 @@ export function predictEvRange(
   const factorBreakdown: RangeFactorDelta[] = [
     makeDelta(`Cruise Speed (${Math.round(speedKmh)} km/h)`, speedFactor),
     makeDelta(`Climate & Temp (${Math.round(ambientTempC)}°C)`, tempFactor * hvacFactor),
-    makeDelta(
-      `Terrain (${input.terrain.replace('_', ' ')})`,
-      terrainFactor
-    ),
+    makeDelta(`Terrain (${input.terrain.replace('_', ' ')})`, terrainFactor),
     makeDelta(`Road Weather (${input.weather})`, weatherFactor),
   ];
 
@@ -135,20 +227,27 @@ export function predictEvRange(
 
   return {
     estimatedRangeKm,
+    rangeLowKm,
+    rangeHighKm,
+    confidenceLevelPct: 90,
     safeArrivalRangeKm,
     effectiveWhPerKm,
     usableKwh: Number(availableKwh.toFixed(1)),
     estimatedChargeCostInr,
     efficiencyRating,
+    modelMode: isCalibrated ? 'telemetry_calibrated' : 'rule_based_physics',
+    modelDisclaimer: isCalibrated
+      ? `Calibrated from ${calibrationMetrics?.sampleCount} recorded trip logs (MAE ${calibrationMetrics?.maeWhPerKm} Wh/km, RMSE ${calibrationMetrics?.rmseWhPerKm} Wh/km).`
+      : 'Rule-based physics baseline (not yet trained on your vehicle telemetry). Log 2+ real trips below to calibrate and track prediction error.',
+    calibrationMetrics,
     factorBreakdown,
     chargingAdvice,
   };
 }
 
 /**
- * Predictive EV Maintenance Engine estimating wear across EV-specific subsystems
- * (accounting for regenerative braking pad preservation, EV torque tire wear,
- * battery thermal SOH, cabin HEPA filtration, and 12V auxiliary lifecycle).
+ * Rule-based EV Maintenance Estimator based on manufacturer service intervals
+ * adjusted for driving style, climate stress, battery SOH, and regenerative braking.
  */
 export function predictVehicleMaintenance(
   input: MaintenanceInput
@@ -281,15 +380,19 @@ export function predictVehicleMaintenance(
       : 'Healthy';
 
   const nextServiceInKm = Math.min(...components.map((c) => c.remainingKm));
-  const estimatedNextServiceCostInr = components
-    .filter((c) => c.status !== 'healthy')
-    .reduce((acc, c) => acc + c.estimatedCostInr, 0) || 3400;
+  const estimatedNextServiceCostInr =
+    components
+      .filter((c) => c.status !== 'healthy')
+      .reduce((acc, c) => acc + c.estimatedCostInr, 0) || 3400;
 
   return {
     healthScore,
     riskTier,
     nextServiceInKm,
     estimatedNextServiceCostInr,
+    modelBasis: 'Rule-Based Interval Estimator (OEM schedule + climate/style wear factors)',
+    varianceNote:
+      'Estimates carry ±20% real-world wear variance and do not replace physical OBD-II / service-center inspection.',
     components,
   };
 }

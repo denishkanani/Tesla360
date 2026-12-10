@@ -1,11 +1,15 @@
 import type {
   AnalyticsSnapshot,
   ApiDocsSnapshot,
+  CanSecurityIncident,
+  EvDriveLog,
   PlatformSettings,
   PlatformUser,
   SavedComparison,
+  VehicleHealthReport,
   VehicleSpec,
 } from '../types/platform';
+import type { RoadDamageType, RoadQualityReport, TrafficVolumeTier } from '../utils/roadQualityEngine';
 
 async function apiFetch<T>(
   path: string,
@@ -136,6 +140,120 @@ export const platformApi = {
       { method: 'DELETE' },
       token
     );
+  },
+
+  getDriveLogs(vehicleId?: string) {
+    const suffix = vehicleId ? `?vehicleId=${encodeURIComponent(vehicleId)}` : '';
+    return apiFetch<{ logs: EvDriveLog[] }>(`/api/telemetry/drive-logs${suffix}`);
+  },
+
+  createDriveLog(payload: {
+    vehicleId: string;
+    distanceKm: number;
+    energyConsumedKwh: number;
+    predictedWhPerKm: number;
+    avgSpeedKmh: number;
+    ambientTempC: number;
+    terrain: 'flat' | 'city_traffic' | 'hilly' | 'highway';
+    weather: 'clear' | 'monsoon' | 'fog' | 'night';
+    hvacOn: boolean;
+    notes?: string;
+  }) {
+    return apiFetch<{ log: EvDriveLog }>('/api/telemetry/drive-logs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteDriveLog(id: string) {
+    return apiFetch<{ ok: boolean }>(`/api/telemetry/drive-logs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getHealthReports(vehicleId?: string) {
+    const suffix = vehicleId ? `?vehicleId=${encodeURIComponent(vehicleId)}` : '';
+    return apiFetch<{ reports: VehicleHealthReport[] }>(`/api/intelligence/reports${suffix}`);
+  },
+
+  createHealthReport(payload: {
+    vehicleId: string;
+    vehicleName: string;
+    telemetrySource: 'simulated' | 'manual_override' | 'live_bridge';
+    sohPct: number;
+    batteryPct: number;
+    batteryTempC: number;
+    motorTempC: number;
+    avgTirePsi: number;
+    estimatedRangeKm: number;
+    drivingEfficiencyIndex: number;
+    activeFaultCodes: string[];
+    summary?: string;
+  }) {
+    return apiFetch<{ report: VehicleHealthReport }>('/api/intelligence/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteHealthReport(id: string) {
+    return apiFetch<{ ok: boolean }>(`/api/intelligence/reports/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getRoadQualityReports() {
+    return apiFetch<{ reports: RoadQualityReport[] }>('/api/road-quality/reports');
+  },
+
+  createRoadQualityReport(payload: {
+    roadName: string;
+    city?: string;
+    lat: number;
+    lng: number;
+    damageType: RoadDamageType;
+    depthCm: number;
+    areaSqM: number;
+    trafficVolume: TrafficVolumeTier;
+    monsoonActive: boolean;
+    source?: 'camera_cv' | 'field_survey' | 'simulated_sample';
+    notes?: string;
+  }) {
+    return apiFetch<{ report: RoadQualityReport }>('/api/road-quality/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteRoadQualityReport(id: string) {
+    return apiFetch<{ ok: boolean }>(`/api/road-quality/reports/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getCanIncidents() {
+    return apiFetch<{ incidents: CanSecurityIncident[] }>('/api/engineering-lab/can-incidents');
+  },
+
+  createCanIncident(payload: {
+    scenarioId: string;
+    attackLabel: string;
+    threatScore: number;
+    status: string;
+    busLoadPct: number;
+    flaggedFrameCount: number;
+    alertsSummary: string;
+  }) {
+    return apiFetch<{ incident: CanSecurityIncident }>('/api/engineering-lab/can-incidents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteCanIncident(id: string) {
+    return apiFetch<{ ok: boolean }>(`/api/engineering-lab/can-incidents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   },
 
   getAnalytics() {

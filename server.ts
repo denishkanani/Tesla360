@@ -21,9 +21,16 @@ import {
   getDb,
   getPlatformSettings,
   logAnalyticsEvent,
+  mapCanIncidentRow,
+  mapDriveLogRow,
+  mapHealthReportRow,
+  mapRoadQualityRow,
   mapVehicleRow,
+  type VehicleIndiaAvailability,
+  type VehiclePriceStatus,
   type VehicleRecord,
 } from './server/db';
+import { classifyRoadDamageAndPriority, type RoadDamageType, type TrafficVolumeTier } from './src/utils/roadQualityEngine';
 import { generateCarAssistantReply, type AssistantChatTurn } from './server/ai';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -93,6 +100,33 @@ function validateVehiclePayload(body: Record<string, unknown>): {
   );
   const summary = cleanText(body.summary, 320);
   const isFeatured = Boolean(body.isFeatured);
+  const priceStatusRaw = String(body.priceStatus ?? 'official_india_ex_showroom');
+  const priceStatus: VehiclePriceStatus = [
+    'official_india_ex_showroom',
+    'estimated_import_inr',
+    'illustrative_global_ref',
+  ].includes(priceStatusRaw)
+    ? (priceStatusRaw as VehiclePriceStatus)
+    : 'estimated_import_inr';
+  const availabilityRaw = String(body.availabilityIndia ?? 'available_india');
+  const availabilityIndia: VehicleIndiaAvailability = [
+    'available_india',
+    'import_only_not_launched',
+  ].includes(availabilityRaw)
+    ? (availabilityRaw as VehicleIndiaAvailability)
+    : 'import_only_not_launched';
+  const specSourceName = cleanText(body.specSourceName || `${make} Official Specs`, 100);
+  const rawSourceUrl = cleanText(body.specSourceUrl || '', 260);
+  const specSourceUrl = /^https?:\/\//i.test(rawSourceUrl) ? rawSourceUrl : '';
+  const verifiedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.verifiedDate ?? ''))
+    ? String(body.verifiedDate)
+    : new Date().toISOString().slice(0, 10);
+  const rangeTestCycle = cleanText(body.rangeTestCycle || 'WLTP', 32);
+  const rawGlbUrl = cleanText(body.glbModelUrl || '', 300);
+  const glbModelUrl =
+    rawGlbUrl && (/^https?:\/\//i.test(rawGlbUrl) || rawGlbUrl.startsWith('/assets/'))
+      ? rawGlbUrl
+      : null;
 
   const rawFeatures = Array.isArray(body.autopilotFeatures)
     ? body.autopilotFeatures.map((f) => cleanText(f, 80)).filter(Boolean).slice(0, 8)
@@ -142,6 +176,13 @@ function validateVehiclePayload(body: Record<string, unknown>): {
       bodyStyle,
       priceInrLakhs: Number(priceInrLakhs.toFixed(2)),
       priceUsd: Math.round(priceUsd),
+      priceStatus,
+      availabilityIndia,
+      specSourceName,
+      specSourceUrl,
+      verifiedDate,
+      rangeTestCycle,
+      glbModelUrl,
       wltpRangeKm: Math.round(wltpRangeKm),
       realWorldRangeKm: Math.round(realWorldRangeKm),
       batteryKwh: Number(batteryKwh.toFixed(1)),
@@ -238,8 +279,10 @@ async function startServer() {
         { method: 'POST', path: '/api/auth/admin-login', auth: 'Public', summary: 'Authenticate as platform administrator' },
         { method: 'GET/POST/DELETE', path: '/api/customer/favorites', auth: 'Bearer', summary: 'Manage customer favorite vehicles' },
         { method: 'GET/POST/DELETE', path: '/api/customer/comparisons', auth: 'Bearer', summary: 'Manage saved vehicle comparison history' },
+        { method: 'GET/POST/DELETE', path: '/api/telemetry/drive-logs', auth: 'Public (Rate-limited)', summary: 'Record real EV trip consumption logs for online range-model calibration & MAE/RMSE evaluation' },
+        { method: 'GET/POST/DELETE', path: '/api/intelligence/reports', auth: 'Public (Rate-limited)', summary: 'Persist and retrieve timestamped Digital Twin & Vehicle Health Snapshot Reports' },
         { method: 'GET', path: '/api/analytics', auth: 'Public', summary: 'Vehicle interest trends, top favorites, and activity feed' },
-        { method: 'POST/PUT/DELETE', path: '/api/admin/vehicles', auth: 'Admin Bearer', summary: 'Create, update, or remove EV catalog entries' },
+        { method: 'POST/PUT/DELETE', path: '/api/admin/vehicles', auth: 'Admin Bearer', summary: 'Create, update, or remove EV catalog entries with verified provenance & optional GLB URL' },
         { method: 'GET/PUT', path: '/api/admin/overview & /api/admin/settings', auth: 'Admin Bearer', summary: 'Inspect customers & configure platform settings' },
       ],
     });
@@ -599,6 +642,413 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // 6b. EV Real-World Drive Consumption Telemetry Logs (for Range Calibration & Residual Evaluation)
+  app.get('/api/telemetry/drive-logs', (req, res) => {
+    const vehicleId = cleanText(req.query.vehicleId ?? '', 80);
+    const rows = vehicleId
+      ? (db
+          .prepare('SELECT * FROM ev_drive_logs WHERE vehicle_id = ? ORDER BY recorded_at DESC LIMIT 60')
+          .all(vehicleId) as Array<Record<string, unknown>>)
+      : (db
+          .prepare('SELECT * FROM ev_drive_logs ORDER BY recorded_at DESC LIMIT 60')
+          .all() as Array<Record<string, unknown>>);
+    res.json({ logs: rows.map(mapDriveLogRow) });
+  });
+
+  app.post('/api/telemetry/drive-logs', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`telemetry:${ip}`, 40, 60_000)) {
+      res.status(429).json({ error: 'Too many telemetry submissions. Please wait a moment.' });
+      return;
+    }
+
+    const vehicleId = cleanText(req.body?.vehicleId, 80);
+    const distanceKm = Number(req.body?.distanceKm);
+    const energyConsumedKwh = Number(req.body?.energyConsumedKwh);
+    const predictedWhPerKm = Number(req.body?.predictedWhPerKm);
+    const avgSpeedKmh = Number(req.body?.avgSpeedKmh ?? 60);
+    const ambientTempC = Number(req.body?.ambientTempC ?? 28);
+    const terrainRaw = String(req.body?.terrain ?? 'flat');
+    const weatherRaw = String(req.body?.weather ?? 'clear');
+    const hvacOn = Boolean(req.body?.hvacOn ?? true);
+    const notes = cleanText(req.body?.notes ?? '', 180);
+
+    const vehicleExists = db.prepare('SELECT id FROM vehicles WHERE id = ?').get(vehicleId);
+    if (!vehicleExists) {
+      res.status(404).json({ error: 'Selected vehicle not found.' });
+      return;
+    }
+    if (!Number.isFinite(distanceKm) || distanceKm < 2 || distanceKm > 2000) {
+      res.status(400).json({ error: 'Trip distance must be between 2 and 2,000 km.' });
+      return;
+    }
+    if (!Number.isFinite(energyConsumedKwh) || energyConsumedKwh < 0.3 || energyConsumedKwh > 350) {
+      res.status(400).json({ error: 'Energy consumed must be between 0.3 and 350 kWh.' });
+      return;
+    }
+    const actualWhPerKm = Number(((energyConsumedKwh * 1000) / distanceKm).toFixed(1));
+    if (actualWhPerKm < 55 || actualWhPerKm > 600) {
+      res.status(400).json({
+        error: 'Computed consumption (Wh/km) is outside realistic EV bounds (55–600 Wh/km).',
+      });
+      return;
+    }
+    if (!Number.isFinite(predictedWhPerKm) || predictedWhPerKm < 55 || predictedWhPerKm > 600) {
+      res.status(400).json({ error: 'Predicted consumption (Wh/km) is invalid.' });
+      return;
+    }
+    if (!Number.isFinite(avgSpeedKmh) || avgSpeedKmh < 5 || avgSpeedKmh > 220) {
+      res.status(400).json({ error: 'Average speed must be between 5 and 220 km/h.' });
+      return;
+    }
+    if (!Number.isFinite(ambientTempC) || ambientTempC < -25 || ambientTempC > 55) {
+      res.status(400).json({ error: 'Ambient temperature must be between -25°C and 55°C.' });
+      return;
+    }
+    const terrain = ['flat', 'city_traffic', 'hilly', 'highway'].includes(terrainRaw)
+      ? terrainRaw
+      : 'flat';
+    const weather = ['clear', 'monsoon', 'fog', 'night'].includes(weatherRaw)
+      ? weatherRaw
+      : 'clear';
+
+    const id = `drv-${crypto.randomUUID()}`;
+    const recordedAt = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO ev_drive_logs (
+        id, vehicle_id, distance_km, energy_consumed_kwh, actual_wh_per_km,
+        predicted_wh_per_km, avg_speed_kmh, ambient_temp_c, terrain, weather,
+        hvac_on, notes, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      vehicleId,
+      Number(distanceKm.toFixed(1)),
+      Number(energyConsumedKwh.toFixed(2)),
+      actualWhPerKm,
+      Number(predictedWhPerKm.toFixed(1)),
+      Math.round(avgSpeedKmh),
+      Math.round(ambientTempC),
+      terrain,
+      weather,
+      hvacOn ? 1 : 0,
+      notes,
+      recordedAt
+    );
+
+    const inserted = db.prepare('SELECT * FROM ev_drive_logs WHERE id = ?').get(id) as Record<
+      string,
+      unknown
+    >;
+    logAnalyticsEvent(
+      'ev_drive_logged',
+      vehicleId,
+      `Logged ${distanceKm.toFixed(0)} km trip (${actualWhPerKm} Wh/km actual vs ${predictedWhPerKm.toFixed(0)} predicted)`
+    );
+    res.status(201).json({ log: mapDriveLogRow(inserted) });
+  });
+
+  app.delete('/api/telemetry/drive-logs/:id', (req, res) => {
+    const id = cleanText(req.params.id, 80);
+    db.prepare('DELETE FROM ev_drive_logs WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  // 6c. Vehicle Intelligence Centre — Historical Vehicle Health Reports (SQLite persisted)
+  app.get('/api/intelligence/reports', (req, res) => {
+    const vehicleId = cleanText(req.query.vehicleId ?? '', 80);
+    const rows = vehicleId
+      ? (db
+          .prepare('SELECT * FROM vehicle_health_reports WHERE vehicle_id = ? ORDER BY created_at DESC LIMIT 40')
+          .all(vehicleId) as Array<Record<string, unknown>>)
+      : (db
+          .prepare('SELECT * FROM vehicle_health_reports ORDER BY created_at DESC LIMIT 40')
+          .all() as Array<Record<string, unknown>>);
+    res.json({ reports: rows.map(mapHealthReportRow) });
+  });
+
+  app.post('/api/intelligence/reports', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`health-report:${ip}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Too many report saves. Please wait a moment.' });
+      return;
+    }
+
+    const vehicleId = cleanText(req.body?.vehicleId, 80);
+    const vehicleName = cleanText(req.body?.vehicleName, 90);
+    const sourceRaw = String(req.body?.telemetrySource ?? 'simulated');
+    const telemetrySource = ['simulated', 'manual_override', 'live_bridge'].includes(sourceRaw)
+      ? sourceRaw
+      : 'simulated';
+    const sohPct = Number(req.body?.sohPct);
+    const batteryPct = Number(req.body?.batteryPct);
+    const batteryTempC = Number(req.body?.batteryTempC);
+    const motorTempC = Number(req.body?.motorTempC);
+    const avgTirePsi = Number(req.body?.avgTirePsi);
+    const estimatedRangeKm = Number(req.body?.estimatedRangeKm);
+    const drivingEfficiencyIndex = Number(req.body?.drivingEfficiencyIndex ?? 80);
+    const summary = cleanText(req.body?.summary ?? '', 260);
+    const activeFaultCodes: string[] = Array.isArray(req.body?.activeFaultCodes)
+      ? Array.from(
+          new Set<string>(
+            req.body.activeFaultCodes
+              .map((c: unknown) => cleanText(c, 16).toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+              .filter(Boolean)
+          )
+        ).slice(0, 10)
+      : [];
+
+    if (!vehicleId || !vehicleName) {
+      res.status(400).json({ error: 'Vehicle ID and name are required to save a health report.' });
+      return;
+    }
+    if (!Number.isFinite(sohPct) || sohPct < 40 || sohPct > 100) {
+      res.status(400).json({ error: 'State of Health (SOH) must be between 40% and 100%.' });
+      return;
+    }
+    if (!Number.isFinite(batteryPct) || batteryPct < 0 || batteryPct > 100) {
+      res.status(400).json({ error: 'Battery charge percentage must be between 0% and 100%.' });
+      return;
+    }
+    if (!Number.isFinite(batteryTempC) || batteryTempC < -20 || batteryTempC > 95) {
+      res.status(400).json({ error: 'Battery temperature is out of valid bounds.' });
+      return;
+    }
+    if (!Number.isFinite(motorTempC) || motorTempC < -20 || motorTempC > 165) {
+      res.status(400).json({ error: 'Motor temperature is out of valid bounds.' });
+      return;
+    }
+    if (!Number.isFinite(avgTirePsi) || avgTirePsi < 10 || avgTirePsi > 65) {
+      res.status(400).json({ error: 'Average tyre pressure must be between 10 and 65 PSI.' });
+      return;
+    }
+    if (!Number.isFinite(estimatedRangeKm) || estimatedRangeKm < 0 || estimatedRangeKm > 1500) {
+      res.status(400).json({ error: 'Estimated range must be between 0 and 1,500 km.' });
+      return;
+    }
+    if (!Number.isFinite(drivingEfficiencyIndex) || drivingEfficiencyIndex < 0 || drivingEfficiencyIndex > 100) {
+      res.status(400).json({ error: 'Driving efficiency index must be between 0 and 100.' });
+      return;
+    }
+
+    const id = `vhr-${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO vehicle_health_reports (
+        id, vehicle_id, vehicle_name, telemetry_source, soh_pct, battery_pct,
+        battery_temp_c, motor_temp_c, avg_tire_psi, estimated_range_km,
+        driving_efficiency_index, active_fault_codes_json, summary, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      vehicleId,
+      vehicleName,
+      telemetrySource,
+      Number(sohPct.toFixed(1)),
+      Number(batteryPct.toFixed(1)),
+      Number(batteryTempC.toFixed(1)),
+      Number(motorTempC.toFixed(1)),
+      Number(avgTirePsi.toFixed(1)),
+      Math.round(estimatedRangeKm),
+      Math.round(drivingEfficiencyIndex),
+      JSON.stringify(activeFaultCodes),
+      summary || `${vehicleName} health snapshot · SOH ${sohPct.toFixed(1)}% · ${activeFaultCodes.length} active DTCs`,
+      createdAt
+    );
+
+    const inserted = db
+      .prepare('SELECT * FROM vehicle_health_reports WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    logAnalyticsEvent(
+      'health_report_saved',
+      vehicleId,
+      `Saved Vehicle Health Report (${sohPct.toFixed(1)}% SOH, ${activeFaultCodes.length} DTCs)`
+    );
+    res.status(201).json({ report: mapHealthReportRow(inserted) });
+  });
+
+  app.delete('/api/intelligence/reports/:id', (req, res) => {
+    const id = cleanText(req.params.id, 80);
+    db.prepare('DELETE FROM vehicle_health_reports WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  // 6d. Road Quality Intelligence — GPS Road Damage & Maintenance Priority (SQLite persisted)
+  app.get('/api/road-quality/reports', (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM road_quality_reports ORDER BY severity_score DESC, created_at DESC LIMIT 100')
+      .all() as Array<Record<string, unknown>>;
+    res.json({ reports: rows.map(mapRoadQualityRow) });
+  });
+
+  app.post('/api/road-quality/reports', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`road-quality:${ip}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Too many road quality submissions. Please wait a moment.' });
+      return;
+    }
+
+    const roadName = cleanText(req.body?.roadName, 110);
+    const city = cleanText(req.body?.city ?? 'Bengaluru', 60) || 'Bengaluru';
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+    const damageTypeRaw = String(req.body?.damageType ?? 'pothole');
+    const validTypes: RoadDamageType[] = [
+      'pothole',
+      'alligator_crack',
+      'rutting',
+      'waterlogging',
+      'broken_edge',
+      'unmarked_speed_breaker',
+    ];
+    const damageType: RoadDamageType = validTypes.includes(damageTypeRaw as RoadDamageType)
+      ? (damageTypeRaw as RoadDamageType)
+      : 'pothole';
+    const depthCm = Number(req.body?.depthCm ?? 6);
+    const areaSqM = Number(req.body?.areaSqM ?? 1.2);
+    const trafficRaw = String(req.body?.trafficVolume ?? 'high');
+    const trafficVolume: TrafficVolumeTier = ['low', 'medium', 'high', 'arterial'].includes(trafficRaw)
+      ? (trafficRaw as TrafficVolumeTier)
+      : 'high';
+    const monsoonActive = Boolean(req.body?.monsoonActive);
+    const sourceRaw = String(req.body?.source ?? 'field_survey');
+    const source = ['camera_cv', 'field_survey', 'simulated_sample'].includes(sourceRaw)
+      ? sourceRaw
+      : 'field_survey';
+    const notes = cleanText(req.body?.notes ?? '', 240);
+
+    if (!roadName) {
+      res.status(400).json({ error: 'Road or corridor name is required.' });
+      return;
+    }
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+      res.status(400).json({ error: 'Valid GPS coordinates (latitude and longitude) are required.' });
+      return;
+    }
+    if (!Number.isFinite(depthCm) || depthCm < 0.5 || depthCm > 50) {
+      res.status(400).json({ error: 'Damage depth must be between 0.5 cm and 50 cm.' });
+      return;
+    }
+    if (!Number.isFinite(areaSqM) || areaSqM < 0.1 || areaSqM > 100) {
+      res.status(400).json({ error: 'Damage area must be between 0.1 m² and 100 m².' });
+      return;
+    }
+
+    const scored = classifyRoadDamageAndPriority({
+      damageType,
+      depthCm,
+      areaSqM,
+      trafficVolume,
+      monsoonActive,
+    });
+
+    const id = `rq-${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO road_quality_reports (
+        id, road_name, city, lat, lng, damage_type, depth_cm, area_sqm,
+        traffic_volume, monsoon_active, severity_score, severity_tier,
+        priority_code, priority_label, estimated_iri, estimated_repair_inr,
+        source, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      roadName,
+      city,
+      Number(lat.toFixed(5)),
+      Number(lng.toFixed(5)),
+      damageType,
+      Number(depthCm.toFixed(1)),
+      Number(areaSqM.toFixed(2)),
+      trafficVolume,
+      monsoonActive ? 1 : 0,
+      scored.severityScore,
+      scored.severityTier,
+      scored.priorityCode,
+      scored.priorityLabel,
+      scored.estimatedIriMPerKm,
+      scored.estimatedRepairInr,
+      source,
+      notes,
+      createdAt
+    );
+
+    const inserted = db
+      .prepare('SELECT * FROM road_quality_reports WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    logAnalyticsEvent('road_quality_logged', null, `Logged ${scored.priorityCode} ${damageType} on ${roadName}`);
+    res.status(201).json({ report: mapRoadQualityRow(inserted) });
+  });
+
+  app.delete('/api/road-quality/reports/:id', (req, res) => {
+    const id = cleanText(req.params.id, 80);
+    db.prepare('DELETE FROM road_quality_reports WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  // 6e. Engineering Lab — Synthetic CAN Bus Security Incident Logs (SQLite persisted)
+  app.get('/api/engineering-lab/can-incidents', (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM can_security_incidents ORDER BY created_at DESC LIMIT 30')
+      .all() as Array<Record<string, unknown>>;
+    res.json({ incidents: rows.map(mapCanIncidentRow) });
+  });
+
+  app.post('/api/engineering-lab/can-incidents', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`can-incident:${ip}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Too many security incident saves. Please wait a moment.' });
+      return;
+    }
+
+    const scenarioId = cleanText(req.body?.scenarioId, 50);
+    const attackLabel = cleanText(req.body?.attackLabel, 100);
+    const threatScore = Number(req.body?.threatScore);
+    const status = cleanText(req.body?.status ?? 'Intrusion Detected', 40);
+    const busLoadPct = Number(req.body?.busLoadPct ?? 50);
+    const flaggedFrameCount = Number(req.body?.flaggedFrameCount ?? 0);
+    const alertsSummary = cleanText(req.body?.alertsSummary ?? '', 300);
+
+    if (!scenarioId || !attackLabel) {
+      res.status(400).json({ error: 'Scenario ID and attack label are required.' });
+      return;
+    }
+    if (!Number.isFinite(threatScore) || threatScore < 0 || threatScore > 100) {
+      res.status(400).json({ error: 'Threat score must be between 0 and 100.' });
+      return;
+    }
+
+    const id = `can-${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO can_security_incidents (
+        id, scenario_id, attack_label, threat_score, status, bus_load_pct,
+        flagged_frame_count, alerts_summary, synthetic_only, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(
+      id,
+      scenarioId,
+      attackLabel,
+      Math.round(threatScore),
+      status,
+      Math.max(0, Math.min(100, Math.round(busLoadPct))),
+      Math.max(0, Math.min(500, Math.round(flaggedFrameCount))),
+      alertsSummary,
+      createdAt
+    );
+
+    const inserted = db
+      .prepare('SELECT * FROM can_security_incidents WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    res.status(201).json({ incident: mapCanIncidentRow(inserted) });
+  });
+
+  app.delete('/api/engineering-lab/can-incidents/:id', (req, res) => {
+    const id = cleanText(req.params.id, 80);
+    db.prepare('DELETE FROM can_security_incidents WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
   // 7. Analytics Dashboard Aggregations
   app.get('/api/analytics', (_req, res) => {
     const vehicleRows = db
@@ -713,11 +1163,12 @@ async function startServer() {
     db.prepare(`
       INSERT INTO vehicles (
         id, make, model, trim, year, body_style, price_inr_lakhs, price_usd,
+        price_status, availability_india, spec_source_name, spec_source_url, verified_date, range_test_cycle, glb_model_url,
         wltp_range_km, real_world_range_km, battery_kwh, peak_charge_kw,
         zero_to_hundred_sec, top_speed_kmh, power_hp, drivetrain, adas_level,
         autopilot_features_json, default_color_hex, efficiency_wh_per_km,
         summary, views_count, is_featured, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       d.make,
@@ -727,6 +1178,13 @@ async function startServer() {
       d.bodyStyle,
       d.priceInrLakhs,
       d.priceUsd,
+      d.priceStatus,
+      d.availabilityIndia,
+      d.specSourceName,
+      d.specSourceUrl,
+      d.verifiedDate,
+      d.rangeTestCycle,
+      d.glbModelUrl,
       d.wltpRangeKm,
       d.realWorldRangeKm,
       d.batteryKwh,
@@ -769,7 +1227,9 @@ async function startServer() {
     db.prepare(`
       UPDATE vehicles SET
         make = ?, model = ?, trim = ?, year = ?, body_style = ?,
-        price_inr_lakhs = ?, price_usd = ?, wltp_range_km = ?, real_world_range_km = ?,
+        price_inr_lakhs = ?, price_usd = ?, price_status = ?, availability_india = ?,
+        spec_source_name = ?, spec_source_url = ?, verified_date = ?, range_test_cycle = ?, glb_model_url = ?,
+        wltp_range_km = ?, real_world_range_km = ?,
         battery_kwh = ?, peak_charge_kw = ?, zero_to_hundred_sec = ?, top_speed_kmh = ?,
         power_hp = ?, drivetrain = ?, adas_level = ?, autopilot_features_json = ?,
         default_color_hex = ?, efficiency_wh_per_km = ?, summary = ?, is_featured = ?,
@@ -783,6 +1243,13 @@ async function startServer() {
       d.bodyStyle,
       d.priceInrLakhs,
       d.priceUsd,
+      d.priceStatus,
+      d.availabilityIndia,
+      d.specSourceName,
+      d.specSourceUrl,
+      d.verifiedDate,
+      d.rangeTestCycle,
+      d.glbModelUrl,
       d.wltpRangeKm,
       d.realWorldRangeKm,
       d.batteryKwh,

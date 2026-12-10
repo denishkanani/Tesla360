@@ -1,110 +1,260 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { GpsPermissionStatus, GpsReading } from '../types/trip';
+import type { GpsPermissionStatus, GpsReading } from '../types/trip';
+import {
+  evaluateGpsAccuracy,
+  isSecureOriginForDeviceSensors,
+  mapGeolocationErrorToState,
+  type GpsAccuracyEvaluation,
+} from '../utils/gpsPrecision';
 import { computeBearingDegrees, deriveGpsSpeedKmh } from '../utils/tripEngine';
 
-interface UseLiveGpsResult {
+export interface UseLiveGpsResult {
   gpsStatus: GpsPermissionStatus;
   gpsReading: GpsReading | null;
   gpsError: string | null;
+  lastUpdatedAt: number | null;
+  accuracyEval: GpsAccuracyEvaluation;
+  isWatching: boolean;
+  isSecureContext: boolean;
   requestGps: () => void;
+  stopGps: () => void;
 }
+
+const HIGH_ACCURACY_OPTIONS: PositionOptions = {
+  enableHighAccuracy: true,
+  maximumAge: 0,
+  timeout: 15000,
+};
 
 export function useLiveGps(): UseLiveGpsResult {
   const [gpsStatus, setGpsStatus] = useState<GpsPermissionStatus>('initializing');
   const [gpsReading, setGpsReading] = useState<GpsReading | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
-  const [watchNonce, setWatchNonce] = useState(0);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [isWatching, setIsWatching] = useState(false);
 
   const prevReadingRef = useRef<GpsReading | null>(null);
+  const watchIdRef = useRef<number | null>(null);
+  const inFlightRequestRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const secureOrigin = isSecureOriginForDeviceSensors();
 
-  const requestGps = useCallback(() => {
-    setGpsStatus('initializing');
-    setGpsError(null);
-    setWatchNonce((n) => n + 1);
+  const clearExistingWatch = useCallback(() => {
+    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    inFlightRequestRef.current = false;
+    setIsWatching(false);
   }, []);
 
+  const stopGps = useCallback(() => {
+    clearExistingWatch();
+    prevReadingRef.current = null;
+    setGpsReading(null);
+    setLastUpdatedAt(null);
+    setGpsStatus('permission_required');
+    setGpsError(null);
+  }, [clearExistingWatch]);
+
+  const startWatch = useCallback(
+    (forceRestart = false) => {
+      if (!mountedRef.current) return;
+
+      if (!secureOrigin) {
+        clearExistingWatch();
+        setGpsStatus('unavailable');
+        setGpsError(
+          'Precise GPS requires a secure HTTPS connection (or localhost). Open Tesla360 over HTTPS to enable live location.'
+        );
+        return;
+      }
+
+      if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+        clearExistingWatch();
+        setGpsStatus('unavailable');
+        setGpsError('Browser Geolocation API is unavailable on this device.');
+        return;
+      }
+
+      // Prevent duplicate watchers or redundant overlapping requests
+      if (!forceRestart && (watchIdRef.current !== null || inFlightRequestRef.current)) {
+        return;
+      }
+
+      clearExistingWatch();
+      inFlightRequestRef.current = true;
+      setGpsStatus('initializing');
+      setGpsError(null);
+
+      const handlePosition = (pos: GeolocationPosition) => {
+        if (!mountedRef.current) return;
+        inFlightRequestRef.current = false;
+
+        const { latitude, longitude, speed, heading, accuracy } = pos.coords;
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+
+        const ts = pos.timestamp || Date.now();
+        const prev = prevReadingRef.current;
+
+        const speedKmh = deriveGpsSpeedKmh({
+          prevReading: prev,
+          lat: latitude,
+          lng: longitude,
+          timestamp: ts,
+          reportedSpeedMps: speed,
+        });
+
+        let computedHeading: number | null =
+          typeof heading === 'number' && Number.isFinite(heading) ? heading : null;
+        if (computedHeading === null && prev) {
+          const movedEnough =
+            Math.abs(latitude - prev.lat) > 0.00004 || Math.abs(longitude - prev.lng) > 0.00004;
+          if (movedEnough) {
+            computedHeading = computeBearingDegrees(
+              { lat: prev.lat, lng: prev.lng },
+              { lat: latitude, lng: longitude }
+            );
+          } else {
+            computedHeading = prev.headingDeg;
+          }
+        }
+
+        const accuracyMeters =
+          typeof accuracy === 'number' && Number.isFinite(accuracy) ? Math.round(accuracy) : null;
+        const evalAcc = evaluateGpsAccuracy(accuracyMeters);
+
+        const nextReading: GpsReading = {
+          lat: latitude,
+          lng: longitude,
+          speedKmh,
+          headingDeg: computedHeading,
+          accuracyMeters,
+          timestamp: ts,
+          source: 'gps',
+        };
+
+        prevReadingRef.current = nextReading;
+        setGpsReading(nextReading);
+        setLastUpdatedAt(ts);
+        setGpsStatus(evalAcc.status);
+        setGpsError(
+          evalAcc.status === 'poor_accuracy' && accuracyMeters !== null
+            ? `Low GPS precision (±${accuracyMeters} m). Move outdoors for stronger satellite lock or press Retry GPS.`
+            : null
+        );
+      };
+
+      const handleError = (err: GeolocationPositionError) => {
+        if (!mountedRef.current) return;
+        inFlightRequestRef.current = false;
+        const mapped = mapGeolocationErrorToState(err.code);
+        setGpsStatus(mapped.status);
+        setGpsError(mapped.message);
+        if (mapped.status === 'denied') {
+          prevReadingRef.current = null;
+          setGpsReading(null);
+          setLastUpdatedAt(null);
+          clearExistingWatch();
+        }
+      };
+
+      const id = navigator.geolocation.watchPosition(
+        handlePosition,
+        handleError,
+        HIGH_ACCURACY_OPTIONS
+      );
+      watchIdRef.current = id;
+      setIsWatching(true);
+    },
+    [clearExistingWatch, secureOrigin]
+  );
+
+  const requestGps = useCallback(() => {
+    startWatch(true);
+  }, [startWatch]);
+
+  // Inspect Geolocation permission state on mount without triggering unwanted repeated prompts
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
-      setGpsStatus('unavailable');
-      setGpsError('Browser geolocation is unavailable in this environment.');
-      return;
-    }
+    mountedRef.current = true;
+    let permStatus: PermissionStatus | null = null;
+    let cancelled = false;
 
-    const handlePosition = (pos: GeolocationPosition) => {
-      const { latitude, longitude, speed, heading, accuracy } = pos.coords;
-      const ts = pos.timestamp || Date.now();
-      const prev = prevReadingRef.current;
+    const initPermissionCheck = async () => {
+      if (!secureOrigin) {
+        setGpsStatus('unavailable');
+        setGpsError(
+          'Precise GPS requires a secure HTTPS connection (or localhost). Open Tesla360 over HTTPS to enable live location.'
+        );
+        return;
+      }
 
-      const speedKmh = deriveGpsSpeedKmh({
-        prevReading: prev,
-        lat: latitude,
-        lng: longitude,
-        timestamp: ts,
-        reportedSpeedMps: speed,
-      });
+      if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+        setGpsStatus('unavailable');
+        setGpsError('Browser Geolocation API is unavailable on this device.');
+        return;
+      }
 
-      let computedHeading: number | null =
-        typeof heading === 'number' && Number.isFinite(heading) ? heading : null;
-      if (computedHeading === null && prev) {
-        const movedEnough =
-          Math.abs(latitude - prev.lat) > 0.00004 || Math.abs(longitude - prev.lng) > 0.00004;
-        if (movedEnough) {
-          computedHeading = computeBearingDegrees(
-            { lat: prev.lat, lng: prev.lng },
-            { lat: latitude, lng: longitude }
-          );
-        } else {
-          computedHeading = prev.headingDeg;
+      if (navigator.permissions?.query) {
+        try {
+          permStatus = await navigator.permissions.query({
+            name: 'geolocation' as PermissionName,
+          });
+          if (cancelled) return;
+
+          const syncPermission = () => {
+            if (!mountedRef.current || !permStatus) return;
+            if (permStatus.state === 'granted') {
+              startWatch(false);
+            } else if (permStatus.state === 'denied') {
+              clearExistingWatch();
+              const denied = mapGeolocationErrorToState(1);
+              setGpsStatus(denied.status);
+              setGpsError(denied.message);
+            } else {
+              clearExistingWatch();
+              setGpsStatus('permission_required');
+              setGpsError(null);
+            }
+          };
+
+          syncPermission();
+          permStatus.onchange = syncPermission;
+          return;
+        } catch {
+          // Permissions API query unsupported for geolocation in this browser
         }
       }
 
-      const nextReading: GpsReading = {
-        lat: latitude,
-        lng: longitude,
-        speedKmh,
-        headingDeg: computedHeading,
-        accuracyMeters: typeof accuracy === 'number' ? Math.round(accuracy) : null,
-        timestamp: ts,
-        source: 'gps',
-      };
-
-      prevReadingRef.current = nextReading;
-      setGpsReading(nextReading);
-      setGpsStatus('active');
-      setGpsError(null);
-    };
-
-    const handleError = (err: GeolocationPositionError) => {
-      if (err.code === err.PERMISSION_DENIED) {
-        setGpsStatus('denied');
-        setGpsError('Location permission denied. Enable GPS or search a starting place.');
-      } else {
-        setGpsStatus('unavailable');
-        setGpsError('Waiting for GPS signal. You can search any India origin or destination.');
+      // Fallback when Permissions API is unavailable: wait for explicit user click on Enable Precise Location
+      if (!cancelled) {
+        setGpsStatus('permission_required');
       }
     };
 
-    navigator.geolocation.getCurrentPosition(handlePosition, () => {}, {
-      enableHighAccuracy: true,
-      maximumAge: 2000,
-      timeout: 8000,
-    });
-
-    const watchId = navigator.geolocation.watchPosition(handlePosition, handleError, {
-      enableHighAccuracy: true,
-      maximumAge: 1500,
-      timeout: 12000,
-    });
+    void initPermissionCheck();
 
     return () => {
-      navigator.geolocation.clearWatch(watchId);
+      cancelled = true;
+      mountedRef.current = false;
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+      clearExistingWatch();
     };
-  }, [watchNonce]);
+  }, [clearExistingWatch, secureOrigin, startWatch]);
+
+  const accuracyEval = evaluateGpsAccuracy(gpsReading?.accuracyMeters ?? null);
 
   return {
     gpsStatus,
     gpsReading,
     gpsError,
+    lastUpdatedAt,
+    accuracyEval,
+    isWatching,
+    isSecureContext: secureOrigin,
     requestGps,
+    stopGps,
   };
 }

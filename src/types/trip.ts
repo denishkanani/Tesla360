@@ -81,6 +81,18 @@ export type CockpitLayoutMode = 'split' | 'reality' | 'map' | 'camera' | 'parkin
 
 export type CameraSlot = 'front' | 'rear' | 'left' | 'right';
 
+export type CameraFacingMode = 'environment' | 'user';
+
+export type CameraConnectionStatus =
+  | 'standby'
+  | 'requesting'
+  | 'live'
+  | 'denied'
+  | 'unavailable'
+  | 'error';
+
+export type GpsAccuracyTier = 'high' | 'moderate' | 'poor' | 'none';
+
 export type VisionEngineSource =
   | 'standby'
   | 'browser_tfjs'
@@ -131,11 +143,31 @@ export type DetectedObjectClass =
   | 'animal'
   | 'traffic_light'
   | 'stop_sign'
+  | 'speed_limit_sign'
   | 'real_object'
   | 'pothole'
   | 'speed_breaker'
   | 'waterlogging'
   | 'debris';
+
+export interface CameraVisibilityEstimate {
+  condition: 'clear' | 'haze_fog' | 'heavy_rain_fog' | 'low_light';
+  visibilityScorePct: number;
+  label: string;
+  contrastScore: number;
+  meanLuminance: number;
+  disclaimer: string;
+}
+
+export interface BlindSpotZoneStatus {
+  alertRangeMeters: number;
+  leftBlocked: boolean;
+  rightBlocked: boolean;
+  leftNearestLabel: string | null;
+  rightNearestLabel: string | null;
+  leftNearestMeters: number | null;
+  rightNearestMeters: number | null;
+}
 
 export type PersonAuthenticityStatus =
   | 'verified_real'
@@ -199,6 +231,8 @@ export interface DetectedPerceptionObject {
   crossingDirection?: -1 | 1;
   /** Signal aspect when className === 'traffic_light' */
   signalState?: TrafficSignalState;
+  /** Parsed speed limit in km/h when className === 'speed_limit_sign' */
+  speedLimitKmh?: number;
   /** Deterministic visual variant seed so actors never look like identical clones */
   appearanceSeed?: number;
   /** Consecutive frames tracked for real-vs-flicker person verification */
@@ -213,6 +247,16 @@ export interface DetectedPerceptionObject {
   authenticityReason?: string;
   /** Original raw COCO/YOLO class name for real-world physical objects (e.g., chair, laptop, stop sign) */
   rawCocoClass?: string;
+  /** Persistent multi-frame object tracker ID (e.g., trk-1) */
+  trackId?: string;
+  /** 1-sigma propagated distance uncertainty in meters (±m) */
+  distanceUncertaintyMeters?: number;
+  /** 1-sigma propagated time-to-collision uncertainty in seconds (±s) */
+  ttcUncertaintySeconds?: number | null;
+  /** Whether the camera intrinsics were calibrated or using uncalibrated defaults */
+  calibrationStatus?: 'calibrated' | 'uncalibrated_approx';
+  /** Method used to estimate distance (e.g. pinhole_ground_plane_fusion or pinhole_height_prior) */
+  distanceMethod?: string;
 }
 
 export interface SafetyAlert {
@@ -280,7 +324,13 @@ export interface GpsReading {
   source: 'gps' | 'preview';
 }
 
-export type GpsPermissionStatus = 'initializing' | 'active' | 'denied' | 'unavailable';
+export type GpsPermissionStatus =
+  | 'initializing'
+  | 'permission_required'
+  | 'active'
+  | 'denied'
+  | 'unavailable'
+  | 'poor_accuracy';
 
 export interface RouteLegSummary {
   distanceMeters: number;

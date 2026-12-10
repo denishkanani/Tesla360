@@ -2,6 +2,15 @@ import type { LatLngLiteral, WeatherCondition } from './trip';
 
 export type VehicleBodyStyle = 'sedan' | 'suv' | 'coupe' | 'truck';
 
+export type VehiclePriceStatus =
+  | 'official_india_ex_showroom'
+  | 'estimated_import_inr'
+  | 'illustrative_global_ref';
+
+export type VehicleIndiaAvailability =
+  | 'available_india'
+  | 'import_only_not_launched';
+
 export interface VehicleSpec {
   id: string;
   make: string;
@@ -11,6 +20,13 @@ export interface VehicleSpec {
   bodyStyle: VehicleBodyStyle;
   priceInrLakhs: number;
   priceUsd: number;
+  priceStatus: VehiclePriceStatus;
+  availabilityIndia: VehicleIndiaAvailability;
+  specSourceName: string;
+  specSourceUrl: string;
+  verifiedDate: string;
+  rangeTestCycle: string;
+  glbModelUrl?: string | null;
   wltpRangeKm: number;
   realWorldRangeKm: number;
   batteryKwh: number;
@@ -53,6 +69,15 @@ export interface PlatformSettings {
   announcement: string;
 }
 
+export interface EvConnectorAvailability {
+  type: string;
+  maxChargeRateKw: number | null;
+  count: number;
+  availableCount: number | null;
+  outOfServiceCount: number | null;
+  availabilityLastUpdateTime: string | null;
+}
+
 export interface EvChargingStation {
   placeId: string;
   name: string;
@@ -62,7 +87,39 @@ export interface EvChargingStation {
   rating: number | null;
   ratingCount: number;
   connectorSummary: string;
+  connectors: EvConnectorAvailability[];
+  totalConnectorCount: number | null;
+  availableConnectorCount: number | null;
+  maxPowerKw: number | null;
+  availabilityLastUpdateTime: string | null;
+  businessStatus: string | null;
+  providerDataVerified: boolean;
   openNow: boolean | null;
+}
+
+export interface EvDriveLog {
+  id: string;
+  vehicleId: string;
+  distanceKm: number;
+  energyConsumedKwh: number;
+  actualWhPerKm: number;
+  predictedWhPerKm: number;
+  avgSpeedKmh: number;
+  ambientTempC: number;
+  terrain: 'flat' | 'city_traffic' | 'hilly' | 'highway';
+  weather: WeatherCondition;
+  hvacOn: boolean;
+  notes: string;
+  recordedAt: string;
+}
+
+export interface RangeCalibrationMetrics {
+  sampleCount: number;
+  maeWhPerKm: number;
+  rmseWhPerKm: number;
+  mapePct: number;
+  residualStdWhPerKm: number;
+  biasMultiplier: number;
 }
 
 export interface RangePredictionInput {
@@ -85,11 +142,17 @@ export interface RangeFactorDelta {
 
 export interface RangePredictionResult {
   estimatedRangeKm: number;
+  rangeLowKm: number;
+  rangeHighKm: number;
+  confidenceLevelPct: number;
   safeArrivalRangeKm: number;
   effectiveWhPerKm: number;
   usableKwh: number;
   estimatedChargeCostInr: number;
   efficiencyRating: 'Optimal' | 'Balanced' | 'High Draw';
+  modelMode: 'rule_based_physics' | 'telemetry_calibrated';
+  modelDisclaimer: string;
+  calibrationMetrics: RangeCalibrationMetrics | null;
   factorBreakdown: RangeFactorDelta[];
   chargingAdvice: string;
 }
@@ -118,6 +181,8 @@ export interface MaintenancePredictionResult {
   riskTier: 'Healthy' | 'Service Soon' | 'Action Required';
   nextServiceInKm: number;
   estimatedNextServiceCostInr: number;
+  modelBasis: string;
+  varianceNote: string;
   components: MaintenanceComponentForecast[];
 }
 
@@ -167,6 +232,36 @@ export interface ApiDocsSnapshot {
   endpoints: Array<{ method: string; path: string; auth: string; summary: string }>;
 }
 
+export interface VehicleHealthReport {
+  id: string;
+  vehicleId: string;
+  vehicleName: string;
+  telemetrySource: 'simulated' | 'manual_override' | 'live_bridge';
+  sohPct: number;
+  batteryPct: number;
+  batteryTempC: number;
+  motorTempC: number;
+  avgTirePsi: number;
+  estimatedRangeKm: number;
+  drivingEfficiencyIndex: number;
+  activeFaultCodes: string[];
+  summary: string;
+  createdAt: string;
+}
+
+export interface CanSecurityIncident {
+  id: string;
+  scenarioId: string;
+  attackLabel: string;
+  threatScore: number;
+  status: string;
+  busLoadPct: number;
+  flaggedFrameCount: number;
+  alertsSummary: string;
+  syntheticOnly: boolean;
+  createdAt: string;
+}
+
 export type HubSectionTab =
   | 'discover'
   | 'assistant'
@@ -176,4 +271,4 @@ export type HubSectionTab =
   | 'customer'
   | 'analytics_admin';
 
-export type WorkspaceMode = 'cockpit' | 'hub';
+export type WorkspaceMode = 'cockpit' | 'intelligence' | 'lab' | 'hub';

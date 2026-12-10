@@ -1,526 +1,365 @@
-"""
-Tesla360 · IndiaDrive AI — Production FastAPI Perception, Persistence & Telemetry Server
+"""Tesla360 Consolidated Computer Vision Perception Backend (FastAPI).
 
-Features:
-- Real-time WebSocket perception stream (/ws/perception) with YOLOv8 + OpenCV road-hazard ROI
-- Recognizes traffic actors AND everyday physical objects (chair, laptop, bottle, stop sign, etc.)
-- Parameterized SQLite persistent storage for trips, dashcam incident snapshots, and telemetry
-- Security hardening: explicit CORS allowlist, optional constant-time X-API-Key guard,
-  sliding-window rate limiting, WebSocket frame size bounds, and security response headers.
+Single unified Python perception service combining:
+- YOLOv8 object detection (vehicles, pedestrians, cyclists, signs)
+- Pinhole intrinsic calibration + ground-plane ray fusion with propagated distance uncertainty
+- Multi-frame IoU + alpha-beta tracker estimating relative velocity and TTC uncertainty
+- Model-first road-scene lane & shadow-rejected pothole perception pipeline
+
+SAFETY NOTICE:
+Research and driver-awareness prototype only. Distance, TTC, lane, and hazard
+estimates MUST NOT be used to control or actuate a real vehicle.
 """
 
 from __future__ import annotations
 
 import base64
-import hmac
-import logging
+import json
 import os
-import sqlite3
 import time
-from collections import defaultdict, deque
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Any, Deque, Dict, Iterator, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from perception.calibration import (
+    SAFETY_DISCLAIMER,
+    CameraIntrinsics,
+    GroundTruthSample,
+    estimate_calibrated_distance,
+    evaluate_distance_calibration,
+)
+from perception.road_scene import RoadScenePipeline
+from perception.tracker import MultiObjectTracker, RawDetection
+
 try:
-    from ultralytics import YOLO  # type: ignore
-except ImportError:
-    YOLO = None
+    from ultralytics import YOLO
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("tesla360.backend")
-
-# ---------------------------------------------------------------------------
-# Configuration (environment-driven, zero hardcoded secrets)
-# ---------------------------------------------------------------------------
-ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        "TESLA360_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
-    ).split(",")
-    if origin.strip() and origin.strip() != "*"
-]
-API_KEY_CONFIGURED = os.getenv("TESLA360_API_KEY", "").strip()
-DB_PATH = Path(os.getenv("TESLA360_DB_PATH", "./tesla360.db")).resolve()
-MAX_WS_PAYLOAD_BYTES = 1_500_000  # 1.5 MB strict cap per base64 video frame
-MAX_REST_REQ_PER_MIN = 120
-MAX_WS_FRAMES_PER_SEC = 15
-
-CameraSlot = Literal["front", "rear", "left", "right"]
-VALID_CAMERA_SLOTS = {"front", "rear", "left", "right"}
+    YOLO_AVAILABLE = True
+except Exception:
+    YOLO_AVAILABLE = False
 
 app = FastAPI(
-    title="Tesla360 · IndiaDrive AI Perception & Telemetry API",
+    title="Tesla360 Consolidated Perception API",
     version="2.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    description=(
+        "Unified FastAPI perception service with pinhole camera calibration, multi-frame "
+        "object tracking, TTC uncertainty propagation, and model-first road-scene lane/hazard pipelines."
+    ),
+)
+
+allowed_origins_env = os.getenv("TESLA360_CORS_ORIGINS", "*")
+allowed_origins = (
+    ["*"]
+    if allowed_origins_env.strip() == "*"
+    else [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_origins=allowed_origins,
+    allow_credentials=False if allowed_origins == ["*"] else True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-
-@app.middleware("http")
-async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["X-Frame-Options"] = "SAMEORIGIN"
-    return response
-
-
-# ---------------------------------------------------------------------------
-# In-memory sliding-window rate limiter & optional constant-time API key guard
-# ---------------------------------------------------------------------------
-_rate_buckets: Dict[str, Deque[float]] = defaultdict(deque)
-
-
-def check_rate_limit(request: Request) -> None:
-    client_ip = request.client.host if request.client else "local"
-    now = time.monotonic()
-    bucket = _rate_buckets[client_ip]
-    while bucket and now - bucket[0] > 60.0:
-        bucket.popleft()
-    if len(bucket) >= MAX_REST_REQ_PER_MIN:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
-    bucket.append(now)
-
-
-def verify_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
-    if not API_KEY_CONFIGURED:
-        return
-    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), API_KEY_CONFIGURED):
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
-
-
-# ---------------------------------------------------------------------------
-# SQLite Persistent Database (100% parameterized queries)
-# ---------------------------------------------------------------------------
-def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS trips (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                origin_name TEXT NOT NULL,
-                destination_name TEXT NOT NULL,
-                distance_km REAL NOT NULL,
-                duration_min INTEGER NOT NULL,
-                avg_speed_kmh REAL NOT NULL,
-                max_speed_kmh REAL NOT NULL,
-                drive_profile TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS incidents (
-                id TEXT PRIMARY KEY,
-                road_name TEXT NOT NULL,
-                speed_kmh INTEGER NOT NULL,
-                vision_source TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                objects_count INTEGER NOT NULL,
-                captured_at TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS telemetry_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lat REAL NOT NULL,
-                lng REAL NOT NULL,
-                speed_kmh REAL NOT NULL,
-                road_name TEXT,
-                objects_count INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.commit()
-
-
-@contextmanager
-def get_db() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+model = None
+if YOLO_AVAILABLE:
     try:
-        yield conn
-    finally:
-        conn.close()
+        weights_path = os.getenv("TESLA360_YOLO_WEIGHTS", "yolov8n.pt")
+        model = YOLO(weights_path)
+    except Exception:
+        model = None
 
+# Active runtime camera calibration (configurable via POST /api/calibration)
+active_intrinsics = CameraIntrinsics(
+    fx=float(os.getenv("TESLA360_CAM_FX", "920.0")),
+    fy=float(os.getenv("TESLA360_CAM_FY", "920.0")),
+    cx=float(os.getenv("TESLA360_CAM_CX", "640.0")),
+    cy=float(os.getenv("TESLA360_CAM_CY", "360.0")),
+    width=int(os.getenv("TESLA360_CAM_WIDTH", "1280")),
+    height=int(os.getenv("TESLA360_CAM_HEIGHT", "720")),
+    camera_height_m=float(os.getenv("TESLA360_CAM_HEIGHT_M", "1.32")),
+    pitch_deg=float(os.getenv("TESLA360_CAM_PITCH_DEG", "4.0")),
+    calibrated=os.getenv("TESLA360_CAM_CALIBRATED", "false").lower() == "true",
+    calibration_source=os.getenv("TESLA360_CAM_SOURCE", "uncalibrated_default_dashcam"),
+)
 
-init_db()
+road_scene_pipeline = RoadScenePipeline()
 
-# ---------------------------------------------------------------------------
-# Pydantic v2 Request / Response Schemas
-# ---------------------------------------------------------------------------
-class TripCreate(BaseModel):
-    origin_name: str = Field(..., min_length=1, max_length=140)
-    destination_name: str = Field(..., min_length=1, max_length=140)
-    distance_km: float = Field(..., ge=0.0, le=5000.0)
-    duration_min: int = Field(..., ge=0, le=10000)
-    avg_speed_kmh: float = Field(..., ge=0.0, le=260.0)
-    max_speed_kmh: float = Field(..., ge=0.0, le=260.0)
-    drive_profile: Literal["chill", "standard", "hurry"] = "standard"
+# COCO class IDs relevant for road perception
+TARGET_CLASSES: Dict[int, str] = {
+    0: "person",
+    1: "bicycle",
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+    9: "traffic light",
+    11: "stop sign",
+}
 
-
-class IncidentCreate(BaseModel):
-    id: str = Field(..., min_length=3, max_length=64)
-    road_name: str = Field(..., min_length=1, max_length=140)
-    speed_kmh: int = Field(..., ge=0, le=260)
-    vision_source: Literal["standby", "browser_tfjs", "fastapi_yolo", "prototype_test"]
-    summary: str = Field(..., min_length=1, max_length=240)
-    objects_count: int = Field(..., ge=0, le=200)
-    captured_at: str = Field(..., min_length=4, max_length=32)
-
-
-class TelemetryCreate(BaseModel):
-    lat: float = Field(..., ge=-90.0, le=90.0)
-    lng: float = Field(..., ge=-180.0, le=180.0)
-    speed_kmh: float = Field(..., ge=0.0, le=260.0)
-    road_name: Optional[str] = Field(default=None, max_length=140)
-    objects_count: int = Field(default=0, ge=0, le=200)
-
-
-# ---------------------------------------------------------------------------
-# YOLOv8 Model + Real-World Object Class Mapping
-# ---------------------------------------------------------------------------
-model = YOLO("yolov8n.pt") if YOLO is not None else None
-
-CLASS_MAP: Dict[str, str] = {
-    "car": "car",
-    "motorcycle": "motorcycle",
-    "bicycle": "bicycle",
-    "bus": "bus",
-    "truck": "truck",
-    "train": "truck",
-    "boat": "car",
+CATEGORY_BY_LABEL: Dict[str, str] = {
     "person": "pedestrian",
-    "cow": "animal",
-    "dog": "animal",
-    "cat": "animal",
-    "horse": "animal",
-    "sheep": "animal",
-    "bird": "animal",
-    "traffic light": "traffic_light",
-    "stop sign": "stop_sign",
-    "fire hydrant": "real_object",
-    "parking meter": "real_object",
-    "bench": "real_object",
-    "chair": "real_object",
-    "couch": "real_object",
-    "potted plant": "real_object",
-    "bed": "real_object",
-    "dining table": "real_object",
-    "tv": "real_object",
-    "laptop": "real_object",
-    "keyboard": "real_object",
-    "cell phone": "real_object",
-    "backpack": "real_object",
-    "umbrella": "real_object",
-    "handbag": "real_object",
-    "suitcase": "real_object",
-    "bottle": "real_object",
-    "cup": "real_object",
-    "book": "real_object",
-}
-
-REAL_HEIGHT_M: Dict[str, float] = {
-    "car": 1.5,
-    "motorcycle": 1.15,
-    "bicycle": 1.15,
-    "bus": 3.1,
-    "truck": 3.2,
-    "pedestrian": 1.7,
-    "animal": 1.25,
-    "traffic_light": 0.85,
-    "stop_sign": 0.85,
-    "real_object": 0.8,
+    "bicycle": "cyclist",
+    "motorcycle": "two_wheeler",
+    "car": "vehicle",
+    "bus": "heavy_vehicle",
+    "truck": "heavy_vehicle",
+    "traffic light": "signal",
+    "stop sign": "sign",
+    "pothole": "road_hazard",
 }
 
 
-def estimate_distance(norm_h: float, cls_name: str) -> float:
-    real_h = REAL_HEIGHT_M.get(cls_name, 1.4)
-    clamped = max(0.035, min(0.95, norm_h))
-    return round(max(1.2, min(95.0, (real_h * 1.15) / clamped)), 1)
+class CalibrationUpdateRequest(BaseModel):
+    fx: float = Field(..., gt=100.0, lt=10000.0)
+    fy: float = Field(..., gt=100.0, lt=10000.0)
+    cx: float = Field(..., ge=0.0, lt=10000.0)
+    cy: float = Field(..., ge=0.0, lt=10000.0)
+    width: int = Field(..., ge=160, le=7680)
+    height: int = Field(..., ge=120, le=4320)
+    camera_height_m: float = Field(..., gt=0.2, lt=4.5)
+    pitch_deg: float = Field(..., ge=-20.0, le=45.0)
+    k1: float = Field(default=0.0, ge=-2.0, le=2.0)
+    k2: float = Field(default=0.0, ge=-2.0, le=2.0)
+    calibrated: bool = True
+    calibration_source: str = "checkerboard_user_calibration"
+    reprojection_error_px: Optional[float] = Field(default=None, ge=0.0, le=25.0)
 
 
-def detect_road_hazards_and_lanes(
-    frame: np.ndarray, camera_slot: str
-) -> tuple[bool, List[Dict[str, Any]]]:
-    h, w, _ = frame.shape
-    roi = frame[int(h * 0.56) : h, int(w * 0.12) : int(w * 0.88)]
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    edges = cv2.Canny(gray, 70, 170)
-
-    lines = cv2.HoughLinesP(
-        edges, 1, np.pi / 180, threshold=35, minLineLength=30, maxLineGap=25
-    )
-    lane_detected = lines is not None and len(lines) >= 2
-
-    hazards: List[Dict[str, Any]] = []
-    mean_lum = float(np.mean(gray))
-    if mean_lum > 45:
-        _, dark_mask = cv2.threshold(gray, int(mean_lum * 0.45), 255, cv2.THRESH_BINARY_INV)
-        contours, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for idx, cnt in enumerate(contours[:3]):
-            area = cv2.contourArea(cnt)
-            if area < 180 or area > (roi.shape[0] * roi.shape[1] * 0.35):
-                continue
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            nx = (x + int(w * 0.12)) / w
-            ny = (y + int(h * 0.56)) / h
-            nw = bw / w
-            nh = bh / h
-            dist = round(max(3.0, min(42.0, 4.2 / max(0.06, (ny + nh) - 0.45))), 1)
-            cx = nx + nw * 0.5
-            lane_idx = -1 if cx < 0.36 else (1 if cx > 0.64 else 0)
-            hazards.append(
-                {
-                    "id": f"cv-pothole-{idx}",
-                    "className": "pothole",
-                    "label": "Pothole",
-                    "confidence": 0.78,
-                    "bboxNorm": [round(nx, 3), round(ny, 3), round(nw, 3), round(nh, 3)],
-                    "laneIndex": lane_idx,
-                    "distanceMeters": dist,
-                    "relativeSpeedKmh": 0,
-                    "ttcSeconds": None,
-                    "wrongSide": False,
-                    "aggressiveWeave": False,
-                    "riskLevel": "critical" if dist < 13 else "caution",
-                    "cameraSlot": camera_slot,
-                    "source": "live_ai",
-                }
-            )
-
-    return lane_detected, hazards
+class GroundTruthSamplePayload(BaseModel):
+    label: str
+    box_height_px: float = Field(..., gt=1.0)
+    box_bottom_y_px: float = Field(..., ge=0.0)
+    actual_distance_m: float = Field(..., gt=0.2, lt=200.0)
 
 
-# ---------------------------------------------------------------------------
-# REST Endpoints
-# ---------------------------------------------------------------------------
+class CalibrationEvaluationRequest(BaseModel):
+    frame_width: Optional[int] = Field(default=None, ge=160, le=7680)
+    frame_height: Optional[int] = Field(default=None, ge=120, le=4320)
+    max_acceptable_rmse_m: float = Field(default=2.0, gt=0.1, lt=20.0)
+    samples: List[GroundTruthSamplePayload]
+
+
 @app.get("/api/health")
-def health(request: Request) -> Dict[str, Any]:
-    check_rate_limit(request)
+def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "service": "tesla360-perception-api",
+        "service": "tesla360-consolidated-perception",
         "version": "2.0.0",
         "yoloLoaded": model is not None,
-        "dbReady": DB_PATH.exists(),
+        "engine": "YOLOv8 + Calibrated Pinhole/Ground Fusion + IoU Tracker + RoadScenePipeline"
+        if model is not None
+        else "OpenCV RoadScenePipeline (YOLOv8 weights not loaded)",
+        "calibration": {
+            "calibrated": active_intrinsics.calibrated,
+            "source": active_intrinsics.calibration_source,
+            "reprojectionErrorPx": active_intrinsics.reprojection_error_px,
+        },
+        "roadScene": road_scene_pipeline.describe(),
+        "safetyDisclaimer": SAFETY_DISCLAIMER,
     }
 
 
-@app.get("/api/trips", dependencies=[Depends(verify_api_key)])
-def list_trips(request: Request, limit: int = 25) -> Dict[str, Any]:
-    check_rate_limit(request)
-    safe_limit = max(1, min(100, limit))
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM trips ORDER BY created_at DESC LIMIT ?", (safe_limit,)
-        ).fetchall()
-    return {"trips": [dict(r) for r in rows]}
+@app.get("/api/calibration")
+def get_calibration() -> Dict[str, Any]:
+    return {
+        "intrinsics": active_intrinsics.to_dict(),
+        "safetyDisclaimer": SAFETY_DISCLAIMER,
+    }
 
 
-@app.post("/api/trips", dependencies=[Depends(verify_api_key)])
-def create_trip(payload: TripCreate, request: Request) -> Dict[str, Any]:
-    check_rate_limit(request)
-    now_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO trips (
-                origin_name, destination_name, distance_km, duration_min,
-                avg_speed_kmh, max_speed_kmh, drive_profile, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.origin_name,
-                payload.destination_name,
-                payload.distance_km,
-                payload.duration_min,
-                payload.avg_speed_kmh,
-                payload.max_speed_kmh,
-                payload.drive_profile,
-                now_ms,
-            ),
+@app.post("/api/calibration")
+def update_calibration(payload: CalibrationUpdateRequest) -> Dict[str, Any]:
+    global active_intrinsics
+    active_intrinsics = CameraIntrinsics(
+        fx=payload.fx,
+        fy=payload.fy,
+        cx=payload.cx,
+        cy=payload.cy,
+        width=payload.width,
+        height=payload.height,
+        camera_height_m=payload.camera_height_m,
+        pitch_deg=payload.pitch_deg,
+        k1=payload.k1,
+        k2=payload.k2,
+        calibrated=payload.calibrated,
+        calibration_source=payload.calibration_source,
+        reprojection_error_px=payload.reprojection_error_px,
+    )
+    return {
+        "status": "updated",
+        "intrinsics": active_intrinsics.to_dict(),
+        "safetyDisclaimer": SAFETY_DISCLAIMER,
+    }
+
+
+@app.post("/api/calibration/evaluate")
+def evaluate_calibration(payload: CalibrationEvaluationRequest) -> Dict[str, Any]:
+    samples = [
+        GroundTruthSample(
+            label=item.label,
+            box_height_px=item.box_height_px,
+            box_bottom_y_px=item.box_bottom_y_px,
+            actual_distance_m=item.actual_distance_m,
         )
-        conn.commit()
-        trip_id = cur.lastrowid
-    return {"id": trip_id, "created_at": now_ms}
+        for item in payload.samples
+    ]
+    return evaluate_distance_calibration(
+        samples=samples,
+        intrinsics=active_intrinsics,
+        frame_width=payload.frame_width,
+        frame_height=payload.frame_height,
+        max_acceptable_rmse_m=payload.max_acceptable_rmse_m,
+    )
 
 
-@app.get("/api/incidents", dependencies=[Depends(verify_api_key)])
-def list_incidents(request: Request, limit: int = 30) -> Dict[str, Any]:
-    check_rate_limit(request)
-    safe_limit = max(1, min(100, limit))
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM incidents ORDER BY created_at DESC LIMIT ?", (safe_limit,)
-        ).fetchall()
-    return {"incidents": [dict(r) for r in rows]}
+def decode_base64_frame(data_url: str) -> Optional[np.ndarray]:
+    if "," in data_url:
+        data_url = data_url.split(",", 1)[1]
+    raw = base64.b64decode(data_url)
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-@app.post("/api/incidents", dependencies=[Depends(verify_api_key)])
-def create_incident(payload: IncidentCreate, request: Request) -> Dict[str, Any]:
-    check_rate_limit(request)
-    now_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO incidents (
-                id, road_name, speed_kmh, vision_source, summary,
-                objects_count, captured_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.id,
-                payload.road_name,
-                payload.speed_kmh,
-                payload.vision_source,
-                payload.summary,
-                payload.objects_count,
-                payload.captured_at,
-                now_ms,
-            ),
-        )
-        conn.commit()
-    return {"saved": True, "id": payload.id}
-
-
-@app.delete("/api/incidents/{incident_id}", dependencies=[Depends(verify_api_key)])
-def delete_incident(incident_id: str, request: Request) -> Dict[str, Any]:
-    check_rate_limit(request)
-    if len(incident_id) > 64:
-        raise HTTPException(status_code=400, detail="Invalid incident ID.")
-    with get_db() as conn:
-        cur = conn.execute("DELETE FROM incidents WHERE id = ?", (incident_id,))
-        conn.commit()
-    return {"deleted": cur.rowcount > 0, "id": incident_id}
-
-
-@app.post("/api/telemetry", dependencies=[Depends(verify_api_key)])
-def record_telemetry(payload: TelemetryCreate, request: Request) -> Dict[str, Any]:
-    check_rate_limit(request)
-    now_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO telemetry_events (lat, lng, speed_kmh, road_name, objects_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload.lat,
-                payload.lng,
-                payload.speed_kmh,
-                payload.road_name,
-                payload.objects_count,
-                now_ms,
-            ),
-        )
-        conn.commit()
-    return {"recorded": True}
-
-
-# ---------------------------------------------------------------------------
-# Real-Time Perception WebSocket (/ws/perception)
-# ---------------------------------------------------------------------------
 @app.websocket("/ws/perception")
-async def perception_ws(ws: WebSocket) -> None:
-    if API_KEY_CONFIGURED:
-        provided = ws.headers.get("x-api-key", "").strip()
-        if not provided or not hmac.compare_digest(provided, API_KEY_CONFIGURED):
-            await ws.close(code=1008)
-            return
-
-    await ws.accept()
-    last_frame_ts = 0.0
-    min_frame_interval = 1.0 / MAX_WS_FRAMES_PER_SEC
+async def perception_socket(websocket: WebSocket) -> None:
+    await websocket.accept()
+    tracker = MultiObjectTracker()
+    session_road_pipeline = RoadScenePipeline()
 
     try:
         while True:
-            payload = await ws.receive_json()
-            now = time.monotonic()
-            if now - last_frame_ts < min_frame_interval:
-                continue
-            last_frame_ts = now
+            raw_msg = await websocket.receive_text()
+            t0 = time.perf_counter()
+            now_s = time.time()
 
-            frame_b64 = payload.get("frame", "")
-            camera_slot = payload.get("cameraSlot", "front")
-            if camera_slot not in VALID_CAMERA_SLOTS:
-                camera_slot = "front"
-            if not isinstance(frame_b64, str) or "," not in frame_b64:
-                continue
-            if len(frame_b64) > MAX_WS_PAYLOAD_BYTES:
-                await ws.send_json({"error": "Frame payload exceeds 1.5MB limit", "detections": []})
+            try:
+                payload = json.loads(raw_msg)
+            except Exception:
+                await websocket.send_json({"error": "Invalid JSON frame payload"})
                 continue
 
-            raw_bytes = base64.b64decode(frame_b64.split(",", 1)[1], validate=False)
-            np_arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-            frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+            frame_b64 = payload.get("frame")
+            if not frame_b64:
+                continue
+
+            frame = decode_base64_frame(frame_b64)
             if frame is None:
                 continue
 
-            h, w, _ = frame.shape
-            lane_detected, detections = detect_road_hazards_and_lanes(frame, camera_slot)
+            h, w = frame.shape[:2]
+            raw_detections: List[RawDetection] = []
 
+            # 1. YOLOv8 object detection + calibrated distance with propagated uncertainty
             if model is not None:
-                results = model.predict(frame, imgsz=320, conf=0.38, verbose=False)
-                for res in results:
-                    names = res.names
-                    for idx, box in enumerate(res.boxes):
-                        raw_cls = str(names[int(box.cls[0])]).lower()
-                        mapped = CLASS_MAP.get(raw_cls)
-                        if not mapped:
+                results = model.predict(source=frame, imgsz=640, conf=0.35, verbose=False)
+                if results and results[0].boxes is not None:
+                    for box in results[0].boxes:
+                        cls_id = int(box.cls[0].item())
+                        if cls_id not in TARGET_CLASSES:
                             continue
+                        label = TARGET_CLASSES[cls_id]
+                        conf = float(box.conf[0].item())
                         x1, y1, x2, y2 = box.xyxy[0].tolist()
-                        nx, ny = max(0.0, x1 / w), max(0.0, y1 / h)
-                        nw, nh = min(1.0, (x2 - x1) / w), min(1.0, (y2 - y1) / h)
-                        cx = nx + nw * 0.5
-                        dist = estimate_distance(nh, mapped)
-                        lane_idx = -1 if cx < 0.36 else (1 if cx > 0.64 else 0)
-                        label = raw_cls.title() if mapped == "real_object" else mapped.replace("_", " ").title()
-                        detections.append(
-                            {
-                                "id": f"yolo-{idx}-{mapped}",
-                                "className": mapped,
-                                "rawCocoClass": raw_cls,
-                                "label": label,
-                                "confidence": round(float(box.conf[0]), 2),
-                                "bboxNorm": [round(nx, 3), round(ny, 3), round(nw, 3), round(nh, 3)],
-                                "laneIndex": lane_idx,
-                                "distanceMeters": dist,
-                                "relativeSpeedKmh": 0,
-                                "ttcSeconds": None,
-                                "wrongSide": False,
-                                "aggressiveWeave": False,
-                                "riskLevel": "critical" if (mapped != "real_object" and dist < 10) else "nominal",
-                                "cameraSlot": camera_slot,
-                                "source": "live_ai",
-                            }
+                        bw = max(1.0, x2 - x1)
+                        bh = max(1.0, y2 - y1)
+
+                        dist_est = estimate_calibrated_distance(
+                            label=label,
+                            box_height_px=bh,
+                            box_bottom_y_px=y2,
+                            intrinsics=active_intrinsics,
+                            frame_width=w,
+                            frame_height=h,
+                        )
+                        raw_detections.append(
+                            RawDetection(
+                                label=label,
+                                category=CATEGORY_BY_LABEL.get(label, "object"),
+                                confidence=round(conf, 2),
+                                bbox=(
+                                    round(x1 / w, 4),
+                                    round(y1 / h, 4),
+                                    round(bw / w, 4),
+                                    round(bh / h, 4),
+                                ),
+                                distance_m=dist_est.distance_m,
+                                distance_uncertainty_m=dist_est.uncertainty_m,
+                                calibration_status=dist_est.calibration_status,
+                                distance_method=dist_est.method,
+                            )
                         )
 
-            await ws.send_json({"laneDetected": lane_detected, "detections": detections})
+            # 2. Dedicated road-scene lane & shadow-rejected pothole perception
+            road_scene = session_road_pipeline.analyze_frame(frame)
+            for hazard in road_scene.hazards:
+                hx, hy, hw, hh = hazard.bbox
+                dist_est = estimate_calibrated_distance(
+                    label="pothole",
+                    box_height_px=max(6.0, hh * h),
+                    box_bottom_y_px=(hy + hh) * h,
+                    intrinsics=active_intrinsics,
+                    frame_width=w,
+                    frame_height=h,
+                )
+                raw_detections.append(
+                    RawDetection(
+                        label=hazard.label,
+                        category="road_hazard",
+                        confidence=hazard.confidence,
+                        bbox=hazard.bbox,
+                        distance_m=dist_est.distance_m,
+                        distance_uncertainty_m=dist_est.uncertainty_m,
+                        calibration_status=dist_est.calibration_status,
+                        distance_method=dist_est.method,
+                    )
+                )
+
+            # 3. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
+            tracked = tracker.update(raw_detections, timestamp_s=now_s)
+            serialized_objects = [
+                {
+                    "trackId": item.track_id,
+                    "label": item.label,
+                    "category": item.category,
+                    "confidence": item.confidence,
+                    "bbox": list(item.bbox),
+                    "distanceMeters": item.distance_m,
+                    "distanceUncertaintyMeters": item.distance_uncertainty_m,
+                    "relativeVelocityMps": item.relative_velocity_mps,
+                    "relativeSpeedKmh": item.relative_speed_kmh,
+                    "ttcSeconds": item.ttc_seconds,
+                    "ttcUncertaintySeconds": item.ttc_uncertainty_seconds,
+                    "trackedFrames": item.tracked_frames,
+                    "calibrationStatus": item.calibration_status,
+                    "distanceMethod": item.distance_method,
+                }
+                for item in tracked
+            ]
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            await websocket.send_json(
+                {
+                    "objects": serialized_objects,
+                    "laneLines": road_scene.lane_lines,
+                    "laneDeviationPct": road_scene.lane_deviation_pct,
+                    "laneWidthMeters": road_scene.lane_width_m,
+                    "laneConfidence": road_scene.lane_confidence,
+                    "roadPipelineMode": {
+                        "lanes": road_scene.lane_pipeline_mode,
+                        "hazards": road_scene.hazard_pipeline_mode,
+                    },
+                    "calibrationStatus": "calibrated"
+                    if active_intrinsics.calibrated
+                    else "uncalibrated_approx",
+                    "safetyDisclaimer": SAFETY_DISCLAIMER,
+                    "latencyMs": latency_ms,
+                }
+            )
     except WebSocketDisconnect:
-        return
-    except Exception as exc:
-        logger.warning("WebSocket perception session closed: %s", exc)
-        return
+        pass

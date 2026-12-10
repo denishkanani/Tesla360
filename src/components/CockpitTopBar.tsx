@@ -1,33 +1,39 @@
-import React from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   ArrowLeftRight,
+  Camera,
+  ChevronDown,
   CloudFog,
   CloudRain,
-  Compass,
-  LayoutGrid,
   Mic,
   MicOff,
   Moon,
   PanelRight,
   PictureInPicture2,
+  Satellite,
+  SlidersHorizontal,
   Sun,
   UserCheck,
   Volume2,
   VolumeX,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
-import type { PlatformUser } from '../types/platform';
+import type { PlatformUser, WorkspaceMode } from '../types/platform';
 import {
   AccelerationTelemetry,
+  CameraConnectionStatus,
   CockpitLayoutMode,
   DrivingState,
   FloatingMiniMode,
   GearState,
+  GpsPermissionStatus,
   WeatherCondition,
 } from '../types/trip';
 
 interface CockpitTopBarProps {
-  workspaceMode: 'cockpit' | 'hub';
-  onChangeWorkspaceMode: (mode: 'cockpit' | 'hub') => void;
+  workspaceMode: WorkspaceMode;
+  onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   authUser: PlatformUser | null;
   onOpenAccount: () => void;
   gear: GearState;
@@ -41,6 +47,10 @@ interface CockpitTopBarProps {
   layoutMode: CockpitLayoutMode;
   sidebarVisible: boolean;
   mobilePane: 'reality' | 'map' | 'camera' | 'controls';
+  gpsStatus: GpsPermissionStatus;
+  gpsAccuracyMeters: number | null;
+  cameraStatus: CameraConnectionStatus;
+  networkOnline: boolean;
   onChangeLayout: (mode: CockpitLayoutMode) => void;
   onToggleSidebar: () => void;
   onToggleFloatingMini: () => void;
@@ -58,81 +68,33 @@ const WEATHERS: Array<{ id: WeatherCondition; label: string; icon: React.ReactNo
   { id: 'night', label: 'Night', icon: <Moon className="w-3.5 h-3.5" aria-hidden="true" /> },
 ];
 
+const WORKSPACE_OPTIONS: Array<{ id: WorkspaceMode; label: string; shortLabel: string }> = [
+  { id: 'cockpit', label: 'Live Cockpit', shortLabel: 'Cockpit' },
+  { id: 'intelligence', label: 'Vehicle Intelligence', shortLabel: 'Intel' },
+  { id: 'lab', label: 'Engineering Lab', shortLabel: 'Lab' },
+  { id: 'hub', label: 'Tesla360 Hub', shortLabel: 'Hub' },
+];
+
 const LAYOUT_MODES: Array<{ id: CockpitLayoutMode; label: string }> = [
-  { id: 'split', label: 'Split View' },
-  { id: 'reality', label: 'Main Screen' },
-  { id: 'map', label: 'India Map' },
-  { id: 'camera', label: '360° Cam AI' },
+  { id: 'camera', label: 'Live Camera' },
+  { id: 'map', label: 'Navigation' },
+  { id: 'reality', label: '3D View' },
+  { id: 'split', label: 'Split' },
   { id: 'parking', label: 'Parking' },
 ];
 
 const MOBILE_PANES: Array<{ id: 'reality' | 'map' | 'camera' | 'controls'; label: string }> = [
-  { id: 'reality', label: 'Main View' },
-  { id: 'map', label: 'India Map' },
-  { id: 'camera', label: '360° Cam' },
-  { id: 'controls', label: 'Drive & Alerts' },
+  { id: 'camera', label: 'Camera' },
+  { id: 'map', label: 'Map' },
+  { id: 'controls', label: 'Controls' },
+  { id: 'reality', label: '3D' },
 ];
-
-function getActiveGearStyle(
-  gear: GearState,
-  drivingState: DrivingState,
-  accel: AccelerationTelemetry
-): { activeClass: string; dynamicsBadgeClass: string; dynamicsText: string } {
-  if (drivingState === 'stop_and_wait') {
-    return {
-      activeClass:
-        'text-amber-200 font-semibold px-2 py-0.5 bg-amber-950/75 border border-amber-500/70 rounded cockpit-pulse-hold',
-      dynamicsBadgeClass: 'text-amber-300 border-amber-500/40 bg-amber-950/45',
-      dynamicsText: 'HOLD',
-    };
-  }
-  if (gear === 'D') {
-    if (accel.state === 'accelerating') {
-      return {
-        activeClass:
-          'text-emerald-200 font-semibold px-2 py-0.5 bg-emerald-950/80 border border-emerald-400/75 rounded cockpit-pulse-accel',
-        dynamicsBadgeClass: 'text-emerald-300 border-emerald-500/45 bg-emerald-950/45',
-        dynamicsText: `ACCEL ${accel.mps2 >= 0 ? '+' : ''}${accel.mps2.toFixed(1)}`,
-      };
-    }
-    if (accel.state === 'braking') {
-      return {
-        activeClass:
-          'text-rose-100 font-semibold px-2 py-0.5 bg-rose-950/85 border border-rose-500/80 rounded cockpit-pulse-brake',
-        dynamicsBadgeClass: 'text-rose-300 border-rose-500/50 bg-rose-950/50',
-        dynamicsText: `BRAKE ${accel.mps2.toFixed(1)}`,
-      };
-    }
-    return {
-      activeClass:
-        'text-sky-100 font-semibold px-2 py-0.5 bg-sky-950/75 border border-sky-400/65 rounded cockpit-pulse-cruise',
-      dynamicsBadgeClass: 'text-sky-300 border-sky-500/40 bg-sky-950/40',
-      dynamicsText: 'CRUISE',
-    };
-  }
-  if (accel.state === 'braking') {
-    return {
-      activeClass:
-        'text-rose-100 font-semibold px-2 py-0.5 bg-rose-950/80 border border-rose-500/75 rounded cockpit-pulse-brake',
-      dynamicsBadgeClass: 'text-rose-300 border-rose-500/45 bg-rose-950/45',
-      dynamicsText: 'YIELD BRAKE',
-    };
-  }
-  return {
-    activeClass: 'text-white font-semibold px-2 py-0.5 bg-[#1E2430] border border-[#334155] rounded',
-    dynamicsBadgeClass: 'text-slate-400 border-[#263042] bg-[#141821]',
-    dynamicsText: 'STANDBY',
-  };
-}
 
 export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   workspaceMode,
   onChangeWorkspaceMode,
   authUser,
   onOpenAccount,
-  gear,
-  drivingState,
-  acceleration,
   weather,
   soundEnabled,
   voiceAlertsEnabled,
@@ -141,6 +103,10 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   layoutMode,
   sidebarVisible,
   mobilePane,
+  gpsStatus,
+  gpsAccuracyMeters,
+  cameraStatus,
+  networkOnline,
   onChangeLayout,
   onToggleSidebar,
   onToggleFloatingMini,
@@ -150,86 +116,135 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   onChangeWeather,
   onToggleSound,
 }) => {
-  const nextWeather = () => {
-    const idx = WEATHERS.findIndex((w) => w.id === weather);
-    onChangeWeather(WEATHERS[(idx + 1) % WEATHERS.length].id);
-  };
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const prefsRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (prefsRef.current && !prefsRef.current.contains(e.target as Node)) {
+        setPrefsOpen(false);
+      }
+      if (workspaceRef.current && !workspaceRef.current.contains(e.target as Node)) {
+        setWorkspaceMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
   const activeWeather = WEATHERS.find((w) => w.id === weather) ?? WEATHERS[0];
-  const gearStyle = getActiveGearStyle(gear, drivingState, acceleration);
+  const activeWorkspace = WORKSPACE_OPTIONS.find((w) => w.id === workspaceMode) ?? WORKSPACE_OPTIONS[0];
+
+  const gpsStatusColor =
+    gpsStatus === 'active'
+      ? 'text-emerald-400'
+      : gpsStatus === 'poor_accuracy'
+      ? 'text-amber-300'
+      : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+      ? 'text-rose-400'
+      : 'text-zinc-400';
+
+  const gpsShortLabel =
+    gpsStatus === 'active'
+      ? gpsAccuracyMeters != null
+        ? `GPS ±${gpsAccuracyMeters}m`
+        : 'GPS Active'
+      : gpsStatus === 'poor_accuracy'
+      ? gpsAccuracyMeters != null
+        ? `GPS ±${gpsAccuracyMeters}m`
+        : 'GPS Poor'
+      : gpsStatus === 'denied'
+      ? 'GPS Denied'
+      : gpsStatus === 'unavailable'
+      ? 'GPS Off'
+      : gpsStatus === 'initializing'
+      ? 'GPS Locking'
+      : 'GPS Ready';
+
+  const cameraStatusColor =
+    cameraStatus === 'live'
+      ? 'text-emerald-400'
+      : cameraStatus === 'requesting'
+      ? 'text-amber-300'
+      : cameraStatus === 'denied' || cameraStatus === 'error' || cameraStatus === 'unavailable'
+      ? 'text-rose-400'
+      : 'text-zinc-400';
+
+  const cameraShortLabel =
+    cameraStatus === 'live'
+      ? 'CAM LIVE'
+      : cameraStatus === 'requesting'
+      ? 'CAM Init'
+      : cameraStatus === 'denied'
+      ? 'CAM Denied'
+      : cameraStatus === 'unavailable'
+      ? 'No CAM'
+      : cameraStatus === 'error'
+      ? 'CAM Err'
+      : 'CAM Ready';
 
   return (
-    <header className="shrink-0 border-b border-[#232834] bg-[#0E1117]">
-      <div className="h-12 md:h-14 px-3 md:px-4 flex items-center justify-between gap-2 md:gap-4">
-        {/* Zone 1: Brand Title + Primary Mode Switch (Live Cockpit | Tesla360 Hub) */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="flex items-baseline gap-1.5 whitespace-nowrap shrink-0">
-            <span className="font-display text-sm md:text-base font-bold tracking-tight text-white">
-              Tesla360
-            </span>
-          </div>
+    <header className="shrink-0 border-b border-white/[0.08] bg-[#080B10] relative z-40">
+      <div className="h-13 px-4 md:px-6 flex items-center justify-between gap-6">
+        {/* Zone 1: Brand Wordmark + Minimal Workspace Selector */}
+        <div className="flex items-center gap-4 shrink-0">
+          <span className="font-display text-base font-semibold tracking-[0.14em] uppercase text-white whitespace-nowrap shrink-0">
+            TESLA360
+          </span>
 
-          <div
-            className="flex items-center gap-0.5 bg-[#141821] border border-[#232A38] p-0.5 rounded-lg shrink-0"
-            role="group"
-            aria-label="Workspace Switcher"
-          >
+          <span className="h-4 w-px bg-white/[0.1]" aria-hidden="true" />
+
+          <div ref={workspaceRef} className="relative">
             <button
               type="button"
-              onClick={() => onChangeWorkspaceMode('cockpit')}
-              aria-pressed={workspaceMode === 'cockpit'}
-              data-testid="workspace-cockpit-btn"
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                workspaceMode === 'cockpit'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              onClick={() => setWorkspaceMenuOpen((o) => !o)}
+              aria-expanded={workspaceMenuOpen}
+              aria-haspopup="menu"
+              data-testid="workspace-switcher-trigger"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 hover:text-white transition-colors whitespace-nowrap cursor-pointer py-1"
             >
-              <Compass className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Live Cockpit</span>
+              <span>{activeWorkspace.label}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
             </button>
-            <button
-              type="button"
-              onClick={() => onChangeWorkspaceMode('hub')}
-              aria-pressed={workspaceMode === 'hub'}
-              data-testid="workspace-hub-btn"
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                workspaceMode === 'hub'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Tesla360 Hub</span>
-            </button>
-          </div>
 
-          {workspaceMode === 'cockpit' && (
-            <div
-              className="hidden xl:flex items-center gap-1 text-xs font-mono-tabular text-slate-500"
-              aria-label={`Vehicle gear ${gear}, ${acceleration.label}`}
-              data-testid="gear-status-strip"
-              data-accel-state={acceleration.state}
-            >
-              {(['P', 'R', 'N', 'D'] as GearState[]).map((g) => (
-                <span
-                  key={g}
-                  data-active-gear={g === gear ? 'true' : undefined}
-                  className={
-                    g === gear
-                      ? `${gearStyle.activeClass} transition-colors duration-300`
-                      : 'px-1 py-0.5 text-slate-600'
-                  }
-                >
-                  {g}
-                </span>
-              ))}
-            </div>
-          )}
+            {workspaceMenuOpen && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-2 w-52 rounded-xl bg-[#0D1119] border border-white/[0.12] shadow-2xl py-1.5 z-50"
+              >
+                {WORKSPACE_OPTIONS.map((opt) => {
+                  const active = workspaceMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitem"
+                      data-testid={`workspace-${opt.id}-btn`}
+                      onClick={() => {
+                        onChangeWorkspaceMode(opt.id);
+                        setWorkspaceMenuOpen(false);
+                      }}
+                      className={`w-full text-left px-3.5 py-2 text-xs font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                        active
+                          ? 'text-white bg-white/[0.08]'
+                          : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {active && <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Zone 2: Clean Single-Line Cockpit View Links (when in Cockpit Mode) */}
+        {/* Zone 2: Clean Single-Line Cockpit Navigation (Text Links with Crisp Active Indicator) */}
         {workspaceMode === 'cockpit' && (
-          <nav aria-label="Cockpit Views" className="hidden lg:flex items-center gap-4">
+          <nav aria-label="Cockpit Views" className="hidden lg:flex items-center gap-7">
             {LAYOUT_MODES.map((m) => {
               const active = layoutMode === m.id;
               return (
@@ -238,158 +253,280 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
                   type="button"
                   onClick={() => onChangeLayout(m.id)}
                   aria-pressed={active}
-                  className={`text-xs font-medium py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'text-white border-[#3B82F6]'
-                      : 'text-slate-400 border-transparent hover:text-slate-200'
+                  data-testid={`nav-layout-${m.id}`}
+                  className={`relative text-[13px] font-medium py-3.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
                   {m.label}
+                  {active && (
+                    <span
+                      className="absolute inset-x-0 bottom-0 h-[2px] bg-white rounded-full"
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
           </nav>
         )}
 
-        {/* Zone 3: Utility Controls & Account Trigger */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Zone 3: Calm Live Hardware Status + Compact Cockpit Controls */}
+        <div className="flex items-center gap-4 shrink-0">
           {workspaceMode === 'cockpit' && (
-            <>
-              <button
-                type="button"
-                onClick={onToggleFloatingMini}
-                aria-pressed={floatingMiniMode !== 'none'}
-                data-testid="toggle-mini-screen-btn"
-                title="Open freely movable floating mini screen"
-                className={`hidden sm:inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  floatingMiniMode !== 'none'
-                    ? 'text-white bg-[#1D4ED8] border-[#3B82F6]'
-                    : 'text-slate-200 bg-[#141821] hover:bg-[#1C222E] border-[#232834]'
-                }`}
+            <div
+              className="hidden md:flex items-center gap-3 text-[11px] font-mono-tabular whitespace-nowrap shrink-0"
+              aria-label="Live sensor and network status"
+            >
+              <span
+                className={`inline-flex items-center gap-1.5 ${gpsStatusColor}`}
+                data-testid="topbar-gps-status"
+                title={`GPS status: ${gpsStatus}`}
               >
-                <PictureInPicture2 className="w-3.5 h-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Mini</span>
-              </button>
+                <Satellite className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>{gpsShortLabel}</span>
+              </span>
 
-              {layoutMode === 'split' && (
-                <button
-                  type="button"
-                  onClick={onToggleSwapPanes}
-                  aria-pressed={swapMainPanes}
-                  data-testid="swap-panes-btn"
-                  title="Swap Main View and India Map sides"
-                  aria-label="Swap left and right main screens"
-                  className={`hidden lg:inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    swapMainPanes
-                      ? 'text-[#38BDF8] bg-[#142033] border-[#38BDF8]/60'
-                      : 'text-slate-300 bg-[#141821] hover:bg-[#1C222E] border-[#232834]'
-                  }`}
-                >
-                  <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-              )}
+              <span className="text-zinc-700" aria-hidden="true">·</span>
 
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                aria-pressed={sidebarVisible}
-                data-testid="toggle-sidebar-btn"
-                aria-label={sidebarVisible ? 'Hide Drive Console screen' : 'Show Drive Console screen'}
-                className={`hidden lg:inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  sidebarVisible
-                    ? 'text-slate-200 bg-[#141821] hover:bg-[#1C222E] border-[#232834]'
-                    : 'text-white bg-[#1D4ED8] hover:bg-[#2563EB] border-[#3B82F6]'
-                }`}
+              <span
+                className={`inline-flex items-center gap-1.5 ${cameraStatusColor}`}
+                data-testid="topbar-camera-status"
+                title={`Camera status: ${cameraStatus}`}
               >
-                <PanelRight className="w-3.5 h-3.5" aria-hidden="true" />
-                <span className="hidden xl:inline">{sidebarVisible ? 'Console' : 'Show'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={nextWeather}
-                aria-label={`Weather condition: ${activeWeather.label}. Click to cycle.`}
-                className="hidden sm:flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-200 bg-[#141821] hover:bg-[#1C222E] border border-[#232834] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {activeWeather.icon}
-                <span className="hidden xl:inline">{activeWeather.label}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onToggleVoiceAlerts}
-                aria-pressed={voiceAlertsEnabled}
-                data-testid="toggle-voice-btn"
-                title={voiceAlertsEnabled ? 'Disable voice safety alerts' : 'Enable voice safety alerts'}
-                aria-label={voiceAlertsEnabled ? 'Disable voice safety alerts' : 'Enable voice safety alerts'}
-                className={`hidden sm:inline-flex p-1.5 text-slate-300 border rounded-lg transition-colors shrink-0 cursor-pointer ${
-                  voiceAlertsEnabled
-                    ? 'bg-[#122638] border-[#38BDF8]/60 text-[#38BDF8]'
-                    : 'bg-[#141821] hover:bg-[#1C222E] border-[#232834] text-slate-500'
-                }`}
-              >
-                {voiceAlertsEnabled ? (
-                  <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                {cameraStatus === 'live' ? (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" aria-hidden="true" />
                 ) : (
-                  <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
+                  <Camera className="w-3 h-3 shrink-0" aria-hidden="true" />
                 )}
-              </button>
+                <span>{cameraShortLabel}</span>
+              </span>
 
-              <button
-                type="button"
-                onClick={onToggleSound}
-                aria-label={soundEnabled ? 'Mute safety chimes' : 'Enable safety chimes'}
-                className="hidden sm:inline-flex p-1.5 text-slate-300 bg-[#141821] hover:bg-[#1C222E] border border-[#232834] rounded-lg transition-colors shrink-0 cursor-pointer"
+              <span className="hidden xl:inline text-zinc-700" aria-hidden="true">·</span>
+
+              <span
+                className={`hidden xl:inline-flex items-center gap-1.5 ${
+                  networkOnline ? 'text-zinc-400' : 'text-rose-400'
+                }`}
+                data-testid="topbar-network-status"
               >
-                {soundEnabled ? (
-                  <Volume2 className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                {networkOnline ? (
+                  <Wifi className="w-3 h-3 shrink-0" aria-hidden="true" />
                 ) : (
-                  <VolumeX className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                  <WifiOff className="w-3 h-3 shrink-0" aria-hidden="true" />
                 )}
-              </button>
-            </>
+                <span>{networkOnline ? 'Online' : 'Offline'}</span>
+              </span>
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={onOpenAccount}
-            data-testid="topbar-account-btn"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 bg-[#141821] hover:bg-[#1C222E] border border-[#232A38] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <UserCheck
-              className={`w-3.5 h-3.5 ${authUser ? 'text-emerald-400' : 'text-slate-400'}`}
-              aria-hidden="true"
-            />
-            <span className="hidden sm:inline max-w-[100px] truncate">
-              {authUser ? authUser.name.split(' ')[0] : 'Sign In'}
-            </span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {workspaceMode === 'cockpit' && (
+              <>
+                {/* Consolidated Cockpit Display & Audio Settings Popover */}
+                <div ref={prefsRef} className="relative hidden sm:block">
+                  <button
+                    type="button"
+                    onClick={() => setPrefsOpen((o) => !o)}
+                    aria-expanded={prefsOpen}
+                    aria-label="Cockpit display and audio controls"
+                    data-testid="topbar-prefs-btn"
+                    className={`p-2 rounded-lg border transition-colors cursor-pointer ${
+                      prefsOpen
+                        ? 'bg-white/[0.1] border-white/[0.2] text-white'
+                        : 'bg-transparent border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+
+                  {prefsOpen && (
+                    <div className="absolute right-0 top-full mt-2 w-64 rounded-xl bg-[#0D1119] border border-white/[0.12] shadow-2xl p-3 space-y-3 z-50">
+                      <div className="text-[11px] font-medium text-zinc-400">Cockpit Environment</div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {WEATHERS.map((w) => {
+                          const active = w.id === weather;
+                          return (
+                            <button
+                              key={w.id}
+                              type="button"
+                              onClick={() => onChangeWeather(w.id)}
+                              className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-white text-black border-white'
+                                  : 'bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.07]'
+                              }`}
+                            >
+                              {w.icon}
+                              <span>{w.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={onToggleVoiceAlerts}
+                          data-testid="toggle-voice-btn"
+                          className="w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg hover:bg-white/[0.05] text-zinc-200 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            {voiceAlertsEnabled ? (
+                              <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <MicOff className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
+                            )}
+                            <span>Voice Safety Alerts</span>
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-zinc-400">
+                            {voiceAlertsEnabled ? 'On' : 'Off'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onToggleSound}
+                          className="w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg hover:bg-white/[0.05] text-zinc-200 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            {soundEnabled ? (
+                              <Volume2 className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <VolumeX className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
+                            )}
+                            <span>Cockpit Chimes</span>
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-zinc-400">
+                            {soundEnabled ? 'On' : 'Off'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleFloatingMini();
+                            setPrefsOpen(false);
+                          }}
+                          data-testid="toggle-mini-screen-btn"
+                          className="w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg hover:bg-white/[0.05] text-zinc-200 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <PictureInPicture2 className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
+                            <span>Floating Mini Window</span>
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-zinc-400">
+                            {floatingMiniMode !== 'none' ? 'Open' : 'Off'}
+                          </span>
+                        </button>
+
+                        {layoutMode === 'split' && (
+                          <button
+                            type="button"
+                            onClick={onToggleSwapPanes}
+                            data-testid="swap-panes-btn"
+                            className="w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg hover:bg-white/[0.05] text-zinc-200 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <ArrowLeftRight className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
+                              <span>Swap Split Panes</span>
+                            </span>
+                            <span className="font-mono-tabular text-[11px] text-zinc-400">
+                              {swapMainPanes ? 'Swapped' : 'Default'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  aria-pressed={sidebarVisible}
+                  data-testid="toggle-sidebar-btn"
+                  aria-label={sidebarVisible ? 'Hide Side Panel' : 'Show Side Panel'}
+                  title={sidebarVisible ? 'Hide Side Panel' : 'Show Side Panel'}
+                  className={`hidden lg:inline-flex items-center gap-1.5 p-2 rounded-lg border transition-colors cursor-pointer ${
+                    sidebarVisible
+                      ? 'bg-transparent border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05]'
+                      : 'bg-white text-black border-white'
+                  }`}
+                >
+                  <PanelRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenAccount}
+              data-testid="topbar-account-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-zinc-200 bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.1] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <UserCheck
+                className={`w-3.5 h-3.5 ${authUser ? 'text-emerald-400' : 'text-zinc-400'}`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline max-w-[96px] truncate">
+                {authUser ? authUser.name.split(' ')[0] : 'Sign In'}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Mobile Pane Bar (< lg, Cockpit Mode only) */}
+      {/* Compact Mobile Hardware Status + Navigation (< lg, Cockpit Mode only) */}
       {workspaceMode === 'cockpit' && (
-        <nav
-          aria-label="Mobile Cockpit Panes"
-          className="flex lg:hidden items-center gap-1 px-2 py-1 border-t border-[#1A1F2A] bg-[#0B0E14]"
-        >
-          {MOBILE_PANES.map((p) => {
-            const active = mobilePane === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => onChangeMobilePane(p.id)}
-                aria-pressed={active}
-                className={`flex-1 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate cursor-pointer ${
-                  active ? 'bg-[#3B82F6] text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </nav>
+        <div className="lg:hidden border-t border-white/[0.06] bg-[#06080C]">
+          <div
+            className="flex md:hidden items-center justify-between gap-2 px-4 py-1.5 text-[10.5px] font-mono-tabular border-b border-white/[0.05]"
+            aria-label="Mobile live hardware status"
+          >
+            <span className={`inline-flex items-center gap-1.5 ${gpsStatusColor}`}>
+              <Satellite className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>{gpsShortLabel}</span>
+            </span>
+            <span className={`inline-flex items-center gap-1.5 ${cameraStatusColor}`}>
+              {cameraStatus === 'live' ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" aria-hidden="true" />
+              ) : (
+                <Camera className="w-3 h-3 shrink-0" aria-hidden="true" />
+              )}
+              <span>{cameraShortLabel}</span>
+            </span>
+            <span className={`inline-flex items-center gap-1 ${networkOnline ? 'text-zinc-400' : 'text-rose-400'}`}>
+              {networkOnline ? (
+                <Wifi className="w-3 h-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <WifiOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+              )}
+              <span>{activeWeather.label}</span>
+            </span>
+          </div>
+
+          <nav aria-label="Mobile Cockpit Panes" className="flex items-center px-2 py-1.5 gap-1">
+            {MOBILE_PANES.map((p) => {
+              const active = mobilePane === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => onChangeMobilePane(p.id)}
+                  aria-pressed={active}
+                  data-testid={`mobile-pane-${p.id}`}
+                  className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap truncate cursor-pointer ${
+                    active ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
       )}
     </header>
   );
