@@ -1,5 +1,13 @@
 Tesla360
 
+cd D:\Tesla360-main
+bun install
+bun pm ls | Select-String tsx
+bun add -d tsx
+bun run dev
+
+
+
 Open The Project
 cd D:\Tesla360
 node -v
