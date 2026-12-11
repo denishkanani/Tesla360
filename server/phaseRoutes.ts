@@ -27,7 +27,6 @@ import {
   detectVehicleHealthAnomalies,
   fitOnlineRidgeEvModel,
 } from '../src/utils/automotiveEngine.ts';
-import { LOCAL_MODEL_REGISTRY } from '../src/utils/localAiEngine.ts';
 import {
   buildAdajanToPalRtoGraph,
   DirectedRoadGraph,
@@ -623,19 +622,34 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
       uptimeSeconds: Math.round((Date.now() - deps.bootedAtMs) / 1000),
       nodeVersion: process.version,
       externalApiKeysRequired: false,
-      neuralAiModelsUsed: true,
-      localAiRuntime: {
-        mode: 'hybrid_tfjs_onnx_classical',
+      neuralAiModelsUsed: false,
+      classicalCvRuntime: {
+        mode: 'deterministic_classical_cv',
+        neuralModelsUsed: false,
         externalApiKeysRequired: false,
-        wasmAssetsLocal: true,
         pythonBridgeConnected: perception.available,
-        models: LOCAL_MODEL_REGISTRY.map((m) => ({
-          id: m.id,
-          name: m.name,
-          version: m.version,
-          framework: m.framework,
-          license: m.license,
-        })),
+        modules: [
+          {
+            id: 'classical-frame-differencing',
+            name: 'Optical CV Detector',
+            method: 'Sobel / Frame Differencing + Alpha-Beta Tracker',
+          },
+          {
+            id: 'ipm-road-geometry',
+            name: 'Lane & Hazard Geometry',
+            method: 'IPM Edge Contrast & Shadow-Rejected Pothole Filter',
+          },
+          {
+            id: 'classical-anpr-5x7',
+            name: 'Privacy-First ANPR',
+            method: '5x7 NCC Template Match + Indian RTO/BH + HMAC-SHA256',
+          },
+          {
+            id: 'ridge-range-analytics',
+            name: 'EV Range Analytics',
+            method: 'Deterministic Closed-Form Ridge Regression & Z-Score',
+          },
+        ],
       },
       database: dbMetrics,
       perceptionBackend: perception,

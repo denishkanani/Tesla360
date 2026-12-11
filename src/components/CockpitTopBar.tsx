@@ -9,7 +9,7 @@ import {
   Mic,
   MicOff,
   Moon,
-  PanelRight,
+  PanelLeft,
   PictureInPicture2,
   Satellite,
   SlidersHorizontal,
@@ -88,7 +88,7 @@ const LAYOUT_MODES: Array<{ id: CockpitLayoutMode; label: string }> = [
 const MOBILE_PANES: Array<{ id: 'reality' | 'map' | 'camera' | 'controls'; label: string }> = [
   { id: 'map', label: 'Map' },
   { id: 'camera', label: 'Camera' },
-  { id: 'controls', label: 'Controls' },
+  { id: 'controls', label: 'Route' },
   { id: 'reality', label: '3D' },
 ];
 
@@ -464,15 +464,15 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
                   onClick={onToggleSidebar}
                   aria-pressed={sidebarVisible}
                   data-testid="toggle-sidebar-btn"
-                  aria-label={sidebarVisible ? 'Hide Side Panel' : 'Show Side Panel'}
-                  title={sidebarVisible ? 'Hide Side Panel' : 'Show Side Panel'}
+                  aria-label={sidebarVisible ? 'Hide Navigation Panel' : 'Show Navigation Panel'}
+                  title={sidebarVisible ? 'Hide Navigation Panel' : 'Show Navigation Panel'}
                   className={`hidden lg:inline-flex items-center gap-1.5 p-2 rounded-lg border transition-colors cursor-pointer ${
                     sidebarVisible
                       ? 'bg-transparent border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05]'
                       : 'bg-white text-black border-white'
                   }`}
                 >
-                  <PanelRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  <PanelLeft className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               </>
             )}

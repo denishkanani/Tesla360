@@ -325,8 +325,20 @@ export function createDefaultPreferences(): PersonalizedPreferences {
     showTrafficLayer: true,
     favoritePlaces: [],
     recentPlaces: [],
+    homePlace: null,
+    workPlace: null,
     placeVisitCounts: {},
   };
+}
+
+export function setSavedAnchorPlace(
+  prefs: PersonalizedPreferences,
+  kind: 'home' | 'work',
+  place: RealPlace | null
+): PersonalizedPreferences {
+  return kind === 'home'
+    ? { ...prefs, homePlace: place }
+    : { ...prefs, workPlace: place };
 }
 
 export function recordPlaceVisit(

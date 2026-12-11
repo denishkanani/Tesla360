@@ -202,7 +202,7 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                    <span>Local AI, Safety &amp; Privacy Guardrails</span>
+                    <span>Deterministic CV, Safety &amp; Privacy Guardrails</span>
                   </span>
                   <span className="font-mono-tabular text-[11px] text-zinc-400">
                     Uptime {diag.uptimeSeconds}s
@@ -216,9 +216,9 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
-                    <span className="text-zinc-400">Local AI Models</span>
-                    <span className="text-sky-300 font-semibold">
-                      {diag.localAiRuntime?.models?.length ?? 5} Active
+                    <span className="text-zinc-400">Neural / ML Runtimes</span>
+                    <span className={!diag.neuralAiModelsUsed ? 'text-emerald-400 font-semibold' : 'text-rose-400'}>
+                      {!diag.neuralAiModelsUsed ? '0 Active (Classical CV)' : 'Enabled'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
@@ -242,9 +242,9 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                     </span>
                   </div>
                 </div>
-                {diag.localAiRuntime?.models && (
+                {diag.classicalCvRuntime?.modules && (
                   <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.06]">
-                    Local Runtime: {diag.localAiRuntime.models.map((m) => `${m.name.split(' (')[0]} v${m.version}`).join(' · ')}
+                    Pipeline: {diag.classicalCvRuntime.modules.map((m) => `${m.name} (${m.method})`).join(' · ')}
                   </div>
                 )}
               </div>

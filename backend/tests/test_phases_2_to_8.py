@@ -22,16 +22,14 @@ from perception.camera_manager import (
     BoundedFrameQueue,
     MultiCameraManager,
 )
-from perception.classical_detector import classify_contour_geometry, evaluate_hsv_signal_counts
+from perception.classical_detector import (
+    ClassicalObjectDetector,
+    classify_contour_geometry,
+    evaluate_hsv_signal_counts,
+)
 from perception.depth_estimator import compute_stereo_distance_from_disparity, estimate_object_depth
 from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence, verify_nmea_checksum
 from perception.hardware_hal import probe_hardware_hal
-from perception.local_ai_detector import (
-    LOCAL_AI_MODEL_REGISTRY,
-    LocalRoadPerceptionManager,
-    normalize_perception_class,
-    select_local_compute_device,
-)
 from perception.tracker import MultiObjectTracker, RawDetection, associate_tracks_across_cameras
 from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
@@ -202,16 +200,9 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertEqual(cal["dataStatus"], "live_camera")
         self.assertGreater(cal["confidence"], 0.7)
 
-    def test_local_ai_detector_depth_hal_and_cross_camera_tracking(self) -> None:
-        self.assertEqual(normalize_perception_class("person", 0.85), ("pedestrian", "vulnerable_user"))
-        self.assertEqual(normalize_perception_class("scooter", 0.80), ("scooter", "vehicle"))
-        self.assertEqual(normalize_perception_class("car", 0.20), ("unknown_object", "unknown"))
-        self.assertIn(select_local_compute_device("cpu"), ("cpu",))
-        self.assertGreaterEqual(len(LOCAL_AI_MODEL_REGISTRY), 2)
-
-        mgr = LocalRoadPerceptionManager(preferred_device="cpu")
-        st = mgr.status().to_dict()
-        self.assertEqual(st["externalApiKeysRequired"], False)
+    def test_classical_detector_depth_hal_and_cross_camera_tracking(self) -> None:
+        detector = ClassicalObjectDetector()
+        self.assertIsNotNone(detector)
 
         # Stereo disparity math + unavailable fallback
         stereo_ok = compute_stereo_distance_from_disparity(focal_px=900.0, baseline_m=0.12, disparity_px=9.0)
@@ -250,8 +241,23 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertEqual(len(xlinks), 1)
         self.assertEqual(xlinks[0]["cameraA"], "front_main")
 
-    def test_zero_paid_external_cloud_api_imports_in_backend_python(self) -> None:
-        forbidden_cloud = ("google.generativeai", "gemini", "openai", "anthropic", "googlemaps", "boto3")
+    def test_zero_paid_external_cloud_and_neural_ml_imports_in_backend_python(self) -> None:
+        forbidden = (
+            "google.generativeai",
+            "gemini",
+            "openai",
+            "anthropic",
+            "googlemaps",
+            "boto3",
+            "tensorflow",
+            "torch",
+            "ultralytics",
+            "onnxruntime",
+            "pytesseract",
+            "keras",
+            "transformers",
+            "easyocr",
+        )
         for py_file in BACKEND_DIR.rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             imported = []
@@ -261,8 +267,11 @@ class TestPhase2To8Python(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported.append(node.module.lower())
             for mod in imported:
-                for bad in forbidden_cloud:
-                    self.assertNotIn(bad, mod, f"Forbidden paid/cloud SDK import '{mod}' in {py_file}")
+                for bad in forbidden:
+                    self.assertFalse(
+                        mod == bad or mod.startswith(f"{bad}."),
+                        f"Forbidden paid/cloud/neural SDK import '{mod}' in {py_file}",
+                    )
 
 
 if __name__ == "__main__":

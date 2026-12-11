@@ -387,7 +387,7 @@ test('Backend Integration: scoped record ownership tokens & SQLite transaction r
   }
 });
 
-test('Backend Integration: /api/diagnostics/system confirms zero external API keys, local AI runtime, anprSecurity retention, and HAL', async () => {
+test('Backend Integration: /api/diagnostics/system confirms zero external API keys, classical CV runtime, anprSecurity retention, and HAL', async () => {
   await withTestServer(async (baseUrl) => {
     const res = await fetch(`${baseUrl}/api/diagnostics/system`);
     assert.equal(res.status, 200);
@@ -395,10 +395,11 @@ test('Backend Integration: /api/diagnostics/system confirms zero external API ke
     const json = JSON.parse(text) as {
       externalApiKeysRequired: boolean;
       neuralAiModelsUsed: boolean;
-      localAiRuntime: {
+      classicalCvRuntime: {
         mode: string;
+        neuralModelsUsed: boolean;
         externalApiKeysRequired: boolean;
-        models: Array<{ id: string }>;
+        modules: Array<{ id: string }>;
       };
       hardwareHal: { readOnlyEnforcement: boolean };
       anprSecurity: { algorithm: string; rawPlatePersistenceAllowed: boolean; retentionHours: number };
@@ -411,9 +412,10 @@ test('Backend Integration: /api/diagnostics/system confirms zero external API ke
       };
     };
     assert.equal(json.externalApiKeysRequired, false);
-    assert.equal(json.neuralAiModelsUsed, true);
-    assert.equal(json.localAiRuntime.externalApiKeysRequired, false);
-    assert.ok(json.localAiRuntime.models.length >= 4);
+    assert.equal(json.neuralAiModelsUsed, false);
+    assert.equal(json.classicalCvRuntime.neuralModelsUsed, false);
+    assert.equal(json.classicalCvRuntime.externalApiKeysRequired, false);
+    assert.ok(json.classicalCvRuntime.modules.length >= 4);
     assert.equal(json.hardwareHal.readOnlyEnforcement, true);
     assert.equal(json.security.zeroExternalApiKeys, true);
     assert.equal(json.security.vehicleActuationDisabled, true);

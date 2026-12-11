@@ -937,3 +937,58 @@ export class ClassicalBrowserDetector {
     this.tracker.reset();
   }
 }
+
+interface TemporalBucket {
+  emaConfidence: number;
+  streakFrames: number;
+  lastTimestampMs: number;
+}
+
+/**
+ * Deterministic exponential-moving-average confidence smoother across consecutive video frames.
+ */
+export class TemporalConfidenceSmoother {
+  private buckets = new Map<string, TemporalBucket>();
+
+  smooth(
+    className: DetectedObjectClass,
+    bboxNorm: [number, number, number, number],
+    rawConfidence: number,
+    timestampMs = Date.now()
+  ): { confidence: number; streakFrames: number } {
+    const cx = Math.round((bboxNorm[0] + bboxNorm[2] * 0.5) * 16);
+    const cy = Math.round((bboxNorm[1] + bboxNorm[3] * 0.5) * 16);
+    const key = `${className}:${cx}:${cy}`;
+    const clampedConf = Math.max(0.05, Math.min(0.99, rawConfidence));
+    const prev = this.buckets.get(key);
+    if (!prev || timestampMs - prev.lastTimestampMs > 1600) {
+      this.buckets.set(key, {
+        emaConfidence: clampedConf,
+        streakFrames: 1,
+        lastTimestampMs: timestampMs,
+      });
+      return { confidence: Number(clampedConf.toFixed(2)), streakFrames: 1 };
+    }
+    const nextEma = prev.emaConfidence * 0.62 + clampedConf * 0.38;
+    const nextStreak = Math.min(120, prev.streakFrames + 1);
+    this.buckets.set(key, {
+      emaConfidence: nextEma,
+      streakFrames: nextStreak,
+      lastTimestampMs: timestampMs,
+    });
+    return { confidence: Number(nextEma.toFixed(2)), streakFrames: nextStreak };
+  }
+
+  prune(nowMs = Date.now()): void {
+    for (const [key, val] of this.buckets.entries()) {
+      if (nowMs - val.lastTimestampMs > 2500) {
+        this.buckets.delete(key);
+      }
+    }
+  }
+
+  reset(): void {
+    this.buckets.clear();
+  }
+}
+

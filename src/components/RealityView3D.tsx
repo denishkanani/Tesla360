@@ -1201,8 +1201,6 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
                 ? '360° Parking Assist'
                 : props.visionSource === 'fastapi_cv'
                 ? 'Live OpenCV Backend · FSD'
-                : props.visionSource === 'local_ai_hybrid'
-                ? 'Live Local Neural AI · FSD'
                 : props.visionSource === 'browser_cv'
                 ? 'Live Optical CV · FSD'
                 : 'FSD (Supervised) · Standby'}

@@ -110,7 +110,6 @@ export type GpsAccuracyTier = 'high' | 'moderate' | 'poor' | 'none';
 export type VisionEngineSource =
   | 'standby'
   | 'browser_cv'
-  | 'local_ai_hybrid'
   | 'fastapi_cv';
 
 export type GpsSourceMode = 'waiting' | 'live_device' | 'manual_origin';
@@ -168,7 +167,6 @@ export type DetectedObjectClass =
 
 export type ResolutionPreset = '640x480' | '1280x720' | '1920x1080';
 export type TargetFpsOption = 15 | 24 | 30;
-export type LocalAiBackendType = 'auto' | 'webgpu' | 'webgl' | 'wasm' | 'cpu';
 export type MovementDirectionLabel =
   | 'approaching'
   | 'receding'
@@ -499,6 +497,8 @@ export interface PersonalizedPreferences {
   showTrafficLayer: boolean;
   favoritePlaces: RealPlace[];
   recentPlaces: RealPlace[];
+  homePlace?: RealPlace | null;
+  workPlace?: RealPlace | null;
   placeVisitCounts: Record<string, number>;
   /** Learned hourly congestion ratio (0..2.5) keyed by corridorKey -> hour(0..23) */
   corridorCongestionHistory?: Record<string, Record<number, { avgRatio: number; samples: number }>>;

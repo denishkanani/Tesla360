@@ -11,6 +11,7 @@ import L from 'leaflet';
 import { Compass, Eye, Layers, MapPin, Zap } from 'lucide-react';
 import type { EvChargingStation } from '../types/platform';
 import type { LatLngLiteral, LiveRoadContext, PassByTrackerState } from '../types/trip';
+import { resolveOsmTileConfig } from '../utils/osmConfig';
 
 interface MapSyncedRealViewProps {
   position: LatLngLiteral | null;
@@ -97,6 +98,14 @@ export const MapSyncedRealView: React.FC<MapSyncedRealViewProps> = ({
   const targetZoom = position ? (zoomMode === 'street' ? 18 : 16) : 5;
 
   const headingIcon = useMemo(() => createSyncHeadingIcon(headingDeg), [headingDeg]);
+  const tileConfig = useMemo(
+    () =>
+      resolveOsmTileConfig({
+        VITE_OSM_TILE_URL: import.meta.env.VITE_OSM_TILE_URL as string | undefined,
+        VITE_OSM_TILE_ATTRIBUTION: import.meta.env.VITE_OSM_TILE_ATTRIBUTION as string | undefined,
+      }),
+    []
+  );
 
   const activeRoad =
     passByState?.currentRoadName ??
@@ -118,9 +127,9 @@ export const MapSyncedRealView: React.FC<MapSyncedRealViewProps> = ({
         className="w-full h-full z-0 bg-[#0B0D11]"
       >
         <TileLayer
-          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          maxZoom={19}
+          url={tileConfig.url}
+          attribution={tileConfig.attribution}
+          maxZoom={tileConfig.maxZoom}
         />
         <SyncResizeObserver />
         <SyncMapFollower center={activeCenter} zoom={targetZoom} />

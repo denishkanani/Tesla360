@@ -4,7 +4,3 @@ pydantic>=2.9.0,<3.0.0
 opencv-python>=4.10.0,<5.0.0
 numpy>=1.26.0,<3.0.0
 websockets>=13.0,<15.0
-# Optional local on-device AI/ML inference packages (zero external API keys required):
-# onnxruntime>=1.18.0,<2.0.0      # MIT License (local YOLOX / MobileNet ONNX CPU/CUDA inference)
-# pytesseract>=0.3.13,<0.4.0     # Apache-2.0 License (local Tesseract OCR wrapper)
-# scikit-learn>=1.5.0,<2.0.0     # BSD-3-Clause (local statistical anomaly / regression models)

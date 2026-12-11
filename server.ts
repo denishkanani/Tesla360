@@ -290,15 +290,30 @@ async function startServer() {
 
   // Baseline security headers (avoid X-Frame-Options/frame-ancestors 'none' so AI Studio preview iframe works cleanly)
   const scriptSrcDirective = IS_PROD
-    ? "script-src 'self' 'wasm-unsafe-eval'"
-    : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'";
+    ? "script-src 'self'"
+    : "script-src 'self' 'unsafe-inline'";
+  let customTileOrigin = '';
+  try {
+    const tileEnv = (process.env.VITE_OSM_TILE_URL ?? '').trim();
+    if (tileEnv) {
+      const parsed = new URL(tileEnv.replace(/\{[zxy]\}/g, '0'));
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        customTileOrigin = ` ${parsed.origin}`;
+      }
+    }
+  } catch {
+    customTileOrigin = '';
+  }
+  const devPerceptionConnect = IS_PROD
+    ? ''
+    : ' http://localhost:8000 ws://localhost:8000 http://127.0.0.1:8000 ws://127.0.0.1:8000';
   const cspHeader = [
     "default-src 'self'",
     scriptSrcDirective,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' data: https://fonts.gstatic.com",
-    "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.openstreetmap.org",
-    "connect-src 'self' ws: wss: http://127.0.0.1:8000 ws://127.0.0.1:8000 https://nominatim.openstreetmap.org https://overpass-api.de https://router.project-osrm.org",
+    `img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.openstreetmap.org${customTileOrigin}`,
+    `connect-src 'self' ws: wss:${devPerceptionConnect} https://nominatim.openstreetmap.org https://overpass-api.de https://router.project-osrm.org`,
     "media-src 'self' blob:",
     "worker-src 'self' blob:",
     "object-src 'none'",

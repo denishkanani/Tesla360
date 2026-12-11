@@ -18,7 +18,6 @@ import {
   CameraSlot,
   CameraVisibilityEstimate,
   DetectedPerceptionObject,
-  LocalAiBackendType,
   ResolutionPreset,
   TargetFpsOption,
   VisionEngineSource,
@@ -48,20 +47,15 @@ import {
 } from '../utils/multiCameraManager';
 import {
   ClassicalBrowserDetector,
+  TemporalConfidenceSmoother,
   associateTracksAcrossCameras,
 } from '../utils/classicalVisionEngine';
 import {
   MultiFrameAnprConsensus,
   associatePlateWithVehicleTrack,
-  recognizePlateWithLocalTesseract,
   runClassicalAnprOnRgba,
   type AnprCandidateResult,
 } from '../utils/anprEngine';
-import {
-  LocalNeuralInferenceManager,
-  TemporalConfidenceSmoother,
-  detectHardwareAcceleratorSupport,
-} from '../utils/localAiEngine';
 import {
   computeCameraTrafficIntelligence,
   type CameraTrafficIntelligence,
@@ -90,6 +84,7 @@ export interface CameraControlHandle {
 interface LiveCameraFeedProps {
   activeSlot: CameraSlot;
   autoStartSignal: boolean;
+  startCameraRequestNonce?: number;
   minConfidence?: number;
   strictLiveness?: boolean;
   egoSpeedKmh?: number | null;
@@ -149,6 +144,7 @@ const SLOTS: Array<{ id: CameraSlot; label: string }> = [
 export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   activeSlot,
   autoStartSignal,
+  startCameraRequestNonce = 0,
   minConfidence = 0.45,
   strictLiveness = true,
   egoSpeedKmh = null,
@@ -226,25 +222,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   });
   const [pythonBackendConnected, setPythonBackendConnected] = useState<boolean>(false);
   const [backendConnectionNote, setBackendConnectionNote] = useState<string>(
-    'Python CV Server Offline · Local On-Device Hybrid AI Ready'
+    'Python CV Server Offline · Browser Deterministic Optical CV Ready'
   );
   const [sensorDrawerOpen, setSensorDrawerOpen] = useState<boolean>(false);
   const [surroundGridOpen, setSurroundGridOpen] = useState<boolean>(false);
-  const [aiMode, setAiMode] = useState<'hybrid_coco_ssd' | 'classical_cv'>('hybrid_coco_ssd');
-  const [preferredBackend, setPreferredBackend] = useState<LocalAiBackendType>('auto');
-  const [aiStats, setAiStats] = useState<{
-    activeBackend: string;
-    modelId: string;
-    latencyMs: number;
-    fps: number;
-    loaded: boolean;
-  }>({
-    activeBackend: 'browser-classical-cv',
-    modelId: 'tfjs-coco-ssd-mobilenet-v2',
-    latencyMs: 0,
-    fps: 0,
-    loaded: false,
-  });
+  const [preferredCvMode, setPreferredCvMode] = useState<'auto' | 'browser_only'>('auto');
   const [crossCamMatchesCount, setCrossCamMatchesCount] = useState<number>(0);
   const [anprResult, setAnprResult] = useState<AnprCandidateResult | null>(null);
   const [anprConsensusCount, setAnprConsensusCount] = useState<number>(0);
@@ -252,11 +234,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const [cameraTraffic, setCameraTraffic] = useState<CameraTrafficIntelligence | null>(null);
   const multiCamRef = useRef<MultiCameraManager>(new MultiCameraManager(120));
   const classicalDetectorRef = useRef<ClassicalBrowserDetector>(new ClassicalBrowserDetector());
-  const localAiRef = useRef<LocalNeuralInferenceManager>(new LocalNeuralInferenceManager());
   const temporalSmootherRef = useRef<TemporalConfidenceSmoother>(new TemporalConfidenceSmoother());
   const anprConsensusRef = useRef<MultiFrameAnprConsensus>(new MultiFrameAnprConsensus());
-  const neuralBusyRef = useRef<boolean>(false);
-  const ocrBusyRef = useRef<boolean>(false);
+  const handledRequestNonceRef = useRef<number>(0);
   const frameSeqRef = useRef<number>(0);
   const lastTokenizedPlateRef = useRef<string>('');
   const [cameraBindings, setCameraBindings] = useState<CameraSlotBinding[]>(() =>
@@ -270,7 +250,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
   const cameraActive = cameraStatus === 'live';
   const activeCanonicalPosition = normalizeCameraPosition(activeSlot);
-  const hardwareCaps = detectHardwareAcceleratorSupport();
 
   // Probe optional Python perception backend cleanly via Express /api/perception/status (no console connection errors when offline)
   const checkOptionalPythonBackend = useCallback(async (): Promise<{
@@ -508,6 +487,15 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   }, []);
 
   const connectOptionalCvBackend = useCallback(async () => {
+    if (preferredCvMode === 'browser_only') {
+      setPythonBackendConnected(false);
+      setBackendConnectionNote(
+        'Browser Deterministic Optical CV Active · FastAPI Bypassed'
+      );
+      setCvEngineStatus('ready');
+      return;
+    }
+
     const status = await checkOptionalPythonBackend();
     if (!mountedRef.current) return;
     setPythonBackendConnected(status.available);
@@ -521,7 +509,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           wsRef.current = null;
           setPythonBackendConnected(false);
           setBackendConnectionNote(
-            'Python CV Server Offline · Running Local On-Device Hybrid AI'
+            'Python CV Server Offline · Running Deterministic Browser Optical CV'
           );
           setCvEngineStatus('ready');
         };
@@ -531,7 +519,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             wsRef.current = null;
             setPythonBackendConnected(false);
             setBackendConnectionNote(
-              'Python CV Server Offline · Running Local On-Device Hybrid AI'
+              'Python CV Server Offline · Running Deterministic Browser Optical CV'
             );
             setCvEngineStatus('ready');
           }
@@ -542,13 +530,13 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       } catch {
         setPythonBackendConnected(false);
         setBackendConnectionNote(
-          'Python CV Server Offline · Running Local On-Device Hybrid AI'
+          'Python CV Server Offline · Running Deterministic Browser Optical CV'
         );
       }
     }
 
     setCvEngineStatus('ready');
-  }, [checkOptionalPythonBackend]);
+  }, [checkOptionalPythonBackend, preferredCvMode]);
 
   const startCameraWithOpts = useCallback(
     async (opts?: {
@@ -832,12 +820,24 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     };
   }, [cameraControlRef, startCamera, stopCamera, handleSwitchFacing, handleSelectDevice, refreshDevices]);
 
-  // Auto-activate live camera only when explicit autoStartSignal activates AND camera is currently standby without error
+  // Auto-activate live camera when explicit autoStartSignal or startCameraRequestNonce triggers
   useEffect(() => {
     if (autoStartSignal && cameraStatus === 'standby' && !cameraError) {
       void startCamera();
     }
   }, [autoStartSignal, cameraStatus, cameraError, startCamera]);
+
+  useEffect(() => {
+    if (
+      startCameraRequestNonce > 0 &&
+      startCameraRequestNonce !== handledRequestNonceRef.current
+    ) {
+      handledRequestNonceRef.current = startCameraRequestNonce;
+      if (cameraStatus !== 'live' && cameraStatus !== 'requesting') {
+        void startCamera();
+      }
+    }
+  }, [startCameraRequestNonce, cameraStatus, startCamera]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1215,68 +1215,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               timestampMs: nowMs,
             });
 
-            // Optional local on-device COCO-SSD neural pass fused with classical CV & temporal smoothing
-            let neuralObjs: DetectedPerceptionObject[] = [];
-            if (aiMode === 'hybrid_coco_ssd' && !neuralBusyRef.current) {
-              neuralBusyRef.current = true;
-              try {
-                const preSnap = localAiRef.current.getSnapshot();
-                if (!preSnap.modelLoaded && !preSnap.modelLoading) {
-                  await localAiRef.current.initialize(preferredBackend);
-                }
-                const det = await localAiRef.current.detectFrame({
-                  sourceElement: video,
-                  frameWidth: video.videoWidth || work.width,
-                  frameHeight: video.videoHeight || work.height,
-                  cameraSlot: activeSlot,
-                  intrinsics: calibrationPresetRef.current,
-                  minConfidence: Math.min(0.32, minConfRef.current),
-                });
-                if (det) {
-                  neuralObjs = det;
-                }
-                const nStats = localAiRef.current.getSnapshot();
-                if (mountedRef.current) {
-                  setAiStats({
-                    activeBackend: nStats.activeBackend,
-                    modelId: nStats.modelVersion,
-                    latencyMs: Math.round(nStats.lastInferenceMs),
-                    fps: Number(nStats.estimatedFps.toFixed(1)),
-                    loaded: nStats.modelLoaded,
-                  });
-                }
-              } catch {
-                // Gracefully retain deterministic classical CV detections when TFJS backend is unavailable
-              } finally {
-                neuralBusyRef.current = false;
-              }
-            }
-
-            // Fuse neural + classical detections via IoU suppression + temporal confidence smoothing
-            const combinedCandidates = [...neuralObjs, ...classicalObjs].sort(
-              (a, b) => b.confidence - a.confidence
-            );
-            const deduped: DetectedPerceptionObject[] = [];
-            for (const cand of combinedCandidates) {
-              const [ax, ay, aw, ah] = cand.bboxNorm;
-              const overlaps = deduped.some((kept) => {
-                if (kept.className !== cand.className) return false;
-                const [bx, by, bw, bh] = kept.bboxNorm;
-                const ix1 = Math.max(ax, bx);
-                const iy1 = Math.max(ay, by);
-                const ix2 = Math.min(ax + aw, bx + bw);
-                const iy2 = Math.min(ay + ah, by + bh);
-                if (ix2 <= ix1 || iy2 <= iy1) return false;
-                const inter = (ix2 - ix1) * (iy2 - iy1);
-                const union = aw * ah + bw * bh - inter;
-                return union > 0 && inter / union > 0.48;
-              });
-              if (!overlaps) {
-                deduped.push(cand);
-              }
-            }
-
-            const smoothedObjects: DetectedPerceptionObject[] = deduped.map((obj) => {
+            const smoothedObjects: DetectedPerceptionObject[] = classicalObjs.map((obj) => {
               const s = temporalSmootherRef.current.smooth(
                 obj.className,
                 obj.bboxNorm,
@@ -1297,7 +1236,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             );
             setCrossCamMatchesCount(crossCamMatches.length);
 
-            // Privacy-first Local ANPR: 5x7 classical + Tesseract WASM multi-frame consensus every 4 frames
+            // Privacy-first Classical ANPR: 5x7 template matching + multi-frame consensus every 4 frames
             frameSeqRef.current += 1;
             if (frameSeqRef.current % 4 === 0) {
               const anpr = runClassicalAnprOnRgba({
@@ -1330,44 +1269,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                   }
                 : { ...anpr, attachedTrackId };
               setAnprResult(finalAnpr);
-
-              // Background local WASM OCR enhancement on cropped high-contrast region
-              if (!ocrBusyRef.current && frameSeqRef.current % 8 === 0 && anpr.bboxNorm) {
-                ocrBusyRef.current = true;
-                const [pbx, pby, pbw, pbh] = anpr.bboxNorm;
-                const cropCanvas = document.createElement('canvas');
-                cropCanvas.width = Math.max(96, Math.round(pbw * work.width));
-                cropCanvas.height = Math.max(32, Math.round(pbh * work.height));
-                const cropCtx = cropCanvas.getContext('2d');
-                if (cropCtx) {
-                  cropCtx.drawImage(
-                    work,
-                    Math.max(0, Math.floor(pbx * work.width)),
-                    Math.max(0, Math.floor(pby * work.height)),
-                    Math.max(24, Math.floor(pbw * work.width)),
-                    Math.max(10, Math.floor(pbh * work.height)),
-                    0,
-                    0,
-                    cropCanvas.width,
-                    cropCanvas.height
-                  );
-                }
-                void recognizePlateWithLocalTesseract(cropCanvas)
-                  .then((tess) => {
-                    if (!mountedRef.current || !tess || !tess.readable || !tess.rawPlate) return;
-                    const cons = anprConsensusRef.current.recordObservation(
-                      attachedTrackId ?? activeCanonicalPosition,
-                      tess.rawPlate,
-                      tess.confidence
-                    );
-                    setAnprConsensusCount(cons.votes);
-                    setAnprResult({ ...tess, attachedTrackId });
-                  })
-                  .catch(() => {})
-                  .finally(() => {
-                    ocrBusyRef.current = false;
-                  });
-              }
 
               if (
                 finalAnpr.readable &&
@@ -1430,17 +1331,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             setLiveObjects(merged);
             setLastDetectionAt(Date.now());
             drawDetectionsOverlay(merged);
-            onUpdateRef.current(
-              merged,
-              aiMode === 'hybrid_coco_ssd' && localAiRef.current.getSnapshot().modelLoaded
-                ? 'local_ai_hybrid'
-                : 'browser_cv',
-              {
-                laneDetected: road.laneDetected,
-                leftOffset: road.leftLaneOffsetMeters,
-                rightOffset: road.rightLaneOffsetMeters,
-              }
-            );
+            onUpdateRef.current(merged, 'browser_cv', {
+              laneDetected: road.laneDetected,
+              leftOffset: road.leftLaneOffsetMeters,
+              rightOffset: road.rightLaneOffsetMeters,
+            });
           }
         }
       }
@@ -1462,10 +1357,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     activeSlot,
     activeCanonicalPosition,
     cvEngineStatus,
-    aiMode,
-    preferredBackend,
+    preferredCvMode,
     activeTargetFps,
-    aiStats.loaded,
     drawDetectionsOverlay,
   ]);
 
@@ -1486,19 +1379,13 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
   const activeSourceLabel = cameraActive
     ? cvEngineStatus === 'fastapi'
-      ? 'PHYSICAL CAMERA · LOCAL PYTHON AI'
-      : aiMode === 'hybrid_coco_ssd' && aiStats.loaded
-      ? `PHYSICAL CAMERA · ${aiStats.activeBackend.toUpperCase()} AI`
-      : 'PHYSICAL CAMERA · OPTICAL CV'
+      ? 'PHYSICAL CAMERA · OPENCV PERCEPTION SERVER'
+      : 'PHYSICAL CAMERA · DETERMINISTIC OPTICAL CV'
     : `PHYSICAL CAMERA · ${CAMERA_STATUS_LABELS[cameraStatus].toUpperCase()}`;
 
   const compactSourceLabel = cameraActive
     ? `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${
-        cvEngineStatus === 'fastapi'
-          ? 'Python AI'
-          : aiMode === 'hybrid_coco_ssd' && aiStats.loaded
-          ? 'Local AI'
-          : 'Optical CV'
+        cvEngineStatus === 'fastapi' ? 'OpenCV CV' : 'Optical CV'
       }`
     : `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${CAMERA_STATUS_LABELS[cameraStatus]}`;
 
@@ -1882,38 +1769,30 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               </div>
 
               <div className="space-y-1 min-w-0">
-                <label htmlFor="local-ai-backend-select" className="block text-[11px] text-zinc-400">
-                  Local AI Model &amp; Runtime
+                <label htmlFor="cv-pipeline-select" className="block text-[11px] text-zinc-400">
+                  Optical CV Processing Mode
                 </label>
                 <div className="flex items-center gap-1.5 min-w-0">
                   <select
-                    id="local-ai-backend-select"
-                    data-testid="local-ai-backend-select"
-                    value={aiMode === 'classical_cv' ? 'classical_cv' : preferredBackend}
+                    id="cv-pipeline-select"
+                    data-testid="cv-pipeline-select"
+                    value={preferredCvMode}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'classical_cv') {
-                        setAiMode('classical_cv');
-                      } else {
-                        setAiMode('hybrid_coco_ssd');
-                        setPreferredBackend(val as LocalAiBackendType);
-                      }
+                      const val = e.target.value as 'auto' | 'browser_only';
+                      setPreferredCvMode(val);
                     }}
                     className="flex-1 min-w-0 bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2 py-1.5 focus:outline-none focus:border-white/30"
                   >
                     <option value="auto" className="bg-[#0A0D14]">
-                      Hybrid COCO-SSD ({hardwareCaps.webgl ? 'WebGL/GPU' : 'CPU'})
+                      Auto (Browser Optical CV + Optional OpenCV Backend)
                     </option>
-                    <option value="webgpu" className="bg-[#0A0D14]">Hybrid WebGPU</option>
-                    <option value="webgl" className="bg-[#0A0D14]">Hybrid WebGL</option>
-                    <option value="wasm" className="bg-[#0A0D14]">Local ONNX WASM</option>
-                    <option value="classical_cv" className="bg-[#0A0D14]">Classical CV Only</option>
+                    <option value="browser_only" className="bg-[#0A0D14]">
+                      Browser Deterministic Classical CV Only
+                    </option>
                   </select>
                 </div>
-                <div className="text-[10px] font-mono text-zinc-500 truncate" data-testid="local-ai-mode-badge">
-                  {aiStats.loaded
-                    ? `${aiStats.activeBackend} · ${aiStats.latencyMs}ms · ${aiStats.fps} FPS`
-                    : `${aiMode === 'hybrid_coco_ssd' ? 'TFJS + ByteTrack Ready' : 'Classical CV'} · Cross-Cam ${crossCamMatchesCount}`}
+                <div className="text-[10px] font-mono text-zinc-500 truncate" data-testid="cv-mode-badge">
+                  {cvEngineStatus === 'fastapi' ? 'OpenCV WS + Alpha-Beta Tracker' : 'Classical Optical CV'} · Cross-Cam {crossCamMatchesCount}
                 </div>
               </div>
             </div>
@@ -2046,7 +1925,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-white/[0.08] text-xs">
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>Local ANPR (Tesseract WASM + RTO)</span>
+                  <span>Classical ANPR (5×7 + RTO)</span>
                   {anprResult?.readable && (
                     <button
                       type="button"
@@ -2071,7 +1950,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 <div className="text-[10px] text-zinc-500 truncate">
                   {anprResult?.readable
                     ? `Token ${anprResult.privacyToken} · Votes ${anprConsensusCount} · Track ${anprResult.attachedTrackId ?? 'N/A'}`
-                    : 'Local Tesseract WASM + 5x7 OCR + Indian RTO/BH validator'}
+                    : 'Deterministic 5×7 NCC glyph match + Indian RTO/BH validator'}
                 </div>
               </div>
 
@@ -2333,7 +2212,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 </button>
                 <span className="hidden lg:inline-flex items-center gap-1 px-2 text-[10px] font-mono text-zinc-400">
                   <Cpu className="w-3 h-3 text-sky-400" aria-hidden="true" />
-                  {aiMode === 'hybrid_coco_ssd' ? 'Local AI' : 'CV'}
+                  {cvEngineStatus === 'fastapi' ? 'OpenCV' : 'CV'}
                 </span>
               </>
             )}

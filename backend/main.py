@@ -43,18 +43,17 @@ from perception.camera_manager import (
 from perception.classical_detector import ClassicalObjectDetector
 from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence
 from perception.hardware_hal import probe_hardware_hal
-from perception.local_ai_detector import LocalRoadPerceptionManager
 from perception.road_scene import RoadScenePipeline
 from perception.tracker import MultiObjectTracker, RawDetection
 from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
 app = FastAPI(
-    title="Tesla360 Local AI & Computer Vision Perception API",
+    title="Tesla360 Classical Computer Vision Perception API",
     version="4.0.0",
     description=(
-        "Unified local FastAPI perception service (ZERO external API keys): "
-        "9-camera manager, local ONNX/OpenCV hybrid detection, Unknown Object fallback, "
-        "local OCR/ANPR, GNSS readiness, hardware HAL probes, and traffic density analytics."
+        "Unified local FastAPI perception service (ZERO external API keys, ZERO neural runtime models): "
+        "9-camera manager, deterministic OpenCV MOG2+Canny detection, Unknown Object fallback, "
+        "classical 5x7 ANPR, GNSS readiness, hardware HAL probes, and traffic density analytics."
     ),
 )
 
@@ -107,7 +106,7 @@ active_intrinsics = CameraIntrinsics(
 road_scene_pipeline = RoadScenePipeline()
 camera_manager = MultiCameraManager()
 gnss_adapter = HardwareGnssAdapter()
-local_perception_manager = LocalRoadPerceptionManager()
+classical_detector = ClassicalObjectDetector()
 
 
 class CalibrationUpdateRequest(BaseModel):
@@ -163,13 +162,17 @@ class NmeaParseRequest(BaseModel):
 def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "service": "tesla360-local-ai-perception",
+        "service": "tesla360-classical-cv-perception",
         "version": "4.0.0",
         "cvLoaded": True,
         "externalApiKeysRequired": False,
-        "engine": "Local Hybrid AI (ONNX/PyTorch/OpenCV MOG2+Canny+IPM+ANPR) + Depth Fusion + ByteTrack/Alpha-Beta",
-        "neuralModelsUsed": True,
-        "localAiRuntime": local_perception_manager.status().to_dict(),
+        "engine": "Deterministic Classical OpenCV (MOG2+Canny+IPM+5x7 ANPR) + Depth Calibration + Alpha-Beta Tracker",
+        "neuralModelsUsed": False,
+        "classicalCvRuntime": {
+            "mode": "deterministic_classical_cv",
+            "externalApiKeysRequired": False,
+            "neuralModelsUsed": False,
+        },
         "calibration": {
             "calibrated": active_intrinsics.calibrated,
             "source": active_intrinsics.calibration_source,
@@ -390,8 +393,8 @@ async def perception_socket(websocket: WebSocket) -> None:
             h, w = frame.shape[:2]
             raw_detections: List[RawDetection] = []
 
-            # 1. Local AI / OpenCV MOG2/Canny vehicle, scooter, pedestrian, signal & Unknown Object detection
-            classical_objs = local_perception_manager.detect(frame, slot_intrinsics)
+            # 1. Deterministic OpenCV MOG2/Canny vehicle, scooter, pedestrian, signal & Unknown Object detection
+            classical_objs = classical_detector.detect_frame(frame, slot_intrinsics)
             for cobj in classical_objs:
                 raw_detections.append(
                     RawDetection(

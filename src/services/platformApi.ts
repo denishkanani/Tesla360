@@ -547,17 +547,15 @@ export const platformApi = {
       uptimeSeconds: number;
       externalApiKeysRequired?: boolean;
       neuralAiModelsUsed: boolean;
-      localAiRuntime?: {
+      classicalCvRuntime?: {
         mode: string;
+        neuralModelsUsed: boolean;
         externalApiKeysRequired: boolean;
-        wasmAssetsLocal: boolean;
         pythonBridgeConnected: boolean;
-        models: Array<{
+        modules: Array<{
           id: string;
           name: string;
-          version: string;
-          framework: string;
-          license: string;
+          method: string;
         }>;
       };
       database: { vehicles: number; users: number; driveLogs: number };

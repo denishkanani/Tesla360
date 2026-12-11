@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, Map, Navigation2, X } from 'lucide-react';
+import { Camera, X } from 'lucide-react';
 import { CockpitTelemetryBar } from './components/CockpitTelemetryBar';
 import { CockpitTopBar } from './components/CockpitTopBar';
 import { DriveCockpitSidebar } from './components/DriveCockpitSidebar';
@@ -86,8 +86,10 @@ import {
   evaluateDrivingTransition,
   haversineMeters,
   recordPlaceVisit,
+  setSavedAnchorPlace,
   toggleFavoritePlace,
 } from './utils/tripEngine';
+import { selectActiveRouteCorridor } from './utils/osmConfig';
 import { playFsdChime } from './utils/soundFx';
 import {
   sanitizeIncidentSnapshot,
@@ -202,7 +204,6 @@ export default function App() {
     reason: string;
   } | null>(null);
   const [externalTraffic, setExternalTraffic] = useState<ExternalTrafficFeedSnapshot | null>(null);
-  const [adajanPalSummary, setAdajanPalSummary] = useState<string | null>(null);
 
   // Tesla360 Platform State (Workspace, Hub Tabs, SQLite Catalog, Auth strictly in memory, EV Chargers)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('cockpit');
@@ -354,6 +355,7 @@ export default function App() {
   const [cameraSlot, setCameraSlot] = useState<CameraSlot>('front');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('environment');
   const [selectedCameraDeviceId, setSelectedCameraDeviceId] = useState<string>('');
+  const [startCameraRequestNonce, setStartCameraRequestNonce] = useState<number>(0);
   const cameraControlRef = useRef<CameraControlHandle | null>(null);
   const [cameraMeta, setCameraMeta] = useState<CameraMetaSnapshot>({
     status: 'standby',
@@ -432,12 +434,12 @@ export default function App() {
       const saved = localStorage.getItem('indiadrive_sidebar_w_v1');
       if (saved) {
         const n = Number(saved);
-        if (Number.isFinite(n) && n >= 280 && n <= 520) return n;
+        if (Number.isFinite(n) && n >= 260 && n <= 420) return n;
       }
     } catch {
       // ignore
     }
-    return 370;
+    return 312;
   });
   const [sidebarVisible, setSidebarVisible] = useState<boolean>(true);
   const [cameraElevationPct, setCameraElevationPct] = useState<number>(() => {
@@ -470,10 +472,19 @@ export default function App() {
     }
   }, [cameraSplitPct, leftPaneSplitPct, sidebarWidthPx, cameraElevationPct]);
 
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
+
   const startVerticalDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const section = realitySectionRef.current;
     if (!section) return;
+    activeDragCleanupRef.current?.();
     const rect = section.getBoundingClientRect();
     const onMove = (ev: PointerEvent) => {
       const relY = ev.clientY - rect.top - 72;
@@ -481,12 +492,16 @@ export default function App() {
       const pct = Math.round(Math.max(24, Math.min(62, (relY / avail) * 100)));
       setCameraSplitPct(pct);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      if (activeDragCleanupRef.current === cleanup) {
+        activeDragCleanupRef.current = null;
+      }
     };
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
   }, []);
 
   const startHorizontalDrag = useCallback(
@@ -494,6 +509,7 @@ export default function App() {
       e.preventDefault();
       const container = mainWorkspaceRef.current;
       if (!container) return;
+      activeDragCleanupRef.current?.();
       const rect = container.getBoundingClientRect();
       const activeSidebarW = sidebarVisible ? sidebarWidthPx : 0;
       const availW = Math.max(400, rect.width - activeSidebarW);
@@ -504,12 +520,16 @@ export default function App() {
         const pct = Math.round(Math.max(26, Math.min(74, adjusted)));
         setLeftPaneSplitPct(pct);
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointerup', cleanup);
+        if (activeDragCleanupRef.current === cleanup) {
+          activeDragCleanupRef.current = null;
+        }
       };
+      activeDragCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointerup', cleanup);
     },
     [sidebarVisible, sidebarWidthPx, swapMainPanes]
   );
@@ -518,17 +538,22 @@ export default function App() {
     e.preventDefault();
     const container = mainWorkspaceRef.current;
     if (!container) return;
+    activeDragCleanupRef.current?.();
     const rect = container.getBoundingClientRect();
     const onMove = (ev: PointerEvent) => {
-      const nextW = Math.round(Math.max(280, Math.min(520, rect.right - ev.clientX)));
+      const nextW = Math.round(Math.max(260, Math.min(420, ev.clientX - rect.left)));
       setSidebarWidthPx(nextW);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      if (activeDragCleanupRef.current === cleanup) {
+        activeDragCleanupRef.current = null;
+      }
     };
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
   }, []);
 
   const handleResetMainLayout = useCallback(() => {
@@ -537,7 +562,7 @@ export default function App() {
     setNavigationViewMode('map');
     setCameraSplitPct(36);
     setLeftPaneSplitPct(48);
-    setSidebarWidthPx(370);
+    setSidebarWidthPx(312);
     setSidebarVisible(true);
     setSwapMainPanes(false);
     setFloatingMiniMode('none');
@@ -783,14 +808,19 @@ export default function App() {
     return null;
   }, [waypoints, routeSummary?.description, activeVehiclePos]);
 
+  const displayedRoute = useMemo(
+    () => selectActiveRouteCorridor(routeSummary, approvedAlternateIndex),
+    [routeSummary, approvedAlternateIndex]
+  );
+
   const trafficDensity = useMemo(
     () =>
       classifyTrafficDensity({
-        durationMillis: routeSummary?.durationMillis,
-        staticDurationMillis: routeSummary?.staticDurationMillis,
+        durationMillis: displayedRoute?.durationMillis,
+        staticDurationMillis: displayedRoute?.staticDurationMillis,
         objects: detectedObjects,
       }),
-    [routeSummary?.durationMillis, routeSummary?.staticDurationMillis, detectedObjects]
+    [displayedRoute?.durationMillis, displayedRoute?.staticDurationMillis, detectedObjects]
   );
 
   const cameraTraffic = useMemo(
@@ -805,31 +835,12 @@ export default function App() {
   );
 
   const handleRefreshExternalTraffic = useCallback(() => {
-    const pos = activeVehiclePos ?? { lat: 21.1924, lng: 72.7755 };
+    if (!activeVehiclePos) return;
     void platformApi
-      .getExternalTraffic(pos.lat, pos.lng, 'auto')
+      .getExternalTraffic(activeVehiclePos.lat, activeVehiclePos.lng, 'auto')
       .then((res) => setExternalTraffic(res))
       .catch(() => {});
   }, [activeVehiclePos]);
-
-  const handleRunAdajanPalVerification = useCallback(() => {
-    void platformApi
-      .optimizeRouteGraph({
-        corridorPreset: 'adajan_pal_rto',
-        algorithm: 'astar',
-        gauravPathCongestionMultiplier: 2.3,
-      })
-      .then((res) => {
-        const km = (res.primary.totalDistanceMeters / 1000).toFixed(2);
-        const mins = (res.primary.trafficTimeSeconds / 60).toFixed(1);
-        const note = res.proposal
-          ? `A* bypassed congested Gaurav Path via ${res.primary.roadNames.join(' → ')} (${km} km · ${mins} min, saves ${res.proposal.delaySavingsMin} min · driver approval required).`
-          : `Adajan → Pal RTO (${km} km · ${mins} min via ${res.primary.roadNames.join(' → ')}).`;
-        setAdajanPalSummary(note);
-        pushLog('route', 'active', note);
-      })
-      .catch(() => {});
-  }, [pushLog]);
 
   const handleApproveAlternateRoute = useCallback(
     (altIndex: number) => {
@@ -843,12 +854,12 @@ export default function App() {
   const smartEta = useMemo(
     () =>
       computeSmartJourneyEta({
-        routeSummary,
+        routeSummary: displayedRoute,
         weather,
         roadSummary: roadConditionSummary,
         trafficDensity,
       }),
-    [routeSummary, weather, roadConditionSummary, trafficDensity]
+    [displayedRoute, weather, roadConditionSummary, trafficDensity]
   );
 
   const predictiveOutlook = useMemo(
@@ -877,9 +888,9 @@ export default function App() {
       computeLiveNavigationProgress({
         vehiclePosition: activeVehiclePos,
         headingDeg: activeReading?.headingDeg,
-        routeSummary,
+        routeSummary: displayedRoute,
       }),
-    [activeVehiclePos, activeReading?.headingDeg, routeSummary]
+    [activeVehiclePos, activeReading?.headingDeg, displayedRoute]
   );
 
   // Track active road, passed roads, passing buildings, and passed buildings in real time
@@ -1236,6 +1247,35 @@ export default function App() {
     pushLog('driving', 'info', 'Trip computer odometer reset');
   }, [pushLog]);
 
+  const activeDestinationWaypoint = useMemo(
+    () =>
+      waypoints.find((w) => !w.completed && w.kind === 'destination') ??
+      waypoints.find((w) => !w.completed) ??
+      null,
+    [waypoints]
+  );
+
+  const currentLocationLabel =
+    liveRoadContext.roadName ??
+    navigationProgress.currentRoadFromRoute ??
+    (gpsReading
+      ? `${gpsReading.lat.toFixed(4)}, ${gpsReading.lng.toFixed(4)}`
+      : manualOrigin
+      ? manualOrigin.name
+      : 'Location unavailable');
+
+  const hasActiveRoute = Boolean(displayedRoute && activeDestinationWaypoint);
+  const bottomRemainingDistanceMeters = hasActiveRoute
+    ? navigationProgress.remainingDistanceMeters ?? displayedRoute?.distanceMeters ?? null
+    : null;
+  const bottomEtaClockText = hasActiveRoute && smartEta ? smartEta.etaClockText : null;
+  const bottomDurationMinutes =
+    hasActiveRoute && displayedRoute
+      ? smartEta
+        ? smartEta.adjustedMinutes
+        : Math.max(1, Math.round(displayedRoute.durationMillis / 60000))
+      : null;
+
   const showRealityPanel =
     layoutMode === 'split' || layoutMode === 'reality' || layoutMode === 'parking';
   const showMapPanel = layoutMode === 'split' || layoutMode === 'map';
@@ -1340,7 +1380,7 @@ export default function App() {
                 passByState.currentRoadName ??
                 liveRoadContext.roadName ??
                 manualOrigin?.name ??
-                'Bengaluru, India'
+                'Location not set'
               }
               activeRoadName={passByState.currentRoadName ?? liveRoadContext.roadName ?? null}
               speedKmh={activeReading?.speedKmh ?? 0}
@@ -1377,7 +1417,158 @@ export default function App() {
             />
           ) : (
           <main ref={mainWorkspaceRef} className="flex-1 min-h-0 flex relative overflow-hidden">
-            {/* Adjustable & Swappable Main Content Flex Container (Reality/Cam <-> India Map on Desktop) */}
+            {/* Left Compact Navigation Panel (Search, Home/Work, Saved/Recent, Route Alternatives & Settings) */}
+            <div
+              data-testid="drive-console-pane"
+              style={
+                mobilePane !== 'controls' && sidebarVisible
+                  ? { width: `${sidebarWidthPx}px` }
+                  : undefined
+              }
+              className={`${
+                mobilePane === 'controls'
+                  ? 'flex w-full'
+                  : sidebarVisible
+                  ? 'hidden lg:flex'
+                  : 'hidden'
+              } shrink-0 h-full`}
+            >
+              <DriveCockpitSidebar
+                activeTab={activeTab}
+                onChangeTab={setActiveTab}
+                drivingState={drivingState}
+                waitElapsedSec={waitElapsedSec}
+                gpsStatus={gpsStatus}
+                gpsSourceMode={gpsSourceMode}
+                gpsReading={activeReading}
+                realGpsReading={gpsReading}
+                gpsError={gpsError}
+                lastGpsUpdatedAt={lastGpsUpdatedAt}
+                gpsAccuracyEval={gpsAccuracyEval}
+                gpsIsWatching={gpsIsWatching}
+                gpsSecureContext={gpsSecureContext}
+                cameraMeta={cameraMeta}
+                cameraFacingMode={cameraFacingMode}
+                selectedCameraDeviceId={selectedCameraDeviceId}
+                minConfidence={minConfidence}
+                strictLiveness={strictLiveness}
+                onStartCamera={() => {
+                  setLayoutMode('camera');
+                  setMobilePane('camera');
+                  setStartCameraRequestNonce((n) => n + 1);
+                }}
+                onStopCamera={() => cameraControlRef.current?.stopCamera()}
+                onSwitchCameraFacing={(next) => {
+                  setCameraFacingMode(next);
+                  cameraControlRef.current?.switchFacing(next);
+                }}
+                onSelectCameraDevice={(deviceId) => {
+                  setSelectedCameraDeviceId(deviceId);
+                  cameraControlRef.current?.selectDevice(deviceId);
+                }}
+                onChangeMinConfidence={(val) => setMinConfidence(validateConfidenceFloor(val))}
+                onToggleStrictLiveness={() => setStrictLiveness((s) => !s)}
+                navigationViewMode={navigationViewMode}
+                onChangeNavigationViewMode={setNavigationViewMode}
+                showEvChargers={showEvChargers}
+                onToggleEvChargers={() => setShowEvChargers((s) => !s)}
+                followVehicle={followVehicle}
+                onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
+                liveRoadContext={liveRoadContext}
+                nearbyBuildings={nearbyBuildings}
+                passByState={passByState}
+                navigationProgress={navigationProgress}
+                visionSource={visionSource}
+                detectedObjects={detectedObjects}
+                roadSummary={roadConditionSummary}
+                trafficDensity={trafficDensity}
+                smartEta={smartEta}
+                predictiveOutlook={predictiveOutlook}
+                smartRecommendation={smartRecommendation}
+                manualOrigin={manualOrigin}
+                waypoints={waypoints}
+                routeSummary={routeSummary}
+                routeError={routeError}
+                speedAdvisory={speedAdvisory}
+                preferences={preferences}
+                tripLogs={tripLogs}
+                tripComputer={tripComputer}
+                incidents={incidents}
+                onCaptureSnapshot={handleCaptureSnapshot}
+                onDeleteIncident={handleDeleteIncident}
+                onResetTripComputer={handleResetTripComputer}
+                onRequestGps={requestGps}
+                onStopGps={stopGps}
+                onSelectOrigin={handleSelectOrigin}
+                onClearManualOrigin={() => setManualOrigin(null)}
+                onAddStopAndWait={handleAddStopAndWait}
+                onSetDestination={handleSetDestination}
+                onSetHomePlace={(place) =>
+                  setPreferences((p) => setSavedAnchorPlace(p, 'home', place))
+                }
+                onSetWorkPlace={(place) =>
+                  setPreferences((p) => setSavedAnchorPlace(p, 'work', place))
+                }
+                onCompleteWaypoint={handleCompleteWaypoint}
+                onRemoveWaypoint={handleRemoveWaypoint}
+                onClearTrip={handleClearTrip}
+                onEnterStopAndWait={handleEnterStopAndWait}
+                onResumeDriving={handleResumeDriving}
+                onToggleAutoActivate={() =>
+                  setPreferences((p) => ({
+                    ...p,
+                    autoActivateOnMotion: !p.autoActivateOnMotion,
+                  }))
+                }
+                onToggleAutoResume={() =>
+                  setPreferences((p) => ({
+                    ...p,
+                    autoResumeFromWait: !p.autoResumeFromWait,
+                  }))
+                }
+                onChangeDriveProfile={(driveProfile: DriveProfile) => {
+                  setPreferences((p) => ({ ...p, driveProfile }));
+                  pushLog('speed', 'info', `Drive profile set to ${driveProfile}`);
+                }}
+                onToggleFavoritePlace={(place) =>
+                  setPreferences((p) => toggleFavoritePlace(p, place))
+                }
+                gnssHardwareStatus={gnssHardwareStatus}
+                externalTraffic={externalTraffic}
+                cameraTraffic={cameraTraffic}
+                onRefreshExternalTraffic={handleRefreshExternalTraffic}
+                approvedAlternateIndex={approvedAlternateIndex}
+                onSelectAlternateRoute={setApprovedAlternateIndex}
+                onApproveAlternateRoute={handleApproveAlternateRoute}
+                onDismissAlternateProposal={() => setRouteProposalDismissed(true)}
+                routeProposalDismissed={routeProposalDismissed}
+              />
+            </div>
+
+            {/* Draggable Horizontal Resize Divider for Left Navigation Panel */}
+            {sidebarVisible && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize Navigation Panel width"
+                aria-valuemin={260}
+                aria-valuemax={420}
+                aria-valuenow={sidebarWidthPx}
+                tabIndex={0}
+                title="Drag to resize Navigation Panel"
+                data-testid="sidebar-split-handle"
+                onPointerDown={startSidebarDrag}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight') setSidebarWidthPx((w) => Math.min(420, w + 16));
+                  if (e.key === 'ArrowLeft') setSidebarWidthPx((w) => Math.max(260, w - 16));
+                }}
+                className="hidden lg:flex w-1.5 bg-[#080B10] hover:bg-white/[0.06] border-r border-white/[0.07] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
+              >
+                <span className="h-8 w-0.5 rounded-full bg-zinc-700 group-hover:bg-white transition-colors" />
+              </div>
+            )}
+
+            {/* Main Navigation Map / Split / Camera Workspace (~78% Desktop Width) */}
             <div
               data-testid="main-split-workspace"
               data-swapped={swapMainPanes ? 'true' : 'false'}
@@ -1638,7 +1829,7 @@ export default function App() {
                           >
                             <Camera className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
                             <span>
-                              {visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv'
+                              {visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
                                 ? 'Camera PIP · Live'
                                 : 'Open Camera PIP'}
                             </span>
@@ -1689,6 +1880,7 @@ export default function App() {
                       <LiveCameraFeed
                         activeSlot={cameraSlot}
                         autoStartSignal={false}
+                        startCameraRequestNonce={startCameraRequestNonce}
                         minConfidence={minConfidence}
                         strictLiveness={strictLiveness}
                         egoSpeedKmh={activeReading?.speedKmh ?? null}
@@ -1705,22 +1897,22 @@ export default function App() {
                       />
                     </div>
                     <CockpitTelemetryBar
+                      currentLocationLabel={currentLocationLabel}
+                      destinationLabel={activeDestinationWaypoint?.name ?? null}
+                      remainingDistanceMeters={bottomRemainingDistanceMeters}
+                      etaClockText={bottomEtaClockText}
+                      routeDurationMinutes={bottomDurationMinutes}
+                      hasActiveRoute={hasActiveRoute}
                       gpsStatus={gpsStatus}
                       gpsReading={gpsReading}
-                      accuracyEval={gpsAccuracyEval}
-                      lastGpsUpdatedAt={lastGpsUpdatedAt}
                       onRequestGps={requestGps}
                       cameraStatus={cameraMeta.status}
-                      visionSource={visionSource}
-                      detectedObjects={visibleObjects}
-                      laneDetected={laneMeta.laneDetected}
-                      lastDetectionAt={cameraMeta.lastDetectionAt}
                     />
                   </>
                 )}
               </section>
 
-              {/* Main Navigation-First Screen: OpenStreetMap, Tactical View, Routes, EV Chargers + Docked Surround/Health Strip */}
+              {/* Main Navigation-First Screen: Edge-to-Edge OpenStreetMap + Bottom Information Bar */}
               <section
                 aria-label="OpenStreetMap Navigation Screen"
                 data-testid="navigation-map-screen"
@@ -1728,65 +1920,8 @@ export default function App() {
                   mobilePane === 'map' ? 'flex w-full' : 'hidden'
                 } ${
                   showMapPanel ? 'lg:flex lg:flex-1 lg:w-auto' : 'lg:hidden'
-                } min-w-0 h-full flex-col relative bg-[#06080C]`}
+                } min-w-0 h-full flex-col relative bg-[#0B0E14]`}
               >
-                {/* Clean Obsidian Navigation Sub-Bar */}
-                <div className="px-2.5 sm:px-4 py-2 border-b border-white/[0.08] bg-[#080B10] flex flex-wrap items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full max-w-full">
-                    <button
-                      type="button"
-                      onClick={() => setNavigationViewMode('map')}
-                      aria-pressed={navigationViewMode === 'map'}
-                      data-testid="nav-submode-map"
-                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
-                        navigationViewMode === 'map'
-                          ? 'bg-white text-black'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      <Map className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Map &amp; Routes</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setNavigationViewMode('streetview')}
-                      aria-pressed={navigationViewMode === 'streetview'}
-                      data-testid="nav-submode-streetview"
-                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
-                        navigationViewMode === 'streetview'
-                          ? 'bg-white text-black'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      <Navigation2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Tactical Street Map</span>
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setLayoutMode('split')}
-                      data-testid="open-split-view-btn"
-                      className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.1] text-zinc-300 rounded-full transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      <span>Split 3D + Map</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLayoutMode('camera');
-                        setMobilePane('camera');
-                      }}
-                      data-testid="return-to-camera-btn"
-                      className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-white rounded-full transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      <Camera className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-                      <span>9-Cam Surround</span>
-                    </button>
-                  </div>
-                </div>
-
                 {navigationViewMode === 'streetview' ? (
                   <div className="relative flex-1 min-h-0">
                     <MapSyncedRealView
@@ -1811,6 +1946,7 @@ export default function App() {
                     <RealIndiaMap
                       vehiclePosition={activeVehiclePos}
                       gpsReading={activeReading}
+                      gpsStatus={gpsStatus}
                       manualOrigin={manualOrigin}
                       waypoints={waypoints}
                       nearbyBuildings={nearbyBuildings}
@@ -1820,15 +1956,17 @@ export default function App() {
                       drivingState={drivingState}
                       showTrafficLayer={preferences.showTrafficLayer}
                       followVehicle={followVehicle}
+                      routeError={routeError}
                       onToggleTraffic={() =>
                         setPreferences((p) => ({ ...p, showTrafficLayer: !p.showTrafficLayer }))
                       }
                       onToggleEvChargers={() => setShowEvChargers((s) => !s)}
                       onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
+                      onRequestGps={requestGps}
                       onMapClickSelectLocation={(pos) => {
                         setManualOrigin({
                           placeId: `map-click-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
-                          name: 'Manual Fallback Pin',
+                          name: `Pin (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`,
                           address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
                           location: pos,
                         });
@@ -1836,9 +1974,10 @@ export default function App() {
                         pushLog(
                           'gps',
                           'active',
-                          `Manual fallback pin set on OpenStreetMap (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`
+                          `Manual start set on map (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`
                         );
                       }}
+                      onMapClickSetDestination={handleSetDestination}
                       onRouteToCharger={(charger) => {
                         handleSetDestination({
                           placeId: charger.placeId,
@@ -1848,12 +1987,17 @@ export default function App() {
                         });
                       }}
                       approvedAlternateIndex={approvedAlternateIndex}
+                      onSelectAlternateRoute={setApprovedAlternateIndex}
                       navigationProgress={navigationProgress}
                       trafficDensity={trafficDensity}
                       smartRecommendation={smartRecommendation}
                       routeProposalDismissed={routeProposalDismissed}
                       onApproveAlternateRoute={handleApproveAlternateRoute}
                       onDismissAlternateProposal={() => setRouteProposalDismissed(true)}
+                      onSwitchToCamera={() => {
+                        setLayoutMode('camera');
+                        setMobilePane('camera');
+                      }}
                       onRouteComputed={(sum, errMsg) => {
                         setApprovedAlternateIndex(null);
                         setRouteProposalDismissed(false);
@@ -1863,171 +2007,28 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Compact Docked Telemetry & Surround/Local-AI Health Strip in Navigation-First Main Screen */}
+                {/* Clean Bottom Navigation Information Bar */}
                 {layoutMode === 'map' && (
                   <div data-testid="nav-docked-health-strip">
                     <CockpitTelemetryBar
+                      currentLocationLabel={currentLocationLabel}
+                      destinationLabel={activeDestinationWaypoint?.name ?? null}
+                      remainingDistanceMeters={bottomRemainingDistanceMeters}
+                      etaClockText={bottomEtaClockText}
+                      routeDurationMinutes={bottomDurationMinutes}
+                      hasActiveRoute={hasActiveRoute}
                       gpsStatus={gpsStatus}
                       gpsReading={gpsReading}
-                      accuracyEval={gpsAccuracyEval}
-                      lastGpsUpdatedAt={lastGpsUpdatedAt}
                       onRequestGps={requestGps}
                       cameraStatus={cameraMeta.status}
-                      visionSource={visionSource}
-                      detectedObjects={visibleObjects}
-                      laneDetected={laneMeta.laneDetected}
-                      lastDetectionAt={cameraMeta.lastDetectionAt}
+                      onSwitchToCamera={() => {
+                        setLayoutMode('camera');
+                        setMobilePane('camera');
+                      }}
                     />
                   </div>
                 )}
               </section>
-            </div>
-
-            {/* Draggable Horizontal Resize Divider for Right Drive Console */}
-            {sidebarVisible && (
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize Drive Console sidebar width"
-                aria-valuemin={280}
-                aria-valuemax={520}
-                aria-valuenow={sidebarWidthPx}
-                tabIndex={0}
-                title="Drag to resize Drive Console"
-                data-testid="sidebar-split-handle"
-                onPointerDown={startSidebarDrag}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowLeft') setSidebarWidthPx((w) => Math.min(520, w + 16));
-                  if (e.key === 'ArrowRight') setSidebarWidthPx((w) => Math.max(280, w - 16));
-                }}
-                className="hidden lg:flex w-1.5 bg-[#080B10] hover:bg-white/[0.06] border-l border-white/[0.07] cursor-col-resize items-center justify-center shrink-0 transition-colors group"
-              >
-                <span className="h-8 w-0.5 rounded-full bg-zinc-700 group-hover:bg-white transition-colors" />
-              </div>
-            )}
-
-            {/* Right Driver Assist, Safety Alerts & Stop-and-Wait Console (Adjustable Width & Collapsible) */}
-            <div
-              data-testid="drive-console-pane"
-              style={
-                mobilePane !== 'controls' && sidebarVisible
-                  ? { width: `${sidebarWidthPx}px` }
-                  : undefined
-              }
-              className={`${
-                mobilePane === 'controls'
-                  ? 'flex w-full'
-                  : sidebarVisible
-                  ? 'hidden lg:flex'
-                  : 'hidden'
-              } shrink-0 h-full`}
-            >
-              <DriveCockpitSidebar
-                activeTab={activeTab}
-                onChangeTab={setActiveTab}
-                drivingState={drivingState}
-                acceleration={acceleration}
-                waitElapsedSec={waitElapsedSec}
-                gpsStatus={gpsStatus}
-                gpsSourceMode={gpsSourceMode}
-                gpsReading={activeReading}
-                realGpsReading={gpsReading}
-                gpsError={gpsError}
-                lastGpsUpdatedAt={lastGpsUpdatedAt}
-                gpsAccuracyEval={gpsAccuracyEval}
-                gpsIsWatching={gpsIsWatching}
-                gpsSecureContext={gpsSecureContext}
-                cameraMeta={cameraMeta}
-                cameraFacingMode={cameraFacingMode}
-                selectedCameraDeviceId={selectedCameraDeviceId}
-                minConfidence={minConfidence}
-                strictLiveness={strictLiveness}
-                onStartCamera={() => {
-                  setLayoutMode('camera');
-                  setMobilePane('camera');
-                  void cameraControlRef.current?.startCamera();
-                }}
-                onStopCamera={() => cameraControlRef.current?.stopCamera()}
-                onSwitchCameraFacing={(next) => {
-                  setCameraFacingMode(next);
-                  cameraControlRef.current?.switchFacing(next);
-                }}
-                onSelectCameraDevice={(deviceId) => {
-                  setSelectedCameraDeviceId(deviceId);
-                  cameraControlRef.current?.selectDevice(deviceId);
-                }}
-                onChangeMinConfidence={(val) => setMinConfidence(validateConfidenceFloor(val))}
-                onToggleStrictLiveness={() => setStrictLiveness((s) => !s)}
-                onOpenNavigationScreen={() => {
-                  setLayoutMode('map');
-                  setMobilePane('map');
-                }}
-                networkOnline={networkOnline}
-                cvEngineStatus={cvEngineStatus}
-                liveRoadContext={liveRoadContext}
-                nearbyBuildings={nearbyBuildings}
-                passByState={passByState}
-                navigationProgress={navigationProgress}
-                visionSource={visionSource}
-                detectedObjects={detectedObjects}
-                roadSummary={roadConditionSummary}
-                trafficDensity={trafficDensity}
-                smartEta={smartEta}
-                predictiveOutlook={predictiveOutlook}
-                smartRecommendation={smartRecommendation}
-                manualOrigin={manualOrigin}
-                waypoints={waypoints}
-                routeSummary={routeSummary}
-                routeError={routeError}
-                speedAdvisory={speedAdvisory}
-                preferences={preferences}
-                tripLogs={tripLogs}
-                tripComputer={tripComputer}
-                incidents={incidents}
-                onCaptureSnapshot={handleCaptureSnapshot}
-                onDeleteIncident={handleDeleteIncident}
-                onResetTripComputer={handleResetTripComputer}
-                onRequestGps={requestGps}
-                onStopGps={stopGps}
-                onSelectOrigin={handleSelectOrigin}
-                onClearManualOrigin={() => setManualOrigin(null)}
-                onAddStopAndWait={handleAddStopAndWait}
-                onSetDestination={handleSetDestination}
-                onCompleteWaypoint={handleCompleteWaypoint}
-                onRemoveWaypoint={handleRemoveWaypoint}
-                onClearTrip={handleClearTrip}
-                onEnterStopAndWait={handleEnterStopAndWait}
-                onResumeDriving={handleResumeDriving}
-                onToggleAutoActivate={() =>
-                  setPreferences((p) => ({
-                    ...p,
-                    autoActivateOnMotion: !p.autoActivateOnMotion,
-                  }))
-                }
-                onToggleAutoResume={() =>
-                  setPreferences((p) => ({
-                    ...p,
-                    autoResumeFromWait: !p.autoResumeFromWait,
-                  }))
-                }
-                onChangeDriveProfile={(driveProfile: DriveProfile) => {
-                  setPreferences((p) => ({ ...p, driveProfile }));
-                  pushLog('speed', 'info', `Drive profile set to ${driveProfile}`);
-                }}
-                onToggleFavoritePlace={(place) =>
-                  setPreferences((p) => toggleFavoritePlace(p, place))
-                }
-                gnssHardwareStatus={gnssHardwareStatus}
-                externalTraffic={externalTraffic}
-                cameraTraffic={cameraTraffic}
-                onRefreshExternalTraffic={handleRefreshExternalTraffic}
-                approvedAlternateIndex={approvedAlternateIndex}
-                onApproveAlternateRoute={handleApproveAlternateRoute}
-                onDismissAlternateProposal={() => setRouteProposalDismissed(true)}
-                routeProposalDismissed={routeProposalDismissed}
-                onRunAdajanPalVerification={handleRunAdajanPalVerification}
-                adajanPalSummary={adajanPalSummary}
-              />
             </div>
 
             {/* Freely Movable & Resizable Floating Mini-Screen (Live Camera CV or 3D Reality) */}

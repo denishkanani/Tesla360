@@ -57,7 +57,7 @@ export function classifyLiveSceneContext(params: {
   const liveObjs = objects.filter((o) => o.source === 'live_cv');
   const realObjectsCount = liveObjs.length;
 
-  if (visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv') {
+  if (visionSource === 'browser_cv' || visionSource === 'fastapi_cv') {
     if (realObjectsCount > 0) {
       return {
         environmentType: 'live_objects',
@@ -1062,7 +1062,7 @@ export function summarizeRealityVerification(params: {
   const { visionSource, objects, minConfidence, strictLiveness } = params;
 
   const feedStatus: FeedRealityStatus =
-    visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv'
+    visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
       ? 'real_live_camera'
       : 'standby_no_feed';
 
@@ -1076,8 +1076,6 @@ export function summarizeRealityVerification(params: {
     feedStatus === 'real_live_camera'
       ? visionSource === 'fastapi_cv'
         ? 'Physical camera analyzed live by FastAPI OpenCV + RoadScenePipeline'
-        : visionSource === 'local_ai_hybrid'
-        ? 'Physical camera analyzed live by Local Neural AI + Classical CV'
         : 'Physical camera analyzed live by deterministic optical CV'
       : 'Click Start Cam to verify real surroundings & road conditions live';
 
