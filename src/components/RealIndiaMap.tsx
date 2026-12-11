@@ -219,6 +219,7 @@ interface RealIndiaMapProps {
   onToggleFollowVehicle: () => void;
   onMapClickSelectLocation?: (pos: LatLngLiteral) => void;
   onRouteToCharger?: (charger: EvChargingStation) => void;
+  approvedAlternateIndex?: number | null;
   onRouteComputed: (summary: RouteSummary | null, errorMsg: string | null) => void;
 }
 
@@ -239,6 +240,7 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
   onToggleFollowVehicle,
   onMapClickSelectLocation,
   onRouteToCharger,
+  approvedAlternateIndex = null,
   onRouteComputed,
 }) => {
   const [recenterNonce, setRecenterNonce] = useState(0);
@@ -393,21 +395,23 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
         />
         <RouteBoundsFitter routePath={activeRoute?.path ?? []} routeKey={routeTargetKey} />
 
-        {/* Alternate OSRM Corridors */}
-        {activeRoute?.alternates?.map((alt) =>
-          alt.path && alt.path.length > 1 ? (
+        {/* Alternate OSRM Corridors (Driver-Approved highlighted in emerald) */}
+        {activeRoute?.alternates?.map((alt) => {
+          if (!alt.path || alt.path.length <= 1) return null;
+          const isApproved = approvedAlternateIndex === alt.index;
+          return (
             <Polyline
               key={`alt-route-${alt.index}`}
               positions={alt.path.map((p) => [p.lat, p.lng] as [number, number])}
               pathOptions={{
-                color: '#64748B',
-                weight: 4,
-                opacity: 0.55,
-                dashArray: '6 8',
+                color: isApproved ? '#10B981' : '#64748B',
+                weight: isApproved ? 6 : 4,
+                opacity: isApproved ? 0.95 : 0.55,
+                dashArray: isApproved ? undefined : '6 8',
               }}
             />
-          ) : null
-        )}
+          );
+        })}
 
         {/* Primary OSRM Route Corridor */}
         {activeRoute && activeRoute.path.length > 1 && (

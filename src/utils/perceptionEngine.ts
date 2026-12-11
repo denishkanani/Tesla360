@@ -30,6 +30,7 @@ const CLASS_REAL_HEIGHT_M: Record<DetectedObjectClass, number> = {
   stop_sign: 0.85,
   speed_limit_sign: 0.75,
   real_object: 0.8,
+  unknown_object: 1.35,
   pothole: 0.25,
   speed_breaker: 0.18,
   waterlogging: 0.1,

@@ -58,6 +58,10 @@ import {
   type GpsAccuracyEvaluation,
 } from '../utils/gpsPrecision';
 import { formatManeuverLabel } from '../utils/navigationEngine';
+import type {
+  CameraTrafficIntelligence,
+  ExternalTrafficFeedSnapshot,
+} from '../utils/trafficIntelligenceEngine';
 import {
   formatDistanceKm,
   formatDurationSeconds,
@@ -133,6 +137,16 @@ interface DriveCockpitSidebarProps {
   onToggleAutoResume: () => void;
   onChangeDriveProfile: (profile: DriveProfile) => void;
   onToggleFavoritePlace: (place: RealPlace) => void;
+  gnssHardwareStatus?: { connected: boolean; status: string; reason: string } | null;
+  externalTraffic?: ExternalTrafficFeedSnapshot | null;
+  cameraTraffic?: CameraTrafficIntelligence | null;
+  onRefreshExternalTraffic?: () => void;
+  approvedAlternateIndex?: number | null;
+  onApproveAlternateRoute?: (altIndex: number) => void;
+  onDismissAlternateProposal?: () => void;
+  routeProposalDismissed?: boolean;
+  onRunAdajanPalVerification?: () => void;
+  adajanPalSummary?: string | null;
 }
 
 const STATUS_DISPLAY: Record<
@@ -226,6 +240,16 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   onToggleAutoResume,
   onChangeDriveProfile,
   onToggleFavoritePlace,
+  gnssHardwareStatus = null,
+  externalTraffic = null,
+  cameraTraffic = null,
+  onRefreshExternalTraffic,
+  approvedAlternateIndex = null,
+  onApproveAlternateRoute,
+  onDismissAlternateProposal,
+  routeProposalDismissed = false,
+  onRunAdajanPalVerification,
+  adajanPalSummary = null,
 }) => {
   const currentPos: LatLngLiteral | null = gpsReading
     ? { lat: gpsReading.lat, lng: gpsReading.lng }
@@ -652,6 +676,23 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   </div>
                 </div>
               </div>
+
+              {gnssHardwareStatus && (
+                <div
+                  className="flex items-center justify-between gap-2 text-[11px] text-zinc-400"
+                  data-testid="gnss-hardware-status"
+                >
+                  <span>Dedicated GNSS Hardware</span>
+                  <span
+                    className={
+                      gnssHardwareStatus.connected ? 'text-emerald-400 font-medium' : 'text-zinc-500'
+                    }
+                    title={gnssHardwareStatus.reason}
+                  >
+                    {gnssHardwareStatus.connected ? 'Connected (NMEA)' : 'Disconnected'}
+                  </span>
+                </div>
+              )}
 
               {gpsStatus === 'denied' && (
                 <div
@@ -1155,6 +1196,110 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 <span className="font-medium text-white">{smartRecommendation.badge}:</span>{' '}
                 {smartRecommendation.headline}
               </div>
+
+              {/* Phase 6 Camera & External Traffic Feed Status (Honest Unavailable Fallback) */}
+              <div className="pt-2 border-t border-white/[0.06] space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2 text-zinc-400">
+                  <span>Camera Traffic Flow</span>
+                  <span className="font-mono-tabular text-zinc-200">
+                    {cameraTraffic
+                      ? `${cameraTraffic.totalVehicles} veh · ${cameraTraffic.roadOccupancyPct}% occ · Q ${cameraTraffic.estimatedQueueLengthMeters}m`
+                      : 'Awaiting Live Camera'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-zinc-400">
+                  <span>External Traffic API</span>
+                  <span
+                    className={
+                      externalTraffic?.status === 'ok'
+                        ? 'text-emerald-400 font-medium'
+                        : 'text-amber-300/90'
+                    }
+                    data-testid="external-traffic-status"
+                    title={externalTraffic?.message ?? 'Query live HERE/TomTom traffic'}
+                  >
+                    {externalTraffic?.status === 'ok' && externalTraffic.currentSpeedKmh !== null
+                      ? `${externalTraffic.provider.toUpperCase()} · ${externalTraffic.currentSpeedKmh} km/h`
+                      : externalTraffic
+                      ? 'Unavailable'
+                      : 'Not Queried'}
+                  </span>
+                </div>
+                {externalTraffic && (
+                  <p className="text-[10px] text-zinc-500 leading-snug">
+                    {externalTraffic.message} ({new Date(externalTraffic.fetchedAt).toLocaleTimeString()})
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {onRefreshExternalTraffic && (
+                    <button
+                      type="button"
+                      onClick={onRefreshExternalTraffic}
+                      className="px-2 py-1 text-[10px] font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-200 rounded cursor-pointer"
+                    >
+                      Check Live Traffic API
+                    </button>
+                  )}
+                  {onRunAdajanPalVerification && (
+                    <button
+                      type="button"
+                      onClick={onRunAdajanPalVerification}
+                      data-testid="verify-adajan-pal-btn"
+                      className="px-2 py-1 text-[10px] font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-sky-300 rounded cursor-pointer"
+                    >
+                      Verify Adajan → Pal RTO Graph
+                    </button>
+                  )}
+                </div>
+                {adajanPalSummary && (
+                  <div
+                    className="p-2 rounded bg-sky-950/35 border border-sky-500/30 text-[10.5px] text-sky-100 leading-snug"
+                    data-testid="adajan-pal-result"
+                  >
+                    {adajanPalSummary}
+                  </div>
+                )}
+              </div>
+
+              {/* Phase 7 Driver-Approved Route Switching (Never Auto-Switches) */}
+              {smartRecommendation.hasAlternateSavings &&
+                !routeProposalDismissed &&
+                approvedAlternateIndex === null &&
+                routeSummary?.alternates &&
+                routeSummary.alternates.length > 0 && (
+                  <div
+                    className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 space-y-2 text-xs"
+                    data-testid="driver-route-approval-card"
+                  >
+                    <div className="font-semibold text-amber-200">
+                      Driver Approval Required · Route Switch
+                    </div>
+                    <p className="text-[11px] text-amber-100/90 leading-snug">
+                      Alternate corridor saves ~{smartRecommendation.alternateSavingsMin} min. Switching never auto-engages without driver approval.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {onApproveAlternateRoute && (
+                        <button
+                          type="button"
+                          onClick={() => onApproveAlternateRoute(routeSummary.alternates![0].index)}
+                          data-testid="approve-route-switch-btn"
+                          className="flex-1 py-1 px-2 text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-black rounded cursor-pointer"
+                        >
+                          Approve Switch
+                        </button>
+                      )}
+                      {onDismissAlternateProposal && (
+                        <button
+                          type="button"
+                          onClick={onDismissAlternateProposal}
+                          className="py-1 px-2 text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 rounded cursor-pointer"
+                        >
+                          Keep Current
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
             </section>
 
             {/* Passed Roads & Buildings */}

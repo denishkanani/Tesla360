@@ -332,4 +332,97 @@ export const platformApi = {
       token
     );
   },
+
+  getExternalTraffic(lat: number, lng: number, provider: 'auto' | 'here' | 'tomtom' = 'auto') {
+    const qs = new URLSearchParams({
+      lat: lat.toFixed(5),
+      lng: lng.toFixed(5),
+      provider,
+    });
+    return apiFetch<{
+      status: 'ok' | 'unavailable';
+      provider: 'here' | 'tomtom' | 'none';
+      fetchedAt: string;
+      currentSpeedKmh: number | null;
+      freeFlowSpeedKmh: number | null;
+      jamFactor: number | null;
+      confidence: number | null;
+      roadClosed: boolean | null;
+      message: string;
+      sourceDetail: string;
+      configuredProviders: { here: boolean; tomtom: boolean };
+    }>(`/api/traffic/live?${qs.toString()}`);
+  },
+
+  getGnssStatus() {
+    return apiFetch<{
+      connected: boolean;
+      status: string;
+      transport: string;
+      device: string | null;
+      fallbackMode: string;
+      reason: string;
+      checkedAt: string;
+    }>('/api/gnss/status');
+  },
+
+  optimizeRouteGraph(payload: {
+    corridorPreset?: 'adajan_pal_rto';
+    algorithm?: 'astar' | 'dijkstra';
+    startNodeId?: string;
+    goalNodeId?: string;
+    gauravPathCongestionMultiplier?: number;
+    lpSavaniCongestionMultiplier?: number;
+  }) {
+    return apiFetch<{
+      corridor: string;
+      requiresDriverApproval: boolean;
+      autoActuationAllowed: boolean;
+      primary: {
+        found: boolean;
+        algorithm: 'astar' | 'dijkstra';
+        roadNames: string[];
+        totalDistanceMeters: number;
+        staticTimeSeconds: number;
+        trafficTimeSeconds: number;
+        delaySeconds: number;
+        path: Array<{ lat: number; lng: number }>;
+      };
+      alternative: {
+        found: boolean;
+        roadNames: string[];
+        totalDistanceMeters: number;
+        trafficTimeSeconds: number;
+      } | null;
+      proposal: {
+        id: string;
+        recommendedCorridorLabel: string;
+        primaryTimeMin: number;
+        alternateTimeMin: number;
+        delaySavingsMin: number;
+        distanceDeltaKm: number;
+        reason: string;
+        requiresDriverApproval: true;
+        approved: boolean;
+      } | null;
+    }>('/api/navigation/optimize-route', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getSystemDiagnostics() {
+    return apiFetch<{
+      service: string;
+      status: string;
+      uptimeSeconds: number;
+      neuralAiModelsUsed: boolean;
+      database: { vehicles: number; users: number; driveLogs: number };
+      perceptionBackend: { available: boolean; message: string };
+      trafficProviders: { hereConfigured: boolean; tomtomConfigured: boolean; mode: string };
+      gnssHardware: { serialConfigured: boolean; tcpConfigured: boolean; browserGeolocationSupported: boolean };
+      security: Record<string, boolean>;
+      timestamp: string;
+    }>('/api/diagnostics/system');
+  },
 };

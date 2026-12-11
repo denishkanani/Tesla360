@@ -79,7 +79,20 @@ export type CockpitViewTab = 'cockpit' | 'places' | 'log';
 
 export type CockpitLayoutMode = 'split' | 'reality' | 'map' | 'camera' | 'parking';
 
-export type CameraSlot = 'front' | 'rear' | 'left' | 'right';
+export type CanonicalCameraPosition =
+  | 'front_wide'
+  | 'front_main'
+  | 'front_tele'
+  | 'rear_main'
+  | 'left_pillar'
+  | 'right_pillar'
+  | 'left_repeater'
+  | 'right_repeater'
+  | 'cabin_interior';
+
+export type LegacyCameraSlot = 'front' | 'rear' | 'left' | 'right';
+
+export type CameraSlot = LegacyCameraSlot | CanonicalCameraPosition;
 
 export type CameraFacingMode = 'environment' | 'user';
 
@@ -144,6 +157,7 @@ export type DetectedObjectClass =
   | 'stop_sign'
   | 'speed_limit_sign'
   | 'real_object'
+  | 'unknown_object'
   | 'pothole'
   | 'speed_breaker'
   | 'waterlogging'

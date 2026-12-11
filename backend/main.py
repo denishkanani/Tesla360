@@ -1,12 +1,15 @@
 """Tesla360 Consolidated Classical Computer Vision Perception Backend (FastAPI).
 
 Single unified Python perception service combining:
-- Classical OpenCV IPM lane & shadow-rejected pothole perception pipeline (RoadScenePipeline)
-- Pinhole intrinsic calibration + ground-plane ray fusion with propagated distance uncertainty
-- Multi-frame IoU + alpha-beta tracker estimating relative velocity and TTC uncertainty
+- Phase 2: 9-camera position registry, bounded frame queues, sync, & hardware adapters
+- Phase 3: Classical OpenCV MOG2/Canny vehicle/pedestrian/signal detector + Unknown Object fallback,
+  IPM lane & shadow-rejected pothole pipeline, pinhole+ground calibration, & IoU/alpha-beta tracker
+- Phase 4: Classical non-neural ANPR with Indian plate validation & privacy masking
+- Phase 5: GNSS NMEA-0183 parser & hardware readiness status
+- Phase 6: Camera-based vehicle counts, queue length, road occupancy, & calibrated-only speed estimation
 
 SAFETY NOTICE:
-Research and driver-awareness prototype only. Distance, TTC, lane, and hazard
+Research and driver-awareness prototype only. Distance, TTC, lane, hazard, and traffic
 estimates MUST NOT be used to control or actuate a real vehicle.
 """
 
@@ -20,10 +23,11 @@ from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from perception.anpr import scan_frame_for_plate
 from perception.calibration import (
     SAFETY_DISCLAIMER,
     CameraIntrinsics,
@@ -31,15 +35,23 @@ from perception.calibration import (
     estimate_calibrated_distance,
     evaluate_distance_calibration,
 )
+from perception.camera_manager import (
+    MultiCameraManager,
+    normalize_camera_position,
+)
+from perception.classical_detector import ClassicalObjectDetector
+from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence
 from perception.road_scene import RoadScenePipeline
 from perception.tracker import MultiObjectTracker, RawDetection
+from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
 app = FastAPI(
     title="Tesla360 Consolidated Classical Perception API",
-    version="2.0.0",
+    version="3.0.0",
     description=(
-        "Unified FastAPI perception service with pinhole camera calibration, multi-frame "
-        "object tracking, TTC uncertainty propagation, and classical OpenCV road-scene lane/hazard pipelines."
+        "Unified deterministic FastAPI perception service (zero neural/ML models): "
+        "9-camera manager, OpenCV classical detection, Unknown Object fallback, non-neural ANPR, "
+        "GNSS readiness, and traffic density analytics."
     ),
 )
 
@@ -58,7 +70,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Active runtime camera calibration (configurable via POST /api/calibration)
+# Active default camera intrinsics (configurable per-slot via /api/cameras/calibration/{position})
 active_intrinsics = CameraIntrinsics(
     fx=float(os.getenv("TESLA360_CAM_FX", "920.0")),
     fy=float(os.getenv("TESLA360_CAM_FY", "920.0")),
@@ -73,6 +85,8 @@ active_intrinsics = CameraIntrinsics(
 )
 
 road_scene_pipeline = RoadScenePipeline()
+camera_manager = MultiCameraManager()
+gnss_adapter = HardwareGnssAdapter()
 
 
 class CalibrationUpdateRequest(BaseModel):
@@ -105,20 +119,103 @@ class CalibrationEvaluationRequest(BaseModel):
     samples: List[GroundTruthSamplePayload]
 
 
+class CameraBindRequest(BaseModel):
+    adapter_type: str = Field(default="browser_websocket")
+    source_id: Optional[str] = Field(default=None, max_length=120)
+    device_index: Optional[int] = Field(default=None, ge=0, le=32)
+
+
+class AnprScanRequest(BaseModel):
+    frame: str = Field(..., min_length=16)
+
+
+class NmeaParseRequest(BaseModel):
+    sentence: str = Field(..., min_length=6, max_length=256)
+
+
 @app.get("/api/health")
 def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "tesla360-consolidated-perception",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "cvLoaded": True,
-        "engine": "OpenCV Classical CV + Calibrated Pinhole/Ground Fusion + IoU Tracker + RoadScenePipeline",
+        "engine": "OpenCV Classical CV (MOG2+Canny+IPM+ANPR) + Pinhole/Ground Fusion + IoU Tracker",
+        "neuralModelsUsed": False,
         "calibration": {
             "calibrated": active_intrinsics.calibrated,
             "source": active_intrinsics.calibration_source,
             "reprojectionErrorPx": active_intrinsics.reprojection_error_px,
         },
+        "cameras": camera_manager.health_summary(),
+        "gnss": gnss_adapter.probe_status(),
         "roadScene": road_scene_pipeline.describe(),
+        "safetyDisclaimer": SAFETY_DISCLAIMER,
+    }
+
+
+@app.get("/api/cameras")
+def list_cameras() -> Dict[str, Any]:
+    return {
+        "positions": camera_manager.list_slots(),
+        "totalPositions": 9,
+    }
+
+
+@app.get("/api/cameras/health")
+def cameras_health() -> Dict[str, Any]:
+    return camera_manager.health_summary()
+
+
+@app.post("/api/cameras/{position}/bind")
+def bind_camera(position: str, payload: CameraBindRequest) -> Dict[str, Any]:
+    try:
+        slot = camera_manager.bind_slot(
+            position=position,
+            adapter_type=payload.adapter_type,
+            source_id=payload.source_id,
+            device_index=payload.device_index,
+        )
+        return {"slot": slot}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/cameras/{position}/unbind")
+def unbind_camera(position: str) -> Dict[str, Any]:
+    try:
+        return {"slot": camera_manager.unbind_slot(position)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/cameras/calibration/{position}")
+def update_camera_slot_calibration(
+    position: str, payload: CalibrationUpdateRequest
+) -> Dict[str, Any]:
+    try:
+        pos = normalize_camera_position(position)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    intr = CameraIntrinsics(
+        fx=payload.fx,
+        fy=payload.fy,
+        cx=payload.cx,
+        cy=payload.cy,
+        width=payload.width,
+        height=payload.height,
+        camera_height_m=payload.camera_height_m,
+        pitch_deg=payload.pitch_deg,
+        k1=payload.k1,
+        k2=payload.k2,
+        calibrated=payload.calibrated,
+        calibration_source=payload.calibration_source,
+        reprojection_error_px=payload.reprojection_error_px,
+    )
+    return {
+        "position": pos,
+        "slot": camera_manager.set_calibration(pos, intr),
         "safetyDisclaimer": SAFETY_DISCLAIMER,
     }
 
@@ -184,11 +281,31 @@ def decode_base64_frame(data_url: str) -> Optional[np.ndarray]:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+@app.post("/api/anpr/scan")
+def scan_plate_endpoint(payload: AnprScanRequest) -> Dict[str, Any]:
+    frame = decode_base64_frame(payload.frame)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Invalid image frame payload")
+    result = scan_frame_for_plate(frame)
+    return result.to_dict()
+
+
+@app.get("/api/gnss/status")
+def gnss_status() -> Dict[str, Any]:
+    return gnss_adapter.probe_status()
+
+
+@app.post("/api/gnss/parse-nmea")
+def parse_nmea_endpoint(payload: NmeaParseRequest) -> Dict[str, Any]:
+    return parse_nmea_sentence(payload.sentence).to_dict()
+
+
 @app.websocket("/ws/perception")
 async def perception_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     tracker = MultiObjectTracker()
     session_road_pipeline = RoadScenePipeline()
+    classical_detector = ClassicalObjectDetector()
 
     try:
         while True:
@@ -206,6 +323,16 @@ async def perception_socket(websocket: WebSocket) -> None:
             if not frame_b64:
                 continue
 
+            raw_slot = str(payload.get("cameraSlot") or "front_main")
+            try:
+                cam_pos = normalize_camera_position(raw_slot)
+                slot_intrinsics = camera_manager.slots[cam_pos].intrinsics
+                if not slot_intrinsics.calibrated and active_intrinsics.calibrated:
+                    slot_intrinsics = active_intrinsics
+            except ValueError:
+                cam_pos = "front_main"
+                slot_intrinsics = active_intrinsics
+
             frame = decode_base64_frame(frame_b64)
             if frame is None:
                 continue
@@ -213,7 +340,24 @@ async def perception_socket(websocket: WebSocket) -> None:
             h, w = frame.shape[:2]
             raw_detections: List[RawDetection] = []
 
-            # 1. Classical OpenCV road-scene lane & shadow-rejected pothole perception
+            # 1. Classical OpenCV MOG2/Canny vehicle, pedestrian, traffic-light, & Unknown Object detection
+            classical_objs = classical_detector.detect_frame(frame, slot_intrinsics)
+            for cobj in classical_objs:
+                raw_detections.append(
+                    RawDetection(
+                        label=cobj.label,
+                        category=cobj.category,
+                        confidence=cobj.confidence,
+                        bbox=cobj.bbox,
+                        distance_m=cobj.distance_m,
+                        distance_uncertainty_m=cobj.distance_uncertainty_m,
+                        calibration_status=cobj.calibration_status,
+                        distance_method=cobj.distance_method,
+                        extra={"signalState": cobj.signal_state, "reason": cobj.reason},
+                    )
+                )
+
+            # 2. Classical OpenCV IPM lane & shadow-rejected pothole perception
             road_scene = session_road_pipeline.analyze_frame(frame)
             for hazard in road_scene.hazards:
                 hx, hy, hw, hh = hazard.bbox
@@ -221,7 +365,7 @@ async def perception_socket(websocket: WebSocket) -> None:
                     label="pothole",
                     box_height_px=max(6.0, hh * h),
                     box_bottom_y_px=(hy + hh) * h,
-                    intrinsics=active_intrinsics,
+                    intrinsics=slot_intrinsics,
                     frame_width=w,
                     frame_height=h,
                 )
@@ -238,7 +382,7 @@ async def perception_socket(websocket: WebSocket) -> None:
                     )
                 )
 
-            # 2. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
+            # 3. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
             tracked = tracker.update(raw_detections, timestamp_s=now_s)
             serialized_objects = [
                 {
@@ -256,24 +400,58 @@ async def perception_socket(websocket: WebSocket) -> None:
                     "trackedFrames": item.tracked_frames,
                     "calibrationStatus": item.calibration_status,
                     "distanceMethod": item.distance_method,
+                    "signalState": item.extra.get("signalState"),
                 }
                 for item in tracked
             ]
 
+            ego_speed_kmh = payload.get("egoSpeedKmh")
+            ego_speed_mps = (
+                float(ego_speed_kmh) / 3.6
+                if isinstance(ego_speed_kmh, (int, float)) and ego_speed_kmh >= 0
+                else None
+            )
+            traffic_metrics = compute_camera_traffic_metrics(
+                [
+                    TrafficMetricInput(
+                        label=t.label,
+                        bbox=t.bbox,
+                        distance_m=t.distance_m,
+                        relative_velocity_mps=t.relative_velocity_mps,
+                        tracked_frames=t.tracked_frames,
+                        calibration_status=t.calibration_status,
+                    )
+                    for t in tracked
+                ],
+                ego_speed_mps=ego_speed_mps,
+            )
+
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            camera_manager.push_frame(
+                position=cam_pos,
+                frame=None,  # Do not retain raw image buffer once processed
+                width=w,
+                height=h,
+                timestamp_s=now_s,
+                latency_ms=latency_ms,
+                source_type="browser_websocket",
+            )
+
             await websocket.send_json(
                 {
+                    "cameraPosition": cam_pos,
                     "objects": serialized_objects,
                     "laneLines": road_scene.lane_lines,
                     "laneDeviationPct": road_scene.lane_deviation_pct,
                     "laneWidthMeters": road_scene.lane_width_m,
                     "laneConfidence": road_scene.lane_confidence,
+                    "trafficMetrics": traffic_metrics,
                     "roadPipelineMode": {
                         "lanes": road_scene.lane_pipeline_mode,
                         "hazards": road_scene.hazard_pipeline_mode,
                     },
                     "calibrationStatus": "calibrated"
-                    if active_intrinsics.calibrated
+                    if slot_intrinsics.calibrated
                     else "uncalibrated_approx",
                     "safetyDisclaimer": SAFETY_DISCLAIMER,
                     "latencyMs": latency_ms,

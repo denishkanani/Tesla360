@@ -73,6 +73,10 @@ import {
   recordCorridorCongestion,
 } from './utils/trafficEngine';
 import {
+  computeCameraTrafficIntelligence,
+  type ExternalTrafficFeedSnapshot,
+} from './utils/trafficIntelligenceEngine';
+import {
   calculateAdvisorySpeed,
   checkWaypointArrival,
   computeAccelerationTelemetry,
@@ -189,6 +193,15 @@ export default function App() {
   const [waypoints, setWaypoints] = useState<TripWaypoint[]>([]);
   const [routeSummary, setRouteSummary] = useState<RouteSummary | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const [approvedAlternateIndex, setApprovedAlternateIndex] = useState<number | null>(null);
+  const [routeProposalDismissed, setRouteProposalDismissed] = useState<boolean>(false);
+  const [gnssHardwareStatus, setGnssHardwareStatus] = useState<{
+    connected: boolean;
+    status: string;
+    reason: string;
+  } | null>(null);
+  const [externalTraffic, setExternalTraffic] = useState<ExternalTrafficFeedSnapshot | null>(null);
+  const [adajanPalSummary, setAdajanPalSummary] = useState<string | null>(null);
 
   // Tesla360 Platform State (Workspace, Hub Tabs, SQLite Catalog, Auth strictly in memory, EV Chargers)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('cockpit');
@@ -226,6 +239,16 @@ export default function App() {
 
   useEffect(() => {
     void refreshVehicles();
+    void platformApi
+      .getGnssStatus()
+      .then((res) =>
+        setGnssHardwareStatus({
+          connected: res.connected,
+          status: res.status,
+          reason: res.reason,
+        })
+      )
+      .catch(() => {});
   }, [refreshVehicles]);
 
   const selectedVehicle = useMemo(
@@ -766,6 +789,53 @@ export default function App() {
         objects: detectedObjects,
       }),
     [routeSummary?.durationMillis, routeSummary?.staticDurationMillis, detectedObjects]
+  );
+
+  const cameraTraffic = useMemo(
+    () =>
+      visionSource === 'standby'
+        ? null
+        : computeCameraTrafficIntelligence({
+            objects: detectedObjects,
+            egoSpeedKmh: activeReading?.speedKmh ?? null,
+          }),
+    [visionSource, detectedObjects, activeReading?.speedKmh]
+  );
+
+  const handleRefreshExternalTraffic = useCallback(() => {
+    const pos = activeVehiclePos ?? { lat: 21.1924, lng: 72.7755 };
+    void platformApi
+      .getExternalTraffic(pos.lat, pos.lng, 'auto')
+      .then((res) => setExternalTraffic(res))
+      .catch(() => {});
+  }, [activeVehiclePos]);
+
+  const handleRunAdajanPalVerification = useCallback(() => {
+    void platformApi
+      .optimizeRouteGraph({
+        corridorPreset: 'adajan_pal_rto',
+        algorithm: 'astar',
+        gauravPathCongestionMultiplier: 2.3,
+      })
+      .then((res) => {
+        const km = (res.primary.totalDistanceMeters / 1000).toFixed(2);
+        const mins = (res.primary.trafficTimeSeconds / 60).toFixed(1);
+        const note = res.proposal
+          ? `A* bypassed congested Gaurav Path via ${res.primary.roadNames.join(' → ')} (${km} km · ${mins} min, saves ${res.proposal.delaySavingsMin} min · driver approval required).`
+          : `Adajan → Pal RTO (${km} km · ${mins} min via ${res.primary.roadNames.join(' → ')}).`;
+        setAdajanPalSummary(note);
+        pushLog('route', 'active', note);
+      })
+      .catch(() => {});
+  }, [pushLog]);
+
+  const handleApproveAlternateRoute = useCallback(
+    (altIndex: number) => {
+      setApprovedAlternateIndex(altIndex);
+      setRouteProposalDismissed(true);
+      pushLog('route', 'active', `Driver approved route switch to alternate corridor #${altIndex + 1}`);
+    },
+    [pushLog]
   );
 
   const smartEta = useMemo(
@@ -1762,7 +1832,12 @@ export default function App() {
                           location: charger.location,
                         });
                       }}
-                      onRouteComputed={handleRouteComputed}
+                      approvedAlternateIndex={approvedAlternateIndex}
+                      onRouteComputed={(sum, errMsg) => {
+                        setApprovedAlternateIndex(null);
+                        setRouteProposalDismissed(false);
+                        handleRouteComputed(sum, errMsg);
+                      }}
                     />
                   </div>
                 )}
@@ -1903,6 +1978,16 @@ export default function App() {
                 onToggleFavoritePlace={(place) =>
                   setPreferences((p) => toggleFavoritePlace(p, place))
                 }
+                gnssHardwareStatus={gnssHardwareStatus}
+                externalTraffic={externalTraffic}
+                cameraTraffic={cameraTraffic}
+                onRefreshExternalTraffic={handleRefreshExternalTraffic}
+                approvedAlternateIndex={approvedAlternateIndex}
+                onApproveAlternateRoute={handleApproveAlternateRoute}
+                onDismissAlternateProposal={() => setRouteProposalDismissed(true)}
+                routeProposalDismissed={routeProposalDismissed}
+                onRunAdajanPalVerification={handleRunAdajanPalVerification}
+                adajanPalSummary={adajanPalSummary}
               />
             </div>
 

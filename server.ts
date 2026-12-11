@@ -42,6 +42,7 @@ import {
   reverseGeocodeNominatim,
   searchPlacesNominatim,
 } from './server/osm.ts';
+import { registerPhaseRoutes } from './server/phaseRoutes.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -280,6 +281,7 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self)');
     next();
   });
 
@@ -366,6 +368,40 @@ async function startServer() {
       wsUrl: null,
       message: 'Optical CV Perception Backend Not Connected',
     });
+  });
+
+  registerPhaseRoutes(app, {
+    bootedAtMs: bootedAt,
+    isRateLimited,
+    getDbMetrics: () => {
+      const vehicles = (
+        db.prepare('SELECT COUNT(*) as cnt FROM vehicles').get() as { cnt: number }
+      ).cnt;
+      const users = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt;
+      const driveLogs = (
+        db.prepare('SELECT COUNT(*) as cnt FROM ev_drive_logs').get() as { cnt: number }
+      ).cnt;
+      return { vehicles, users, driveLogs };
+    },
+    getPerceptionHealth: async () => {
+      const target = resolveServerPerceptionTarget();
+      if (!target.internalHealthUrl) {
+        return { available: false, message: 'Optical CV Perception Backend Not Connected' };
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 450);
+      try {
+        const probe = await fetch(target.internalHealthUrl, { signal: ctrl.signal });
+        if (probe.ok) {
+          return { available: true, message: 'Connected to OpenCV Perception backend' };
+        }
+      } catch {
+        // Optional Python FastAPI server is not running
+      } finally {
+        clearTimeout(timer);
+      }
+      return { available: false, message: 'Optical CV Perception Backend Not Connected' };
+    },
   });
 
   // 1c. Free OpenStreetMap Nominatim, Overpass & OSRM Routes (Rate-limited & Cached)

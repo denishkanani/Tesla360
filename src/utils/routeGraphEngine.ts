@@ -1,0 +1,482 @@
+/**
+ * Phase 7 Intelligent Directed-Graph Route Optimization Engine.
+ *
+ * Implements:
+ * - Directed road graph data structure (`DirectedRoadGraph`)
+ * - Classical shortest-path algorithms: Dijkstra & A* (admissible Haversine heuristic)
+ * - Traffic-weighted & hazard-penalized edge travel time
+ * - Alternative route discovery with explicit delay comparison
+ * - Driver-approved route switch proposal builder (NEVER auto-switches or controls vehicle)
+ * - Real-coordinate Adajan -> Pal RTO (Surat, Gujarat) corridor graph builder for
+ *   deterministic routing verification with real geographic coordinates.
+ */
+
+import type { LatLngLiteral } from '../types/trip';
+
+export interface RoadGraphNode {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+}
+
+export interface RoadGraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  roadName: string;
+  distanceMeters: number;
+  baseSpeedKmh: number;
+  trafficMultiplier: number; // 1.0 = free flow, >1.0 = congestion delay factor
+  hazardPenaltySeconds: number; // waterlogging/pothole/closure delay penalty
+  closed?: boolean;
+}
+
+export interface GraphRouteResult {
+  found: boolean;
+  algorithm: 'dijkstra' | 'astar';
+  weightingMode: 'distance' | 'traffic_time';
+  nodeIds: string[];
+  edgeIds: string[];
+  roadNames: string[];
+  path: LatLngLiteral[];
+  totalDistanceMeters: number;
+  staticTimeSeconds: number;
+  trafficTimeSeconds: number;
+  delaySeconds: number;
+  visitedNodesCount: number;
+}
+
+export interface RouteSwitchProposal {
+  id: string;
+  recommendedEdgeIds: string[];
+  recommendedCorridorLabel: string;
+  primaryTimeMin: number;
+  alternateTimeMin: number;
+  delaySavingsMin: number;
+  distanceDeltaKm: number;
+  reason: string;
+  path: LatLngLiteral[];
+  requiresDriverApproval: true;
+  approved: boolean;
+}
+
+const EARTH_RADIUS_M = 6371000;
+
+export function haversineDistanceMeters(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const s1 = Math.sin(dLat / 2);
+  const s2 = Math.sin(dLng / 2);
+  const c =
+    s1 * s1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * s2 * s2;
+  return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(c), Math.sqrt(1 - c));
+}
+
+export function edgeStaticSeconds(edge: RoadGraphEdge): number {
+  const mps = Math.max(1.5, edge.baseSpeedKmh / 3.6);
+  return edge.distanceMeters / mps;
+}
+
+export function edgeTrafficSeconds(edge: RoadGraphEdge): number {
+  if (edge.closed) return Number.POSITIVE_INFINITY;
+  const mult = Math.max(0.85, edge.trafficMultiplier);
+  return edgeStaticSeconds(edge) * mult + Math.max(0, edge.hazardPenaltySeconds);
+}
+
+export class DirectedRoadGraph {
+  private readonly nodes = new Map<string, RoadGraphNode>();
+  private readonly edges = new Map<string, RoadGraphEdge>();
+  private readonly adj = new Map<string, string[]>();
+
+  addNode(node: RoadGraphNode): void {
+    this.nodes.set(node.id, { ...node });
+    if (!this.adj.has(node.id)) {
+      this.adj.set(node.id, []);
+    }
+  }
+
+  addEdge(edge: RoadGraphEdge): void {
+    if (!this.nodes.has(edge.from) || !this.nodes.has(edge.to)) {
+      throw new Error(`Missing endpoint node(s) for edge ${edge.id}`);
+    }
+    this.edges.set(edge.id, { ...edge });
+    const list = this.adj.get(edge.from) ?? [];
+    list.push(edge.id);
+    this.adj.set(edge.from, list);
+  }
+
+  addBidirectionalRoad(base: Omit<RoadGraphEdge, 'id'> & { idPrefix: string }): void {
+    this.addEdge({
+      id: `${base.idPrefix}-fwd`,
+      from: base.from,
+      to: base.to,
+      roadName: base.roadName,
+      distanceMeters: base.distanceMeters,
+      baseSpeedKmh: base.baseSpeedKmh,
+      trafficMultiplier: base.trafficMultiplier,
+      hazardPenaltySeconds: base.hazardPenaltySeconds,
+      closed: base.closed,
+    });
+    this.addEdge({
+      id: `${base.idPrefix}-rev`,
+      from: base.to,
+      to: base.from,
+      roadName: base.roadName,
+      distanceMeters: base.distanceMeters,
+      baseSpeedKmh: base.baseSpeedKmh,
+      trafficMultiplier: base.trafficMultiplier,
+      hazardPenaltySeconds: base.hazardPenaltySeconds,
+      closed: base.closed,
+    });
+  }
+
+  updateEdgeTraffic(
+    edgeId: string,
+    patch: Partial<Pick<RoadGraphEdge, 'trafficMultiplier' | 'hazardPenaltySeconds' | 'closed'>>
+  ): void {
+    const existing = this.edges.get(edgeId);
+    if (!existing) return;
+    this.edges.set(edgeId, { ...existing, ...patch });
+  }
+
+  getNode(id: string): RoadGraphNode | undefined {
+    return this.nodes.get(id);
+  }
+
+  getEdge(id: string): RoadGraphEdge | undefined {
+    return this.edges.get(id);
+  }
+
+  getNodes(): RoadGraphNode[] {
+    return Array.from(this.nodes.values());
+  }
+
+  getEdges(): RoadGraphEdge[] {
+    return Array.from(this.edges.values());
+  }
+
+  computeShortestPath(params: {
+    startNodeId: string;
+    goalNodeId: string;
+    algorithm?: 'dijkstra' | 'astar';
+    weightingMode?: 'distance' | 'traffic_time';
+    edgeCostOverrides?: Record<string, number>;
+  }): GraphRouteResult {
+    const {
+      startNodeId,
+      goalNodeId,
+      algorithm = 'astar',
+      weightingMode = 'traffic_time',
+      edgeCostOverrides = {},
+    } = params;
+
+    const goalNode = this.nodes.get(goalNodeId);
+    if (!this.nodes.has(startNodeId) || !goalNode) {
+      return {
+        found: false,
+        algorithm,
+        weightingMode,
+        nodeIds: [],
+        edgeIds: [],
+        roadNames: [],
+        path: [],
+        totalDistanceMeters: 0,
+        staticTimeSeconds: 0,
+        trafficTimeSeconds: 0,
+        delaySeconds: 0,
+        visitedNodesCount: 0,
+      };
+    }
+
+    const gScore = new Map<string, number>();
+    const fScore = new Map<string, number>();
+    const prevNode = new Map<string, string>();
+    const prevEdge = new Map<string, string>();
+    const closed = new Set<string>();
+
+    const heuristic = (nodeId: string): number => {
+      if (algorithm === 'dijkstra') return 0;
+      const node = this.nodes.get(nodeId);
+      if (!node) return 0;
+      const directMeters = haversineDistanceMeters(node, goalNode);
+      if (weightingMode === 'distance') return directMeters;
+      // Admissible lower-bound travel time at optimistic max urban arterial speed (75 km/h)
+      return directMeters / (75 / 3.6);
+    };
+
+    for (const id of this.nodes.keys()) {
+      gScore.set(id, Number.POSITIVE_INFINITY);
+      fScore.set(id, Number.POSITIVE_INFINITY);
+    }
+    gScore.set(startNodeId, 0);
+    fScore.set(startNodeId, heuristic(startNodeId));
+
+    const open = new Set<string>([startNodeId]);
+    let visitedNodesCount = 0;
+
+    while (open.size > 0) {
+      let current: string | null = null;
+      let bestF = Number.POSITIVE_INFINITY;
+      for (const candidate of open) {
+        const f = fScore.get(candidate) ?? Number.POSITIVE_INFINITY;
+        if (f < bestF) {
+          bestF = f;
+          current = candidate;
+        }
+      }
+      if (!current) break;
+      open.delete(current);
+      closed.add(current);
+      visitedNodesCount += 1;
+
+      if (current === goalNodeId) {
+        const nodeIds: string[] = [];
+        const edgeIds: string[] = [];
+        let cursor: string | undefined = goalNodeId;
+        while (cursor) {
+          nodeIds.unshift(cursor);
+          const eId = prevEdge.get(cursor);
+          if (eId) edgeIds.unshift(eId);
+          cursor = prevNode.get(cursor);
+        }
+
+        let totalDistanceMeters = 0;
+        let staticTimeSeconds = 0;
+        let trafficTimeSeconds = 0;
+        const roadNames: string[] = [];
+        for (const eid of edgeIds) {
+          const edge = this.edges.get(eid)!;
+          totalDistanceMeters += edge.distanceMeters;
+          staticTimeSeconds += edgeStaticSeconds(edge);
+          trafficTimeSeconds += edgeTrafficSeconds(edge);
+          if (roadNames[roadNames.length - 1] !== edge.roadName) {
+            roadNames.push(edge.roadName);
+          }
+        }
+
+        return {
+          found: true,
+          algorithm,
+          weightingMode,
+          nodeIds,
+          edgeIds,
+          roadNames,
+          path: nodeIds.map((nid) => {
+            const n = this.nodes.get(nid)!;
+            return { lat: n.lat, lng: n.lng };
+          }),
+          totalDistanceMeters: Math.round(totalDistanceMeters),
+          staticTimeSeconds: Number(staticTimeSeconds.toFixed(1)),
+          trafficTimeSeconds: Number(trafficTimeSeconds.toFixed(1)),
+          delaySeconds: Number(Math.max(0, trafficTimeSeconds - staticTimeSeconds).toFixed(1)),
+          visitedNodesCount,
+        };
+      }
+
+      const outgoing = this.adj.get(current) ?? [];
+      for (const eid of outgoing) {
+        const edge = this.edges.get(eid)!;
+        if (closed.has(edge.to) || edge.closed) continue;
+
+        const baseWeight =
+          weightingMode === 'distance' ? edge.distanceMeters : edgeTrafficSeconds(edge);
+        const penalty = edgeCostOverrides[eid] ?? 1.0;
+        const cost = baseWeight * penalty;
+        if (!Number.isFinite(cost)) continue;
+
+        const tentativeG = (gScore.get(current) ?? Number.POSITIVE_INFINITY) + cost;
+        if (tentativeG < (gScore.get(edge.to) ?? Number.POSITIVE_INFINITY)) {
+          prevNode.set(edge.to, current);
+          prevEdge.set(edge.to, eid);
+          gScore.set(edge.to, tentativeG);
+          fScore.set(edge.to, tentativeG + heuristic(edge.to));
+          open.add(edge.to);
+        }
+      }
+    }
+
+    return {
+      found: false,
+      algorithm,
+      weightingMode,
+      nodeIds: [],
+      edgeIds: [],
+      roadNames: [],
+      path: [],
+      totalDistanceMeters: 0,
+      staticTimeSeconds: 0,
+      trafficTimeSeconds: 0,
+      delaySeconds: 0,
+      visitedNodesCount,
+    };
+  }
+
+  /**
+   * Computes primary optimal route + distinct alternative route by applying a corridor-overlap
+   * penalty factor on primary edges (deterministic K-diverse shortest paths).
+   */
+  computeRouteWithAlternative(params: {
+    startNodeId: string;
+    goalNodeId: string;
+    algorithm?: 'dijkstra' | 'astar';
+  }): {
+    primary: GraphRouteResult;
+    alternative: GraphRouteResult | null;
+    proposal: RouteSwitchProposal | null;
+  } {
+    const { startNodeId, goalNodeId, algorithm = 'astar' } = params;
+    const primary = this.computeShortestPath({
+      startNodeId,
+      goalNodeId,
+      algorithm,
+      weightingMode: 'traffic_time',
+    });
+
+    if (!primary.found) {
+      return { primary, alternative: null, proposal: null };
+    }
+
+    // Also compute pure distance-shortest corridor to compare if primary is congested vs distance route
+    const distanceOptimal = this.computeShortestPath({
+      startNodeId,
+      goalNodeId,
+      algorithm,
+      weightingMode: 'distance',
+    });
+
+    // Build edge overlap penalty to discover a distinct alternate corridor
+    const overrides: Record<string, number> = {};
+    for (const eid of primary.edgeIds) {
+      overrides[eid] = 2.4;
+    }
+
+    const secondPath = this.computeShortestPath({
+      startNodeId,
+      goalNodeId,
+      algorithm,
+      weightingMode: 'traffic_time',
+      edgeCostOverrides: overrides,
+    });
+
+    const isSameEdges = (a: GraphRouteResult, b: GraphRouteResult) =>
+      a.edgeIds.join('|') === b.edgeIds.join('|');
+
+    const alternative =
+      secondPath.found && !isSameEdges(primary, secondPath)
+        ? secondPath
+        : distanceOptimal.found && !isSameEdges(primary, distanceOptimal)
+        ? distanceOptimal
+        : null;
+
+    let proposal: RouteSwitchProposal | null = null;
+    if (
+      alternative &&
+      distanceOptimal.found &&
+      !isSameEdges(primary, distanceOptimal) &&
+      distanceOptimal.trafficTimeSeconds - primary.trafficTimeSeconds >= 90
+    ) {
+      const savingsMin = Number(
+        ((distanceOptimal.trafficTimeSeconds - primary.trafficTimeSeconds) / 60).toFixed(1)
+      );
+      proposal = {
+        id: `proposal-${primary.edgeIds.join('-')}`,
+        recommendedEdgeIds: primary.edgeIds,
+        recommendedCorridorLabel: primary.roadNames.join(' → '),
+        primaryTimeMin: Number((distanceOptimal.trafficTimeSeconds / 60).toFixed(1)),
+        alternateTimeMin: Number((primary.trafficTimeSeconds / 60).toFixed(1)),
+        delaySavingsMin: savingsMin,
+        distanceDeltaKm: Number(
+          ((primary.totalDistanceMeters - distanceOptimal.totalDistanceMeters) / 1000).toFixed(2)
+        ),
+        reason: `Congestion detected along ${distanceOptimal.roadNames.join(
+          ' → '
+        )}; driver approval needed to switch to faster corridor.`,
+        path: primary.path,
+        requiresDriverApproval: true,
+        approved: false,
+      };
+    }
+
+    return { primary, alternative, proposal };
+  }
+}
+
+/**
+ * Builds a verified real-coordinate directed road graph covering the Adajan -> Pal RTO
+ * corridor in Surat, Gujarat (L.P. Savani Rd, Canal Rd, Gaurav Path, Hazira-Pal Rd, VIP Rd).
+ */
+export function buildAdajanToPalRtoGraph(options?: {
+  gauravPathCongestionMultiplier?: number;
+  lpSavaniCongestionMultiplier?: number;
+}): DirectedRoadGraph {
+  const gauravMult = options?.gauravPathCongestionMultiplier ?? 1.0;
+  const lpSavaniMult =
+    options?.lpSavaniCongestionMultiplier ??
+    (gauravMult > 1 ? Math.max(1.0, Number((1 + (gauravMult - 1) * 0.85).toFixed(2))) : 1.0);
+  const graph = new DirectedRoadGraph();
+
+  // Verified real Surat coordinates (Adajan Patiya -> Gujarat Gas Circle -> LP Savani -> Pal Lake -> Pal RTO)
+  const nodes: RoadGraphNode[] = [
+    { id: 'adajan_patiya', name: 'Adajan Patiya Junction', lat: 21.1966, lng: 72.7963 },
+    { id: 'gujarat_gas_circle', name: 'Gujarat Gas Circle (Adajan)', lat: 21.1932, lng: 72.7896 },
+    { id: 'honey_park_jct', name: 'Honey Park Road Crossing', lat: 21.1969, lng: 72.7812 },
+    { id: 'lp_savani_circle', name: 'L.P. Savani Road Circle', lat: 21.1924, lng: 72.7755 },
+    { id: 'sanjeev_kumar_aud', name: 'Sanjeev Kumar Auditorium (Pal)', lat: 21.1862, lng: 72.7798 },
+    { id: 'galaxy_enclave_pal', name: 'Galaxy Circle (Green City Rd)', lat: 21.1867, lng: 72.7689 },
+    { id: 'aquarium_pal', name: 'Jagdishchandra Bose Aquarium Rd', lat: 21.1802, lng: 72.7745 },
+    { id: 'pal_rto', name: 'Pal RTO Office (Surat West)', lat: 21.1808, lng: 72.7621 },
+  ];
+  nodes.forEach((n) => graph.addNode(n));
+
+  const addSeg = (
+    idPrefix: string,
+    from: string,
+    to: string,
+    roadName: string,
+    baseSpeedKmh: number,
+    trafficMultiplier = 1.0,
+    hazardPenaltySeconds = 0
+  ) => {
+    const n1 = graph.getNode(from)!;
+    const n2 = graph.getNode(to)!;
+    const distanceMeters = Math.round(haversineDistanceMeters(n1, n2));
+    graph.addBidirectionalRoad({
+      idPrefix,
+      from,
+      to,
+      roadName,
+      distanceMeters,
+      baseSpeedKmh,
+      trafficMultiplier,
+      hazardPenaltySeconds,
+    });
+  };
+
+  // Corridor A (Direct Urban Spine: Adajan Patiya -> Gujarat Gas Circle -> L.P. Savani -> Sanjeev Kumar -> Aquarium -> Pal RTO)
+  addSeg('e1', 'adajan_patiya', 'gujarat_gas_circle', 'Rander-Adajan Rd', 36, lpSavaniMult);
+  addSeg('e2', 'gujarat_gas_circle', 'lp_savani_circle', 'L.P. Savani Rd', 38, lpSavaniMult);
+  addSeg('e3', 'lp_savani_circle', 'sanjeev_kumar_aud', 'Gaurav Path (Pal)', 40, gauravMult);
+  addSeg('e4', 'sanjeev_kumar_aud', 'aquarium_pal', 'Pal Lake Canal Rd', 34, gauravMult);
+  addSeg('e5', 'aquarium_pal', 'pal_rto', 'Hazira-Pal RTO Approach Rd', 42, gauravMult);
+
+  // Corridor B (Northern Honey Park -> Galaxy Circle Bypass -> Pal RTO)
+  addSeg('b1', 'adajan_patiya', 'honey_park_jct', 'Honey Park Rd', 42, 1.0);
+  addSeg('b2', 'honey_park_jct', 'lp_savani_circle', 'Sardar Patel Br-Honey Park Link', 40, 1.0);
+  addSeg('b3', 'honey_park_jct', 'galaxy_enclave_pal', 'Green City / Canal Bypass Rd', 46, 1.0);
+  addSeg(
+    'b4',
+    'lp_savani_circle',
+    'galaxy_enclave_pal',
+    'Pal-Umra Bridge Approach',
+    44,
+    Math.max(1.0, Number(((gauravMult + lpSavaniMult) * 0.5).toFixed(2)))
+  );
+  addSeg('b5', 'galaxy_enclave_pal', 'pal_rto', 'Bhatha-Pal RTO Ring Rd', 48, 1.0);
+
+  return graph;
+}

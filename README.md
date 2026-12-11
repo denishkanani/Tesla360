@@ -417,198 +417,49 @@ Responsibilities:
 - Camera calibration endpoints (`/api/calibration`, `/api/calibration/evaluate`).
 - Classical OpenCV camera-frame WebSocket processing (`WS /ws/perception`).
 The Python backend is separate from the main Express server and is optional during local development.
-16. API Endpoints
-Express API
-Method	Endpoint	Purpose
-GET	/api/health	Application health and advisor readiness.
-GET	/api/perception/status	Checks optional local Python OpenCV perception backend availability.
-GET	/api/osm/search	Rate-limited Nominatim place search proxy.
-GET	/api/osm/reverse	Rate-limited Nominatim reverse-geocoding proxy.
-GET	/api/osm/chargers	Overpass API nearby EV charger lookup.
-GET	/api/osm/buildings	Overpass API nearby building lookup.
-POST	/api/osm/route	OSRM driving route calculation.
-GET	/api/docs	API documentation route.
-GET	/api/auth/admin-status	Admin status.
-GET	/api/auth/me	Current user information.
-POST	/api/auth/register	User registration.
-POST	/api/auth/login	User login.
-POST	/api/auth/admin-claim	Initial admin claim.
-POST	/api/auth/admin-login	Admin login.
-POST	/api/auth/logout	Logout.
-GET	/api/vehicles	Retrieve vehicles.
-POST	/api/vehicles/:id/view	Record vehicle view.
-POST	/api/advisor/query	Deterministic rule-based EV & DTC advisor query.
-GET	/api/customer/favorites	Retrieve favorites.
-POST	/api/customer/favorites	Add favorite.
-DELETE	/api/customer/favorites/:vehicleId	Remove favorite.
-GET	/api/customer/comparisons	Retrieve comparisons.
-POST	/api/customer/comparisons	Save comparison.
-DELETE	/api/customer/comparisons/:id	Delete comparison.
-GET	/api/analytics	Retrieve analytics.
-GET	/api/admin/overview	Admin overview.
-POST	/api/admin/vehicles	Add vehicle.
-PUT	/api/admin/vehicles/:id	Update vehicle.
-DELETE	/api/admin/vehicles/:id	Delete vehicle.
-PUT	/api/admin/settings	Update settings.
+## 16. API Endpoints (Updated Phases 2–8)
 
+### Express API (`server.ts` & `server/phaseRoutes.ts`)
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| GET | `/api/health` | Application health and advisor readiness. |
+| GET | `/api/diagnostics/system` | Security-safe runtime, SQLite, traffic-key flags, GNSS, and Python backend diagnostics. |
+| GET | `/api/perception/status` | Checks optional Python OpenCV perception backend availability. |
+| GET | `/api/gnss/status` | Physical Serial/TCP GNSS receiver readiness (honest `disconnected` when absent). |
+| GET | `/api/traffic/live` | Server-side HERE Traffic v7 / TomTom Flow v4 query (returns `unavailable` when keys absent). |
+| POST | `/api/navigation/optimize-route` | Dijkstra / A\* directed-graph routing with delay comparison (incl. `adajan_pal_rto` preset; `requiresDriverApproval: true`). |
+| GET | `/api/osm/search`, `/api/osm/reverse` | Rate-limited Nominatim search and reverse geocoding. |
+| GET | `/api/osm/chargers`, `/api/osm/buildings` | Overpass API EV charger and nearby building discovery. |
+| POST | `/api/osm/route` | OSRM driving route and corridor alternates. |
+| POST | `/api/advisor/query` | Deterministic rule-based EV & DTC advisor query. |
 
-Python FastAPI
-Method	Endpoint	Purpose
-GET	/api/health	Health check and RoadScenePipeline status.
-GET	/api/calibration	Inspect active pinhole camera intrinsics.
-POST	/api/calibration	Update camera calibration parameters.
-POST	/api/calibration/evaluate	Evaluate distance RMSE on ground-truth samples.
-WebSocket	/ws/perception	Receive and process camera frames with classical OpenCV CV.
+### Python FastAPI (`backend/main.py`)
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| GET | `/api/health` | Health check, 9-camera summary, GNSS probe, and RoadScenePipeline status. |
+| GET | `/api/cameras` / `/api/cameras/health` | 9-position camera registry, queue drop stats, FPS, and latency metrics. |
+| POST | `/api/cameras/{position}/bind` | Bind hardware OpenCV index (`VideoCapture`) or browser WS adapter cleanly. |
+| POST | `/api/cameras/{position}/unbind` | Disconnect and reset a camera slot. |
+| POST | `/api/cameras/calibration/{position}` | Per-slot pinhole intrinsics and mount geometry calibration. |
+| POST | `/api/anpr/scan` | Classical non-neural Indian ANPR scan (masked output + `Unreadable Plate` fallback; zero crop persistence). |
+| GET | `/api/gnss/status` / POST `/api/gnss/parse-nmea` | Hardware GNSS status and NMEA-0183 (`$GPGGA`, `$GNRMC`, `$GPVTG`) parser. |
+| WebSocket | `/ws/perception` | Classical MOG2/Canny detector (`Unknown Object` fallback), IPM lanes, shadow-rejected potholes, IoU tracker, & traffic metrics. |
 
+## 18. Environment Variables
+- `HERE_API_KEY`: Optional server-side HERE Traffic API v7 key (never expose with `VITE_` prefix).
+- `TOMTOM_API_KEY`: Optional server-side TomTom Traffic Flow v4 key (never expose with `VITE_` prefix).
+- `TESLA360_GNSS_SERIAL_DEVICE`: Optional Linux serial GNSS device path (e.g. `/dev/ttyACM0`).
+- `TESLA360_GNSS_TCP_HOST` / `TESLA360_GNSS_TCP_PORT`: Optional `gpsd`/NMEA TCP stream host and port.
+- `TESLA360_ADMIN_PASSCODE`, `PERCEPTION_INTERNAL_URL`, `PERCEPTION_PUBLIC_WS_URL`, `VITE_PERCEPTION_API_URL`, `VITE_PERCEPTION_WS_URL`.
 
-17. Database Architecture
-The main application uses SQLite through Node.js.
-
-Main file:
-
-server/db.ts
-
-The database supports application records such as:
-- Users.
-- Sessions.
-- Vehicles.
-- Favorites.
-- Comparisons.
-- Platform settings.
-- Application events.
-The Express server stores users, sessions, vehicles, favorites, comparisons, platform settings, and application events in local SQLite (`server/db.ts`).
-18. Environment Variables
-The application runs out of the box with zero AI API keys, paid map keys, or external perception environment variables required. Optional server variables can be placed in a .env file in the project root.
-Variable	Purpose	Required?
-TESLA360_ADMIN_PASSCODE	Initial admin setup passcode.	Optional
-TESLA360_CORS_ORIGINS	Python backend CORS allowlist.	Optional
-PERCEPTION_API_URL	Optional local Python OpenCV perception URL.	Optional
-
-
-Example
-TESLA360_ADMIN_PASSCODE=your_secure_passcode
-
-TESLA360_CORS_ORIGINS=http://localhost:3000
-
-Security & Optional Backends:
-- Never commit .env to GitHub.
-- Never expose private API keys using VITE_ variables.
-- Maps, geocoding, EV chargers, and routing use free OpenStreetMap services (Leaflet, Nominatim, Overpass API, OSRM) with no API key required.
-- The Python perception REST/WebSocket backend is completely optional during local development. When unavailable, the UI clearly displays "Optical CV Perception Backend Not Connected" and falls back cleanly to browser-local classical road-surface CV without fake telemetry.
-- Use strong secrets in production.
-19. Installation
-Requirements
-Install:
-- Node.js.
-- Python 3.11 or compatible version.
-- Git.
-- npm or Bun.
-Clone Repository
-git clone https://github.com/denishkanani/Tesla360.git
-
-cd Tesla360
-
-Install Frontend Dependencies
-npm install
-
-Configure Environment
-Create .env using .env.example as a reference.
-
-Add the required API keys.
-Start Main Application
-npm run dev
-
-The Express server and Vite development middleware are started through the configured development script.
-
-Open:
-http://localhost:3000
-
-Use the actual address printed by the terminal if the configured port is different.
-20. Run Python Backend
-Open another PowerShell terminal.
-cd backend
-
-Create virtual environment:
-python -m venv .venv
-
-Activate:
-.venv\Scripts\Activate.ps1
-
-Install dependencies:
-pip install -r requirements.txt
-
-Start backend:
-uvicorn main:app --reload
-
-FastAPI documentation:
-http://127.0.0.1:8000/docs
-
-21. Build and Quality Checks
-Frontend production build:
+## 21. Build and Quality Checks
+```bash
 npm run build
-
-TypeScript checking:
 npm run lint
+npm test
+python3 -m unittest discover -s backend/tests -v
+```
 
-The project snapshot contains TypeScript test files, but does not define a dedicated frontend test script in package.json.
+## 24. Important Limitations
+Tesla360 is a deterministic engineering prototype using zero neural/AI inference models. Physical hardware cameras, physical GNSS receivers, and paid HERE/TomTom traffic keys require actual hardware and user credentials; when absent, the application honestly reports `Unavailable` / `Disconnected` / `Unreadable Plate` / `Unknown Object` and never fabricates live telemetry or automatically actuates vehicle controls.
 
-Python tests for the separate visiondrive-ai scaffold can be run from its configured project environment:
-pytest
-
-22. Security and Privacy
-Tesla360 should follow these principles:
-1. Protect API keys.
-2. Hash passwords securely.
-3. Use authenticated sessions.
-4. Validate user inputs.
-5. Restrict API access.
-6. Configure CORS carefully.
-7. Request camera permission explicitly.
-8. Request location permission explicitly.
-9. Avoid storing unnecessary camera footage.
-10. Protect personal and vehicle-related data.
-Camera and GPS access should be transparent to users.
-23. Current Implementation Status
-The following table distinguishes existing source-code features from features that still require further development.
-Feature	Status in inspected source
-React frontend	Implemented
-Express backend	Implemented
-SQLite database	Implemented
-User authentication	Implemented
-Vehicle APIs	Implemented
-Deterministic EV & DTC Advisor	Implemented (rule-based, zero external APIs)
-Browser camera integration	Implemented
-Browser classical optical CV	Implemented
-Browser GPS	Implemented
-OpenStreetMap & Leaflet integration	Implemented
-3D visualization	Implemented
-Vehicle comparison	Implemented
-EV range calculations	Implemented
-Python FastAPI backend	Optional (shows clear status when disconnected)
-Python WebSocket perception endpoint	Optional (classical OpenCV IPM & pothole CV)
-Custom autonomous-driving model	Not applicable (deterministic system)
-Complete autonomous driving	Not implemented
-Certified safety system	Not implemented
-VisionDrive AI full pipeline	Legacy unused directory; not part of Tesla360 runtime
-
-
-24. Important Limitations
-Tesla360 is a research prototype.
-
-It must not be used as a replacement for:
-- A certified ADAS system.
-- A vehicle manufacturer's safety system.
-- A professional navigation device.
-- A validated collision-warning system.
-- A certified autonomous-driving platform.
-Computer vision and sensor heuristics can be inaccurate. GPS can be unreliable. Camera visibility can be limited. Network services can fail.
-
-All driving decisions must remain under the control of a qualified human driver.
-25. GitHub Repository
-Repository:
-https://github.com/denishkanani/Tesla360
-
-Owner:
-denishkanani
-26. Project Vision
-Tesla360 explores how deterministic classical computer vision, GPS, real-time camera processing, automotive engineering formulas, and intelligent vehicle interfaces can work together transparently without black-box neural dependencies.
