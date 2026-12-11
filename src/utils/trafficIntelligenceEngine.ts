@@ -6,6 +6,8 @@ export interface ExternalTrafficFeedSnapshot {
   status: 'ok' | 'unavailable';
   provider: TrafficProviderName;
   fetchedAt: string;
+  freshnessStatus?: 'live' | 'cached_fresh' | 'stale' | 'unavailable';
+  ageSeconds?: number;
   currentSpeedKmh: number | null;
   freeFlowSpeedKmh: number | null;
   jamFactor: number | null; // 0..10 scale when available
@@ -26,6 +28,11 @@ export interface CameraTrafficIntelligence {
   speedUnavailableReason: string | null;
   congestionTier: 'free' | 'moderate' | 'heavy';
   measuredAt: number;
+  timestampIso: string;
+  source: 'classical_camera_cv';
+  dataStatus: 'live_camera' | 'standby_no_vehicles';
+  confidence: number;
+  freshness: 'live';
 }
 
 const VEHICLE_CLASSES = new Set(['car', 'motorcycle', 'bicycle', 'bus', 'truck']);
@@ -117,6 +124,16 @@ export function computeCameraTrafficIntelligence(params: {
       ? 'moderate'
       : 'free';
 
+  const avgConfidence =
+    vehicles.length > 0
+      ? Number(
+          (
+            vehicles.reduce((sum, v) => sum + (Number.isFinite(v.confidence) ? v.confidence : 0), 0) /
+            vehicles.length
+          ).toFixed(2)
+        )
+      : 0;
+
   return {
     totalVehicles: vehicles.length,
     countsByClass,
@@ -128,5 +145,10 @@ export function computeCameraTrafficIntelligence(params: {
     speedUnavailableReason,
     congestionTier,
     measuredAt: nowMs,
+    timestampIso: new Date(nowMs).toISOString(),
+    source: 'classical_camera_cv',
+    dataStatus: vehicles.length > 0 ? 'live_camera' : 'standby_no_vehicles',
+    confidence: avgConfidence,
+    freshness: 'live',
   };
 }

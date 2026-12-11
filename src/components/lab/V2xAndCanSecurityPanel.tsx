@@ -75,6 +75,9 @@ export const V2xAndCanSecurityPanel: React.FC = () => {
         alertsSummary,
       });
       setIncidents((prev) => [res.incident, ...prev]);
+      if (res.recordToken) {
+        setIncidentTokens((prev) => ({ ...prev, [res.incident.id]: res.recordToken! }));
+      }
     } catch (err) {
       setIncidentError(err instanceof Error ? err.message : 'Unable to save incident report.');
     } finally {
@@ -82,12 +85,14 @@ export const V2xAndCanSecurityPanel: React.FC = () => {
     }
   };
 
+  const [incidentTokens, setIncidentTokens] = useState<Record<string, string>>({});
+
   const handleDeleteIncident = async (id: string) => {
     try {
-      await platformApi.deleteCanIncident(id);
+      await platformApi.deleteCanIncident(id, incidentTokens[id]);
       setIncidents((prev) => prev.filter((item) => item.id !== id));
-    } catch {
-      // ignore
+    } catch (err) {
+      setIncidentError(err instanceof Error ? err.message : 'Unable to delete incident.');
     }
   };
 

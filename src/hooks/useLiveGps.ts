@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GpsPermissionStatus, GpsReading } from '../types/trip';
 import {
   evaluateGpsAccuracy,
+  GPS_STALE_THRESHOLD_MS,
   isSecureOriginForDeviceSensors,
   mapGeolocationErrorToState,
+  validateGpsCoordinates,
   type GpsAccuracyEvaluation,
 } from '../utils/gpsPrecision';
 import { computeBearingDegrees, deriveGpsSpeedKmh } from '../utils/tripEngine';
@@ -92,10 +94,20 @@ export function useLiveGps(): UseLiveGpsResult {
         inFlightRequestRef.current = false;
 
         const { latitude, longitude, speed, heading, accuracy } = pos.coords;
-        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-
         const ts = pos.timestamp || Date.now();
         const prev = prevReadingRef.current;
+
+        const coordCheck = validateGpsCoordinates({
+          lat: latitude,
+          lng: longitude,
+          prevReading: prev,
+          timestampMs: ts,
+        });
+        if (!coordCheck.valid) {
+          setGpsStatus('invalid_data');
+          setGpsError(coordCheck.reason ?? 'Invalid GPS coordinates received.');
+          return;
+        }
 
         const speedKmh = deriveGpsSpeedKmh({
           prevReading: prev,
@@ -243,6 +255,19 @@ export function useLiveGps(): UseLiveGpsResult {
       clearExistingWatch();
     };
   }, [clearExistingWatch, secureOrigin, startWatch]);
+
+  // Monitor active watch signal freshness and flag stale signals >15s without wiping last valid coords
+  useEffect(() => {
+    if (!isWatching || lastUpdatedAt === null) return;
+    const timer = window.setInterval(() => {
+      if (!mountedRef.current) return;
+      if (Date.now() - lastUpdatedAt > GPS_STALE_THRESHOLD_MS) {
+        setGpsStatus((prev) => (prev === 'active' || prev === 'poor_accuracy' ? 'stale' : prev));
+        setGpsError('No fresh GPS fix in over 15s. Last known coordinates retained.');
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [isWatching, lastUpdatedAt]);
 
   const accuracyEval = evaluateGpsAccuracy(gpsReading?.accuracyMeters ?? null);
 

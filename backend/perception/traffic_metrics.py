@@ -12,6 +12,7 @@ Computes deterministic traffic analytics purely from tracked detections:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 
@@ -99,6 +100,9 @@ def compute_camera_traffic_metrics(
         else "free"
     )
 
+    timestamp_iso = datetime.now(timezone.utc).isoformat()
+    confidence = 0.85 if speed_available else (0.65 if total_vehicles > 0 else 0.0)
+
     return {
         "vehicleCount": total_vehicles,
         "countsByClass": class_counts,
@@ -109,4 +113,9 @@ def compute_camera_traffic_metrics(
         "speedAvailable": speed_available,
         "speedStatusReason": speed_reason,
         "congestionState": congestion,
+        "source": "classical_camera_cv",
+        "timestampIso": timestamp_iso,
+        "dataStatus": "live_camera" if total_vehicles > 0 else "standby_no_vehicles",
+        "confidence": confidence,
+        "freshness": "live",
     }

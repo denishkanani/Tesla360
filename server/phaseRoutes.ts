@@ -6,9 +6,21 @@
  * - Phase 8: GET /api/diagnostics/system (security-safe health & hardware readiness diagnostics)
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Express } from 'express';
-import { queryExternalTrafficProvider } from './trafficProviders.ts';
+import type { AuthedRequest } from './auth.ts';
+import {
+  createPlateHmacToken,
+  getAnprSecurityStatus,
+  verifyPlateHmacToken,
+} from './anprSecurity.ts';
+import type { AnprAuditLogRecord } from './db.ts';
+import {
+  getTrafficProviderHealth,
+  queryExternalTrafficProvider,
+} from './trafficProviders.ts';
+import { validateIndianPlateFormat } from '../src/utils/anprEngine.ts';
 import {
   buildAdajanToPalRtoGraph,
   DirectedRoadGraph,
@@ -21,6 +33,16 @@ export interface PhaseRoutesDeps {
   isRateLimited: (bucketKey: string, maxRequests: number, windowMs: number) => boolean;
   getDbMetrics: () => { vehicles: number; users: number; driveLogs: number };
   getPerceptionHealth: () => Promise<{ available: boolean; message: string }>;
+  recordAnprAudit?: (entry: {
+    id: string;
+    privacyToken: string;
+    maskedPlate: string;
+    stateCode?: string | null;
+    formatType?: string;
+    confidence?: number;
+    cameraSlot?: string;
+  }) => AnprAuditLogRecord;
+  listAnprAudits?: (limit?: number) => AnprAuditLogRecord[];
 }
 
 export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
@@ -265,12 +287,98 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
     }
   });
 
+  // Phase 4: Privacy-First HMAC ANPR Tokenization, Verification & Masked Audit Trail
+  app.post('/api/anpr/tokenize', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (deps.isRateLimited(`anpr-tokenize:${ip}`, 60, 60_000)) {
+      res.status(429).json({ error: 'ANPR tokenization rate limit reached. Please pause briefly.' });
+      return;
+    }
+
+    const rawPlate = typeof req.body?.plate === 'string' ? req.body.plate.trim() : '';
+    const cameraSlot =
+      typeof req.body?.cameraSlot === 'string' && req.body.cameraSlot.trim()
+        ? req.body.cameraSlot.trim().slice(0, 40)
+        : 'front_center';
+    const confidence = Number(req.body?.confidence ?? 0);
+
+    const syntax = validateIndianPlateFormat(rawPlate);
+    if (syntax.normalized.length < 4) {
+      res.status(400).json({
+        error: 'Number plate not readable.',
+        readable: false,
+      });
+      return;
+    }
+
+    const tokenized = createPlateHmacToken(syntax.normalized);
+    const auditRecord = deps.recordAnprAudit?.({
+      id: `anpr-${crypto.randomUUID()}`,
+      privacyToken: tokenized.privacyToken,
+      maskedPlate: tokenized.maskedPlate,
+      stateCode: syntax.stateCode,
+      formatType: syntax.formatType,
+      confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 0,
+      cameraSlot,
+    });
+
+    res.status(201).json({
+      privacyToken: tokenized.privacyToken,
+      maskedPlate: tokenized.maskedPlate,
+      algorithm: tokenized.algorithm,
+      keyMode: tokenized.keyMode,
+      validFormat: syntax.valid,
+      formatType: syntax.formatType,
+      stateCode: syntax.stateCode,
+      reason: syntax.reason,
+      auditId: auditRecord?.id ?? null,
+    });
+  });
+
+  app.post('/api/anpr/verify', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (deps.isRateLimited(`anpr-verify:${ip}`, 60, 60_000)) {
+      res.status(429).json({ error: 'ANPR verification rate limit reached. Please pause briefly.' });
+      return;
+    }
+
+    const rawPlate = typeof req.body?.plate === 'string' ? req.body.plate.trim() : '';
+    const privacyToken =
+      typeof req.body?.privacyToken === 'string' ? req.body.privacyToken.trim() : '';
+    if (!rawPlate || !privacyToken) {
+      res.status(400).json({ error: 'Both plate and privacyToken are required.' });
+      return;
+    }
+
+    const verification = verifyPlateHmacToken(rawPlate, privacyToken);
+    res.json({
+      valid: verification.valid,
+      rotatedMatch: verification.rotatedMatch,
+      algorithm: 'hmac-sha256',
+    });
+  });
+
+  app.get('/api/anpr/audit-logs', (req: AuthedRequest, res) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required to view ANPR audit logs.' });
+      return;
+    }
+    const rawLimit = Number(req.query.limit ?? 30);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.round(rawLimit))) : 30;
+    const logs = deps.listAnprAudits ? deps.listAnprAudits(limit) : [];
+    res.json({
+      logs,
+      rawPlatePersisted: false,
+    });
+  });
+
   // Phase 8: Security-Safe System & Hardware Diagnostics
   app.get('/api/diagnostics/system', async (_req, res) => {
     const dbMetrics = deps.getDbMetrics();
     const perception = await deps.getPerceptionHealth();
     const hereConfigured = Boolean((process.env.HERE_API_KEY ?? '').trim());
     const tomtomConfigured = Boolean((process.env.TOMTOM_API_KEY ?? '').trim());
+    const anprSecurity = getAnprSecurityStatus();
 
     res.json({
       service: 'Tesla360 Platform & Perception Gateway',
@@ -284,16 +392,19 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
         hereConfigured,
         tomtomConfigured,
         mode: hereConfigured ? 'here_v7' : tomtomConfigured ? 'tomtom_v4' : 'unconfigured_honest_unavailable',
+        health: getTrafficProviderHealth(),
       },
       gnssHardware: {
         serialConfigured: Boolean((process.env.TESLA360_GNSS_SERIAL_DEVICE ?? '').trim()),
         tcpConfigured: Boolean((process.env.TESLA360_GNSS_TCP_HOST ?? '').trim()),
         browserGeolocationSupported: true,
       },
+      anprSecurity,
       security: {
         serverSideKeysOnly: true,
         privacyPlateMaskingDefault: true,
         noRawPlateStorage: true,
+        hmacPlateTokenization: true,
         driverApprovalRequiredForRouteSwitch: true,
         vehicleActuationDisabled: true,
       },

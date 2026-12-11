@@ -88,10 +88,33 @@ test('Phase 4: non-neural OCR templates decode rendered plate and produce Unread
   assert.equal(res.rawCropStored, false);
   assert.ok(res.privacyToken?.startsWith('anpr-'));
 
-  // Blank uniform frame MUST fall back honestly to Unreadable Plate
+  // Blank uniform frame MUST fall back honestly to Number plate not readable.
   const blank = new Uint8ClampedArray(width * height * 4).fill(120);
   const unreadable = runClassicalAnprOnRgba({ rgba: blank, width, height });
   assert.equal(unreadable.readable, false);
-  assert.equal(unreadable.displayText, 'Unreadable Plate');
+  assert.equal(unreadable.displayText, 'Number plate not readable.');
   assert.equal(unreadable.rawPlate, null);
+
+  // Local browser tokens must be ephemeral (non-deterministic across runs) rather than deterministic plate hashes
+  const resRepeat = runClassicalAnprOnRgba({ rgba, width, height });
+  assert.equal(resRepeat.readable, true);
+  assert.ok(res.privacyToken?.startsWith('anpr-'));
+  assert.notEqual(res.privacyToken, resRepeat.privacyToken);
+
+  // Steep diagonal plate skew (>0.35 slope) is rejected honestly as unreadable
+  const skewedRgba = new Uint8ClampedArray(width * height * 4).fill(40);
+  for (let i = 3; i < skewedRgba.length; i += 4) skewedRgba[i] = 255;
+  for (let x = 80; x < 230; x++) {
+    const yBase = Math.round(70 + (x - 80) * 0.45);
+    for (let dy = 0; dy < 16; dy++) {
+      const y = Math.min(height - 1, Math.max(0, yBase + dy));
+      const idx = (y * width + x) * 4;
+      skewedRgba[idx] = 240;
+      skewedRgba[idx + 1] = 240;
+      skewedRgba[idx + 2] = 240;
+    }
+  }
+  const skewedRes = runClassicalAnprOnRgba({ rgba: skewedRgba, width, height });
+  assert.equal(skewedRes.readable, false);
+  assert.equal(skewedRes.displayText, 'Number plate not readable.');
 });

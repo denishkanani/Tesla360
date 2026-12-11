@@ -44,7 +44,7 @@ export function classifyBlobGeometry(params: {
   const aspect = widthNorm / Math.max(0.01, heightNorm);
   const areaNorm = widthNorm * heightNorm;
 
-  if (areaNorm < 0.0012 || edgeDensity < 0.06 || bottomYNorm < 0.25) {
+  if (areaNorm < 0.0018 || edgeDensity < 0.08 || bottomYNorm < 0.28) {
     return {
       className: 'unknown_object',
       label: 'Unknown Object',
@@ -241,6 +241,111 @@ export function detectTrafficLightFromRgba(params: {
   };
 }
 
+/**
+ * Deterministic shape + HSV chroma road-sign detector (red regulatory Stop / ring signs)
+ * inside the upper-right roadside corridor. Never fabricates uncertain signs.
+ */
+export function detectRoadSignsFromRgba(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  cameraSlot: CameraSlot;
+  intrinsics?: BrowserCameraIntrinsics;
+}): DetectedPerceptionObject | null {
+  const { rgba, width, height, cameraSlot, intrinsics } = params;
+  if (width < 48 || height < 48 || rgba.length < width * height * 4) return null;
+
+  const startX = Math.floor(width * 0.48);
+  const endX = Math.floor(width * 0.96);
+  const startY = Math.floor(height * 0.1);
+  const endY = Math.floor(height * 0.56);
+
+  const cellW = Math.max(8, Math.floor((endX - startX) / 10));
+  const cellH = Math.max(8, Math.floor((endY - startY) / 6));
+
+  let bestSign: { x0: number; y0: number; w: number; h: number; fill: number; whiteCenter: number } | null = null;
+
+  for (let y0 = startY; y0 <= endY - cellH; y0 += Math.max(4, Math.floor(cellH * 0.5))) {
+    for (let x0 = startX; x0 <= endX - cellW; x0 += Math.max(4, Math.floor(cellW * 0.5))) {
+      let redCount = 0;
+      let brightInnerCount = 0;
+      let total = 0;
+      let minX = x0 + cellW;
+      let maxX = x0;
+      let minY = y0 + cellH;
+      let maxY = y0;
+
+      for (let y = y0; y < y0 + cellH; y++) {
+        for (let x = x0; x < x0 + cellW; x++) {
+          const i = (y * width + x) * 4;
+          const r = rgba[i];
+          const g = rgba[i + 1];
+          const b = rgba[i + 2];
+          total += 1;
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+          if (r > 155 && g < 85 && b < 85 && sat > 0.45) {
+            redCount += 1;
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minY = Math.min(minY, y);
+            maxY = Math.max(maxY, y);
+          } else if (r > 195 && g > 195 && b > 195) {
+            brightInnerCount += 1;
+          }
+        }
+      }
+
+      if (total === 0 || redCount < 16) continue;
+      const fill = redCount / total;
+      const whiteCenter = brightInnerCount / total;
+      const bw = Math.max(1, maxX - minX + 1);
+      const bh = Math.max(1, maxY - minY + 1);
+      const aspect = bw / bh;
+
+      if (fill >= 0.25 && fill <= 0.85 && whiteCenter >= 0.04 && aspect >= 0.72 && aspect <= 1.38) {
+        if (!bestSign || fill > bestSign.fill) {
+          bestSign = { x0: minX, y0: minY, w: bw, h: bh, fill, whiteCenter };
+        }
+      }
+    }
+  }
+
+  if (!bestSign) return null;
+  const nx = bestSign.x0 / width;
+  const ny = bestSign.y0 / height;
+  const nw = bestSign.w / width;
+  const nh = bestSign.h / height;
+  const dist = estimateCalibratedDistanceBrowser({
+    bboxHeightNorm: Math.max(0.05, nh),
+    bottomYNorm: ny + nh,
+    objectClass: 'stop_sign',
+    intrinsics,
+  });
+
+  return {
+    id: 'cv-sign-stop-regulatory',
+    className: 'stop_sign',
+    label: 'Regulatory Stop / Red Sign',
+    confidence: Number(Math.min(0.84, 0.56 + bestSign.fill * 0.35).toFixed(2)),
+    bboxNorm: [Number(nx.toFixed(4)), Number(ny.toFixed(4)), Number(nw.toFixed(4)), Number(nh.toFixed(4))],
+    laneIndex: estimateLaneIndex(nx + nw * 0.5),
+    distanceMeters: dist.distanceMeters,
+    distanceUncertaintyMeters: dist.uncertaintyMeters,
+    calibrationStatus: dist.calibrationStatus,
+    distanceMethod: dist.method,
+    relativeSpeedKmh: 0,
+    ttcSeconds: null,
+    ttcUncertaintySeconds: null,
+    wrongSide: false,
+    aggressiveWeave: false,
+    riskLevel: 'caution',
+    cameraSlot,
+    source: 'live_cv',
+  };
+}
+
 interface InternalTrack {
   id: string;
   className: DetectedObjectClass;
@@ -250,6 +355,22 @@ interface InternalTrack {
   frames: number;
   missed: number;
   lastTimestampMs: number;
+  lastDet: DetectedPerceptionObject;
+}
+
+export function clampBboxNorm(
+  bbox: [number, number, number, number]
+): [number, number, number, number] {
+  const x = Math.max(0, Math.min(0.99, bbox[0]));
+  const y = Math.max(0, Math.min(0.99, bbox[1]));
+  const w = Math.max(0.01, Math.min(1 - x, bbox[2]));
+  const h = Math.max(0.01, Math.min(1 - y, bbox[3]));
+  return [
+    Number(x.toFixed(4)),
+    Number(y.toFixed(4)),
+    Number(w.toFixed(4)),
+    Number(h.toFixed(4)),
+  ];
 }
 
 function computeIoU(a: [number, number, number, number], b: [number, number, number, number]): number {
@@ -281,7 +402,11 @@ export class BrowserClassicalTracker {
     const matchedTrackIds = new Set<string>();
     const results: DetectedPerceptionObject[] = [];
 
-    for (const det of detections) {
+    for (const rawDet of detections) {
+      const det: DetectedPerceptionObject = {
+        ...rawDet,
+        bboxNorm: clampBboxNorm(rawDet.bboxNorm),
+      };
       let bestId: string | null = null;
       let bestIou = 0.22;
       for (const [id, trk] of this.tracks.entries()) {
@@ -318,7 +443,8 @@ export class BrowserClassicalTracker {
               })
             : { ttcSeconds: null, ttcUncertaintySeconds: null };
 
-        results.push({
+        const confirmed = trk.frames >= 2;
+        const out: DetectedPerceptionObject = {
           ...det,
           id: trk.id,
           trackId: trk.id,
@@ -327,9 +453,21 @@ export class BrowserClassicalTracker {
           ttcSeconds: ttc.ttcSeconds,
           ttcUncertaintySeconds: ttc.ttcUncertaintySeconds,
           trackedFrames: trk.frames,
-        });
+          confirmationState: confirmed ? 'confirmed' : 'tentative',
+          occluded: false,
+        };
+        trk.lastDet = out;
+        results.push(out);
       } else {
         const newId = `cv-trk-${this.nextId++}`;
+        const out: DetectedPerceptionObject = {
+          ...det,
+          id: newId,
+          trackId: newId,
+          trackedFrames: 1,
+          confirmationState: 'tentative',
+          occluded: false,
+        };
         this.tracks.set(newId, {
           id: newId,
           className: det.className,
@@ -339,20 +477,26 @@ export class BrowserClassicalTracker {
           frames: 1,
           missed: 0,
           lastTimestampMs: timestampMs,
+          lastDet: out,
         });
-        results.push({
-          ...det,
-          id: newId,
-          trackId: newId,
-          trackedFrames: 1,
-        });
+        results.push(out);
       }
     }
 
     for (const [id, trk] of this.tracks.entries()) {
       if (!matchedTrackIds.has(id)) {
         trk.missed += 1;
-        if (trk.missed > 4) {
+        if (trk.missed <= 2 && trk.frames >= 2) {
+          const dtCoast = Math.max(0.05, (timestampMs - trk.lastTimestampMs) / 1000);
+          const predictedDist = Math.max(1.2, trk.distanceM - trk.velocityMps * dtCoast);
+          results.push({
+            ...trk.lastDet,
+            distanceMeters: Number(predictedDist.toFixed(1)),
+            confidence: Number(Math.max(0.35, trk.lastDet.confidence * 0.85).toFixed(2)),
+            confirmationState: 'confirmed',
+            occluded: true,
+          });
+        } else if (trk.missed > 4) {
           this.tracks.delete(id);
         }
       }
@@ -510,15 +654,19 @@ export class ClassicalBrowserDetector {
         const bw = ((maxC - minC + 1) * cellW) / width;
         const bh = ((maxR - minR + 1) * cellH) / height;
 
-        // Ignore huge frame-wide lighting shifts (>65% of viewport)
-        if (bw * bh > 0.65) continue;
+        // Reject upper-sky false positives and huge frame-wide lighting shifts
+        if (by < 0.22 || bw * bh > 0.65 || bw < 0.04 || bh < 0.045) continue;
+
+        const avgEdge = sumEdge / count;
+        // Reject low-contrast uniform shadow patches
+        if (avgEdge < 0.14) continue;
 
         const cls = classifyBlobGeometry({
           widthNorm: bw,
           heightNorm: bh,
           bottomYNorm: by + bh,
           motionScore: sumMotion / count,
-          edgeDensity: sumEdge / count,
+          edgeDensity: avgEdge,
           intrinsics,
         });
 
@@ -571,6 +719,17 @@ export class ClassicalBrowserDetector {
     });
     if (signal) {
       rawDetections.push(signal);
+    }
+
+    const sign = detectRoadSignsFromRgba({
+      rgba,
+      width,
+      height,
+      cameraSlot,
+      intrinsics,
+    });
+    if (sign) {
+      rawDetections.push(sign);
     }
 
     return this.tracker.update(rawDetections, timestampMs);

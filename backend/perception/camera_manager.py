@@ -35,11 +35,31 @@ CANONICAL_CAMERA_POSITIONS: Tuple[str, ...] = (
     "cabin_interior",
 )
 
+CAMERA_POSITION_LABELS: Dict[str, str] = {
+    "front_main": "Front Main Camera",
+    "left_pillar": "Front Left Camera",
+    "right_pillar": "Front Right Camera",
+    "rear_main": "Rear Main Camera",
+    "left_repeater": "Rear Left Camera",
+    "right_repeater": "Rear Right Camera",
+    "front_wide": "Left Side Camera",
+    "front_tele": "Right Side Camera",
+    "cabin_interior": "Cabin/Driver Camera",
+}
+
 LEGACY_CAMERA_ALIASES: Dict[str, str] = {
     "front": "front_main",
     "rear": "rear_main",
     "left": "left_repeater",
     "right": "right_repeater",
+    "front_left": "left_pillar",
+    "front_right": "right_pillar",
+    "rear_left": "left_repeater",
+    "rear_right": "right_repeater",
+    "left_side": "front_wide",
+    "right_side": "front_tele",
+    "cabin": "cabin_interior",
+    "driver": "cabin_interior",
 }
 
 
@@ -207,6 +227,8 @@ class CameraSlotState:
     processed_frames: int = 0
     avg_latency_ms: float = 0.0
     last_frame_ts: Optional[float] = None
+    reconnect_attempts: int = 0
+    out_of_order_frames: int = 0
     _timestamps: Deque[float] = field(default_factory=lambda: deque(maxlen=30))
 
     def estimated_fps(self) -> float:
@@ -221,6 +243,7 @@ class CameraSlotState:
         qstats = self.queue.stats()
         return {
             "position": self.position,
+            "label": CAMERA_POSITION_LABELS.get(self.position, self.position),
             "status": self.status,
             "adapterType": self.adapter_type,
             "sourceId": self.source_id,
@@ -229,6 +252,8 @@ class CameraSlotState:
             "fps": self.estimated_fps(),
             "avgLatencyMs": round(self.avg_latency_ms, 1),
             "lastFrameAt": self.last_frame_ts,
+            "reconnectAttempts": self.reconnect_attempts,
+            "outOfOrderFrames": self.out_of_order_frames,
             "queue": qstats,
             "calibration": self.intrinsics.to_dict(),
         }
@@ -307,6 +332,42 @@ class MultiCameraManager:
             slot.intrinsics = intrinsics
             return slot.to_dict()
 
+    def mark_disconnected(self, position: str, reason: str = "Camera disconnected") -> Dict[str, Any]:
+        pos = normalize_camera_position(position)
+        with self._lock:
+            existing = self._adapters.pop(pos, None)
+            if existing is not None:
+                existing.disconnect()
+            slot = self.slots[pos]
+            slot.status = "disconnected"
+            slot.last_error = reason
+            slot.queue.clear()
+            return slot.to_dict()
+
+    def schedule_reconnect(self, position: str, max_attempts: int = 3) -> Dict[str, Any]:
+        pos = normalize_camera_position(position)
+        with self._lock:
+            slot = self.slots[pos]
+            slot.reconnect_attempts += 1
+            if slot.reconnect_attempts > max_attempts:
+                slot.status = "error"
+                slot.last_error = f"Camera reconnect limit ({max_attempts}) exceeded"
+                return {
+                    "allowed": False,
+                    "attempt": slot.reconnect_attempts,
+                    "backoffSeconds": 0.0,
+                    "slot": slot.to_dict(),
+                }
+            backoff = min(8.0, 0.5 * (2 ** (slot.reconnect_attempts - 1)))
+            slot.status = "reconnecting"
+            slot.last_error = f"Attempting reconnect ({slot.reconnect_attempts}/{max_attempts})"
+            return {
+                "allowed": True,
+                "attempt": slot.reconnect_attempts,
+                "backoffSeconds": backoff,
+                "slot": slot.to_dict(),
+            }
+
     def push_frame(
         self,
         position: str,
@@ -318,9 +379,18 @@ class MultiCameraManager:
         source_type: str = "browser_websocket",
     ) -> Dict[str, Any]:
         pos = normalize_camera_position(position)
-        ts = time.time() if timestamp_s is None else float(timestamp_s)
+        now = time.time()
+        ts = now if timestamp_s is None else float(timestamp_s)
+        if ts <= 0.0 or (ts - now) > 5.0:
+            raise ValueError("Invalid or future-skewed camera frame timestamp.")
+
         with self._lock:
             slot = self.slots[pos]
+            if slot.last_frame_ts is not None and ts < slot.last_frame_ts:
+                slot.out_of_order_frames += 1
+                slot.queue.dropped_frames += 1
+                return slot.to_dict()
+
             seq = slot.processed_frames + 1
             packet = FramePacket(
                 position=pos,
@@ -333,6 +403,8 @@ class MultiCameraManager:
             )
             slot.queue.push(packet)
             slot.status = "connected"
+            slot.last_error = None
+            slot.reconnect_attempts = 0
             slot.processed_frames = seq
             slot.last_frame_ts = ts
             slot._timestamps.append(ts)
@@ -379,11 +451,25 @@ class MultiCameraManager:
         with self._lock:
             return [self.slots[pos].to_dict() for pos in CANONICAL_CAMERA_POSITIONS]
 
+    def shutdown(self) -> None:
+        with self._lock:
+            for adapter in self._adapters.values():
+                adapter.disconnect()
+            self._adapters.clear()
+            for slot in self.slots.values():
+                slot.queue.clear()
+                slot.status = "standby"
+                slot.last_error = None
+
     def health_summary(self) -> Dict[str, Any]:
         with self._lock:
             slot_dicts = [self.slots[pos].to_dict() for pos in CANONICAL_CAMERA_POSITIONS]
             connected = [s for s in slot_dicts if s["status"] == "connected"]
-            unavailable = [s for s in slot_dicts if s["status"] in ("hardware_unavailable", "error")]
+            unavailable = [
+                s
+                for s in slot_dicts
+                if s["status"] in ("hardware_unavailable", "disconnected", "error")
+            ]
             total_dropped = sum(s["queue"]["droppedFrames"] for s in slot_dicts)
             avg_latency = (
                 round(sum(s["avgLatencyMs"] for s in connected) / len(connected), 1)

@@ -58,6 +58,7 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
     useState<MaintenanceInput['regenBrakingLevel']>('high');
 
   const [driveLogs, setDriveLogs] = useState<EvDriveLog[]>([]);
+  const [driveLogTokens, setDriveLogTokens] = useState<Record<string, string>>({});
   const [tripDistanceKm, setTripDistanceKm] = useState('85');
   const [tripEnergyKwh, setTripEnergyKwh] = useState('14.2');
   const [tripNotes, setTripNotes] = useState('');
@@ -134,6 +135,9 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
         notes: tripNotes,
       });
       setDriveLogs((prev) => [res.log, ...prev]);
+      if (res.recordToken) {
+        setDriveLogTokens((prev) => ({ ...prev, [res.log.id]: res.recordToken! }));
+      }
       setTripNotes('');
     } catch (err: unknown) {
       setLogError(err instanceof Error ? err.message : 'Unable to save drive log.');
@@ -144,10 +148,10 @@ export const EvRangeMaintenance: React.FC<EvRangeMaintenanceProps> = ({
 
   const handleDeleteLog = async (id: string) => {
     try {
-      await platformApi.deleteDriveLog(id);
+      await platformApi.deleteDriveLog(id, driveLogTokens[id]);
       setDriveLogs((prev) => prev.filter((item) => item.id !== id));
-    } catch {
-      // ignore transient delete error
+    } catch (err: unknown) {
+      setLogError(err instanceof Error ? err.message : 'Delete requires sign-in or record ownership.');
     }
   };
 

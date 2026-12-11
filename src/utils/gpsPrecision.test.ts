@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CAMERA_STATUS_LABELS,
+  GPS_STALE_THRESHOLD_MS,
+  GPS_STATUS_LABELS,
   evaluateGpsAccuracy,
   formatHeadingWithCardinal,
   formatSensorClock,
   isSecureOriginForDeviceSensors,
   mapCameraErrorToState,
   mapGeolocationErrorToState,
+  validateGpsCoordinates,
 } from './gpsPrecision';
 
 test('evaluateGpsAccuracy classifies high, moderate, poor (>50m), and unknown accuracy', () => {
@@ -60,4 +64,33 @@ test('isSecureOriginForDeviceSensors enforces HTTPS except localhost', () => {
   assert.equal(isSecureOriginForDeviceSensors({ protocol: 'http:', hostname: 'localhost' }), true);
   assert.equal(isSecureOriginForDeviceSensors({ protocol: 'http:', hostname: '192.168.1.50' }), false);
   assert.equal(formatSensorClock(null), '--:--:--');
+});
+
+test('validateGpsCoordinates rejects NaN, out-of-range, (0,0) null-island, and implausible jumps', () => {
+  assert.equal(validateGpsCoordinates({ lat: NaN, lng: 72.7 }).valid, false);
+  assert.equal(validateGpsCoordinates({ lat: 95, lng: 72.7 }).valid, false);
+  assert.equal(validateGpsCoordinates({ lat: 0, lng: 0 }).valid, false);
+
+  const valid = validateGpsCoordinates({
+    lat: 21.1924,
+    lng: 72.7755,
+    prevReading: { lat: 21.1920, lng: 72.7750, timestamp: 1000 },
+    timestampMs: 3000,
+  });
+  assert.equal(valid.valid, true);
+
+  // Teleport jump from Surat to London in 1 second must fail plausibility
+  const teleport = validateGpsCoordinates({
+    lat: 51.5074,
+    lng: -0.1278,
+    prevReading: { lat: 21.1924, lng: 72.7755, timestamp: 1000 },
+    timestampMs: 2000,
+  });
+  assert.equal(teleport.valid, false);
+  assert.match(teleport.reason ?? '', /implausible GPS position jump/i);
+
+  assert.equal(GPS_STALE_THRESHOLD_MS, 15_000);
+  assert.equal(GPS_STATUS_LABELS.stale, 'Stale Signal');
+  assert.equal(GPS_STATUS_LABELS.invalid_data, 'Invalid GPS Data');
+  assert.equal(CAMERA_STATUS_LABELS.disconnected, 'Disconnected');
 });

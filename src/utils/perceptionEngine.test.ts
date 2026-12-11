@@ -409,5 +409,44 @@ test('evaluateBlindSpotZones respects configurable alert range for adjacent lane
   assert.equal(wideZone.leftNearestLabel, 'Motorcycle');
 });
 
+test('evaluatePerceptionSafety suppresses safety-critical lane drift alerts when uncalibrated or low confidence and tags alerts with metadata', () => {
+  const uncalibrated = evaluatePerceptionSafety({
+    objects: [],
+    egoSpeedKmh: 50,
+    weather: 'clear',
+    laneDetected: true,
+    leftLaneOffsetMeters: 0.4,
+    rightLaneOffsetMeters: 1.8,
+    cameraCalibrated: false,
+    laneConfidence: 0.85,
+  });
+  assert.equal(uncalibrated.alerts.some((a) => a.id.startsWith('alert-lane-drift')), false);
 
+  const lowConfidence = evaluatePerceptionSafety({
+    objects: [],
+    egoSpeedKmh: 50,
+    weather: 'clear',
+    laneDetected: true,
+    leftLaneOffsetMeters: 0.4,
+    rightLaneOffsetMeters: 1.8,
+    cameraCalibrated: true,
+    laneConfidence: 0.35,
+  });
+  assert.equal(lowConfidence.alerts.some((a) => a.id.startsWith('alert-lane-drift')), false);
 
+  const calibrated = evaluatePerceptionSafety({
+    objects: [],
+    egoSpeedKmh: 50,
+    weather: 'clear',
+    laneDetected: true,
+    leftLaneOffsetMeters: 0.4,
+    rightLaneOffsetMeters: 1.8,
+    cameraCalibrated: true,
+    laneConfidence: 0.82,
+  });
+  const laneAlert = calibrated.alerts.find((a) => a.id.startsWith('alert-lane-drift'));
+  assert.ok(laneAlert);
+  assert.ok(laneAlert.source);
+  assert.ok(laneAlert.timestamp);
+  assert.equal(laneAlert.valid, true);
+});

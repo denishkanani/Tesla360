@@ -7,15 +7,18 @@ strict Indian RTO / Bharat (BH) series syntax validation.
 Privacy-First Contract:
 - Raw plate image crops are NEVER persisted to disk or logs.
 - Outputs are masked by default (`GJ05••1234`) alongside a truncated SHA-256 token.
-- Ambiguous or failing candidates always return `"Unreadable Plate"`.
+- Ambiguous or failing candidates always return `"Number plate not readable."`.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import re
+import secrets
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import cv2  # type: ignore
@@ -143,9 +146,54 @@ def mask_plate_number(plate: str) -> str:
     return f"{cleaned[:4]}{'•' * max(2, len(cleaned) - 6)}{cleaned[-2:]}"
 
 
-def hash_plate_privacy_token(plate: str, salt: str = "tesla360-anpr-local") -> str:
-    digest = hashlib.sha256(f"{salt}:{plate}".encode("utf-8")).hexdigest()
-    return f"anpr-{digest[:12]}"
+_EPHEMERAL_HMAC_SECRET = secrets.token_bytes(32)
+
+
+def _get_primary_hmac_key() -> bytes:
+    configured = os.getenv("TESLA360_ANPR_HMAC_SECRET", "").strip()
+    if len(configured) >= 16:
+        return configured.encode("utf-8")
+    return _EPHEMERAL_HMAC_SECRET
+
+
+def _get_previous_hmac_key() -> Optional[bytes]:
+    previous = os.getenv("TESLA360_ANPR_HMAC_SECRET_PREVIOUS", "").strip()
+    if len(previous) >= 16:
+        return previous.encode("utf-8")
+    return None
+
+
+def hash_plate_privacy_token(plate: str, key_override: Optional[bytes] = None) -> str:
+    """Compute a keyed HMAC-SHA256 privacy token for a normalized Indian plate."""
+    cleaned = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    secret = key_override if key_override is not None else _get_primary_hmac_key()
+    digest = hmac.new(secret, f"tesla360-anpr-v1:{cleaned}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"hmac-{digest[:32]}"
+
+
+def verify_plate_privacy_token(
+    plate: str,
+    token: str,
+    key_override: Optional[bytes] = None,
+    previous_key_override: Optional[bytes] = None,
+) -> bool:
+    """Constant-time verification of an ANPR HMAC-SHA256 privacy token (supports key rotation)."""
+    cleaned = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    candidate = str(token or "").strip().lower()
+    if len(cleaned) < 4 or not re.match(r"^hmac-[0-9a-f]{32}$", candidate):
+        return False
+
+    expected_primary = hash_plate_privacy_token(cleaned, key_override=key_override)
+    if hmac.compare_digest(expected_primary, candidate):
+        return True
+
+    prev_key = previous_key_override if previous_key_override is not None else _get_previous_hmac_key()
+    if prev_key is not None:
+        expected_prev = hash_plate_privacy_token(cleaned, key_override=prev_key)
+        if hmac.compare_digest(expected_prev, candidate):
+            return True
+
+    return False
 
 
 def match_glyph_5x7(bitmap: List[int]) -> Tuple[str, float]:
@@ -171,8 +219,8 @@ def recognize_character_bitmaps(bitmaps: List[List[int]]) -> AnprResult:
     if len(bitmaps) < 8 or len(bitmaps) > 11:
         return AnprResult(
             readable=False,
-            display_text="Unreadable Plate",
-            masked_plate="Unreadable Plate",
+            display_text="Number plate not readable.",
+            masked_plate="Number plate not readable.",
             privacy_token=None,
             confidence=0.0,
             bbox=None,
@@ -190,8 +238,8 @@ def recognize_character_bitmaps(bitmaps: List[List[int]]) -> AnprResult:
     if not val.valid or avg_conf < 0.68:
         return AnprResult(
             readable=False,
-            display_text="Unreadable Plate",
-            masked_plate="Unreadable Plate",
+            display_text="Number plate not readable.",
+            masked_plate="Number plate not readable.",
             privacy_token=None,
             confidence=avg_conf,
             bbox=None,
@@ -214,8 +262,8 @@ def scan_frame_for_plate(frame: Any) -> AnprResult:
     if not CV2_AVAILABLE or frame is None or getattr(frame, "size", 0) == 0:
         return AnprResult(
             readable=False,
-            display_text="Unreadable Plate",
-            masked_plate="Unreadable Plate",
+            display_text="Number plate not readable.",
+            masked_plate="Number plate not readable.",
             privacy_token=None,
             confidence=0.0,
             bbox=None,
@@ -247,8 +295,8 @@ def scan_frame_for_plate(frame: Any) -> AnprResult:
     if best_roi is None:
         return AnprResult(
             readable=False,
-            display_text="Unreadable Plate",
-            masked_plate="Unreadable Plate",
+            display_text="Number plate not readable.",
+            masked_plate="Number plate not readable.",
             privacy_token=None,
             confidence=0.0,
             bbox=None,
@@ -257,7 +305,38 @@ def scan_frame_for_plate(frame: Any) -> AnprResult:
 
     x, y, bw, bh = best_roi
     crop = gray[y : y + bh, x : x + bw]
-    _, bin_crop = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    crop = cv2.GaussianBlur(crop, (3, 3), 0)
+
+    # Deskew mild tilt and reject severe angular distortion (>22 degrees)
+    _, otsu_bin = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    adapt_bin = cv2.adaptiveThreshold(
+        crop, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 6
+    )
+    bin_crop = cv2.bitwise_and(otsu_bin, adapt_bin)
+    coords = np.column_stack(np.where(bin_crop > 0))
+    if len(coords) >= 16:
+        angle = cv2.minAreaRect(coords)[-1]
+        if angle < -45:
+            angle = -(90 + angle)
+        else:
+            angle = -angle
+        if abs(angle) > 22.0:
+            return AnprResult(
+                readable=False,
+                display_text="Number plate not readable.",
+                masked_plate="Number plate not readable.",
+                privacy_token=None,
+                confidence=0.0,
+                bbox=(round(x / w, 4), round(y / h, 4), round(bw / w, 4), round(bh / h, 4)),
+                reason="Unreadable Plate — severe skew distortion",
+            )
+        if abs(angle) > 1.5:
+            center = (bw / 2.0, bh / 2.0)
+            rot_m = cv2.getRotationMatrix2D(center, angle, 1.0)
+            bin_crop = cv2.warpAffine(
+                bin_crop, rot_m, (bw, bh), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT
+            )
+
     col_sums = np.sum(bin_crop > 0, axis=0)
 
     spans: List[Tuple[int, int]] = []
@@ -269,9 +348,10 @@ def scan_frame_for_plate(frame: Any) -> AnprResult:
             start = cx
         elif col_sums[cx] < max(2, int(bh * 0.16)) and in_span:
             in_span = False
-            if cx - start >= 2:
+            span_w = cx - start
+            if 2 <= span_w <= int(bh * 1.45):
                 spans.append((start, cx - 1))
-    if in_span and len(col_sums) - start >= 2:
+    if in_span and 2 <= len(col_sums) - start <= int(bh * 1.45):
         spans.append((start, len(col_sums) - 1))
 
     bitmaps: List[List[int]] = []

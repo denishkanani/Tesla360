@@ -56,7 +56,7 @@ def classify_contour_geometry(
     aspect = width_norm / max(0.01, height_norm)
     area_norm = width_norm * height_norm
 
-    if area_norm < 0.0012 or bottom_y_norm < 0.25 or area_fill_ratio < 0.25:
+    if area_norm < 0.0018 or bottom_y_norm < 0.28 or area_fill_ratio < 0.28:
         return (
             "unknown_object",
             "unknown",
@@ -182,6 +182,54 @@ class ClassicalObjectDetector:
             reason=f"HSV bright chroma cluster ({state})",
         )
 
+    def detect_road_signs(
+        self, frame: Any, intrinsics: CameraIntrinsics
+    ) -> Optional[ClassicalDetection]:
+        """Deterministic HSV red-border + inner-contrast regulatory Stop/ring sign detection."""
+        if not CV2_AVAILABLE or frame is None or frame.size == 0:
+            return None
+        h, w = frame.shape[:2]
+        roi = frame[int(h * 0.1) : int(h * 0.56), int(w * 0.48) : int(w * 0.96)]
+        if roi.size == 0:
+            return None
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        red_mask = cv2.bitwise_or(
+            cv2.inRange(hsv, np.array([0, 120, 110]), np.array([10, 255, 255])),
+            cv2.inRange(hsv, np.array([165, 120, 110]), np.array([180, 255, 255])),
+        )
+        contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:4]:
+            area = float(cv2.contourArea(cnt))
+            if area < 48.0:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            aspect = bw / max(1.0, float(bh))
+            if 0.7 <= aspect <= 1.4:
+                abs_x = x + int(w * 0.48)
+                abs_y = y + int(h * 0.1)
+                nx, ny, nw, nh = abs_x / w, abs_y / h, bw / w, bh / h
+                dist = estimate_calibrated_distance(
+                    label="stop_sign",
+                    box_height_px=float(bh),
+                    box_bottom_y_px=float(abs_y + bh),
+                    intrinsics=intrinsics,
+                    frame_width=w,
+                    frame_height=h,
+                )
+                return ClassicalDetection(
+                    label="stop_sign",
+                    category="sign",
+                    confidence=0.72,
+                    bbox=(round(nx, 4), round(ny, 4), round(nw, 4), round(nh, 4)),
+                    distance_m=dist.distance_m,
+                    distance_uncertainty_m=dist.uncertainty_m,
+                    calibration_status=dist.calibration_status,
+                    distance_method=dist.method,
+                    reason="HSV red regulatory shape cluster",
+                )
+        return None
+
     def detect_frame(
         self, frame: Any, intrinsics: CameraIntrinsics
     ) -> List[ClassicalDetection]:
@@ -208,7 +256,13 @@ class ClassicalObjectDetector:
             if area < min_area or area > w * h * 0.65:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            nx, ny, nw, nh = x / w, y / h, bw / w, bh / h
+            nx = max(0.0, min(0.99, x / w))
+            ny = max(0.0, min(0.99, y / h))
+            nw = max(0.01, min(1.0 - nx, bw / w))
+            nh = max(0.01, min(1.0 - ny, bh / h))
+            # Reject upper-sky false positives
+            if ny < 0.22 or nw < 0.04 or nh < 0.045:
+                continue
             fill_ratio = area / max(1.0, float(bw * bh))
 
             cls_label, cat, conf, reason = classify_contour_geometry(
@@ -245,5 +299,9 @@ class ClassicalObjectDetector:
         signal = self.detect_traffic_light(frame, intrinsics)
         if signal is not None:
             detections.append(signal)
+
+        sign = self.detect_road_signs(frame, intrinsics)
+        if sign is not None:
+            detections.append(sign)
 
         return detections

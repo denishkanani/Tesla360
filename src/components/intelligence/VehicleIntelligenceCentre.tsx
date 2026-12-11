@@ -286,6 +286,7 @@ export const VehicleIntelligenceCentre: React.FC<VehicleIntelligenceCentreProps>
 
   // Persisted Vehicle Health Reports (SQLite)
   const [reports, setReports] = useState<VehicleHealthReport[]>([]);
+  const [reportTokens, setReportTokens] = useState<Record<string, string>>({});
   const [reportsLoading, setReportsLoading] = useState<boolean>(false);
   const [savingReport, setSavingReport] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string | null>(null);
@@ -336,6 +337,9 @@ export const VehicleIntelligenceCentre: React.FC<VehicleIntelligenceCentreProps>
           `${DIGITAL_TWIN_SCENARIOS[telemetry.scenarioId].label} snapshot (${weather} weather).`,
       });
       setReports((prev) => [res.report, ...prev]);
+      if (res.recordToken) {
+        setReportTokens((prev) => ({ ...prev, [res.report.id]: res.recordToken! }));
+      }
     } catch (err) {
       setReportError(err instanceof Error ? err.message : 'Failed to save vehicle health report.');
     } finally {
@@ -346,7 +350,7 @@ export const VehicleIntelligenceCentre: React.FC<VehicleIntelligenceCentreProps>
   const handleDeleteReport = async (id: string) => {
     setReportError(null);
     try {
-      await platformApi.deleteHealthReport(id);
+      await platformApi.deleteHealthReport(id, reportTokens[id]);
       setReports((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       setReportError(err instanceof Error ? err.message : 'Failed to delete report.');

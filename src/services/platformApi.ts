@@ -169,16 +169,21 @@ export const platformApi = {
     hvacOn: boolean;
     notes?: string;
   }) {
-    return apiFetch<{ log: EvDriveLog }>('/api/telemetry/drive-logs', {
+    return apiFetch<{ log: EvDriveLog; recordToken?: string }>('/api/telemetry/drive-logs', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  deleteDriveLog(id: string) {
-    return apiFetch<{ ok: boolean }>(`/api/telemetry/drive-logs/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  deleteDriveLog(id: string, recordToken?: string | null, authToken?: string | null) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/telemetry/drive-logs/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: recordToken ? { 'X-Record-Token': recordToken } : undefined,
+      },
+      authToken
+    );
   },
 
   getHealthReports(vehicleId?: string) {
@@ -200,16 +205,21 @@ export const platformApi = {
     activeFaultCodes: string[];
     summary?: string;
   }) {
-    return apiFetch<{ report: VehicleHealthReport }>('/api/intelligence/reports', {
+    return apiFetch<{ report: VehicleHealthReport; recordToken?: string }>('/api/intelligence/reports', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  deleteHealthReport(id: string) {
-    return apiFetch<{ ok: boolean }>(`/api/intelligence/reports/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  deleteHealthReport(id: string, recordToken?: string | null, authToken?: string | null) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/intelligence/reports/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: recordToken ? { 'X-Record-Token': recordToken } : undefined,
+      },
+      authToken
+    );
   },
 
   getRoadQualityReports() {
@@ -229,16 +239,21 @@ export const platformApi = {
     source?: 'camera_cv' | 'field_survey' | 'simulated_sample';
     notes?: string;
   }) {
-    return apiFetch<{ report: RoadQualityReport }>('/api/road-quality/reports', {
+    return apiFetch<{ report: RoadQualityReport; recordToken?: string }>('/api/road-quality/reports', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  deleteRoadQualityReport(id: string) {
-    return apiFetch<{ ok: boolean }>(`/api/road-quality/reports/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  deleteRoadQualityReport(id: string, recordToken?: string | null, authToken?: string | null) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/road-quality/reports/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: recordToken ? { 'X-Record-Token': recordToken } : undefined,
+      },
+      authToken
+    );
   },
 
   getCanIncidents() {
@@ -254,16 +269,21 @@ export const platformApi = {
     flaggedFrameCount: number;
     alertsSummary: string;
   }) {
-    return apiFetch<{ incident: CanSecurityIncident }>('/api/engineering-lab/can-incidents', {
+    return apiFetch<{ incident: CanSecurityIncident; recordToken?: string }>('/api/engineering-lab/can-incidents', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  deleteCanIncident(id: string) {
-    return apiFetch<{ ok: boolean }>(`/api/engineering-lab/can-incidents/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  deleteCanIncident(id: string, recordToken?: string | null, authToken?: string | null) {
+    return apiFetch<{ ok: boolean }>(
+      `/api/engineering-lab/can-incidents/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: recordToken ? { 'X-Record-Token': recordToken } : undefined,
+      },
+      authToken
+    );
   },
 
   getAnalytics() {
@@ -343,6 +363,8 @@ export const platformApi = {
       status: 'ok' | 'unavailable';
       provider: 'here' | 'tomtom' | 'none';
       fetchedAt: string;
+      freshnessStatus?: 'live' | 'cached_fresh' | 'stale' | 'unavailable';
+      ageSeconds?: number;
       currentSpeedKmh: number | null;
       freeFlowSpeedKmh: number | null;
       jamFactor: number | null;
@@ -411,6 +433,50 @@ export const platformApi = {
     });
   },
 
+  tokenizeAnprPlate(payload: { plate: string; confidence?: number; cameraSlot?: string }) {
+    return apiFetch<{
+      privacyToken: string;
+      maskedPlate: string;
+      algorithm: 'hmac-sha256';
+      keyMode: 'env-configured' | 'ephemeral-runtime';
+      validFormat: boolean;
+      formatType: 'standard_rto' | 'bh_series' | 'invalid';
+      stateCode: string | null;
+      reason: string;
+      auditId: string | null;
+    }>('/api/anpr/tokenize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  verifyAnprToken(payload: { plate: string; privacyToken: string }) {
+    return apiFetch<{
+      valid: boolean;
+      rotatedMatch: boolean;
+      algorithm: 'hmac-sha256';
+    }>('/api/anpr/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getAnprAuditLogs(token: string, limit = 30) {
+    return apiFetch<{
+      logs: Array<{
+        id: string;
+        privacyToken: string;
+        maskedPlate: string;
+        stateCode: string | null;
+        formatType: string;
+        confidence: number;
+        cameraSlot: string;
+        createdAt: string;
+      }>;
+      rawPlatePersisted: false;
+    }>(`/api/anpr/audit-logs?limit=${encodeURIComponent(String(limit))}`, {}, token);
+  },
+
   getSystemDiagnostics() {
     return apiFetch<{
       service: string;
@@ -419,8 +485,26 @@ export const platformApi = {
       neuralAiModelsUsed: boolean;
       database: { vehicles: number; users: number; driveLogs: number };
       perceptionBackend: { available: boolean; message: string };
-      trafficProviders: { hereConfigured: boolean; tomtomConfigured: boolean; mode: string };
+      trafficProviders: {
+        hereConfigured: boolean;
+        tomtomConfigured: boolean;
+        mode: string;
+        health?: {
+          hereRequests: number;
+          tomtomRequests: number;
+          cacheHits: number;
+          failures: number;
+          lastError: string | null;
+          lastSuccessAt: string | null;
+        };
+      };
       gnssHardware: { serialConfigured: boolean; tcpConfigured: boolean; browserGeolocationSupported: boolean };
+      anprSecurity?: {
+        algorithm: 'hmac-sha256';
+        envSecretConfigured: boolean;
+        rotationKeyConfigured: boolean;
+        rawPlatePersistenceAllowed: false;
+      };
       security: Record<string, boolean>;
       timestamp: string;
     }>('/api/diagnostics/system');

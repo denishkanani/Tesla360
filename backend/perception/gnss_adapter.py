@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -100,7 +101,8 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             hdop = None
         lat = _parse_coord(fields[2] if len(fields) > 2 else "", fields[3] if len(fields) > 3 else "", True)
         lng = _parse_coord(fields[4] if len(fields) > 4 else "", fields[5] if len(fields) > 5 else "", False)
-        valid = fix_q > 0 and lat is not None and lng is not None
+        is_null_island = lat is not None and lng is not None and abs(lat) < 0.0001 and abs(lng) < 0.0001
+        valid = fix_q > 0 and lat is not None and lng is not None and not is_null_island
         return GnssFix(
             valid=valid,
             sentence_type=stype,
@@ -110,13 +112,14 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             hdop=hdop,
             fix_quality=fix_q,
             utc_time=fields[1] if len(fields) > 1 and fields[1] else None,
-            error=None if valid else "GGA reports no valid GNSS fix",
+            error=None if valid else ("Null-island (0,0) GNSS fix rejected" if is_null_island else "GGA reports no valid GNSS fix"),
         )
 
     if stype.endswith("RMC"):
         status = (fields[2] if len(fields) > 2 else "").upper()
         lat = _parse_coord(fields[3] if len(fields) > 3 else "", fields[4] if len(fields) > 4 else "", True)
         lng = _parse_coord(fields[5] if len(fields) > 5 else "", fields[6] if len(fields) > 6 else "", False)
+        is_null_island = lat is not None and lng is not None and abs(lat) < 0.0001 and abs(lng) < 0.0001
         try:
             knots = float(fields[7]) if len(fields) > 7 and fields[7] else 0.0
         except ValueError:
@@ -125,7 +128,7 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             heading = float(fields[8]) if len(fields) > 8 and fields[8] else None
         except ValueError:
             heading = None
-        valid = status == "A" and lat is not None and lng is not None
+        valid = status == "A" and lat is not None and lng is not None and not is_null_island
         return GnssFix(
             valid=valid,
             sentence_type=stype,
@@ -135,7 +138,7 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             heading_deg=round(heading, 1) if valid and heading is not None else None,
             fix_quality=1 if valid else 0,
             utc_time=fields[1] if len(fields) > 1 and fields[1] else None,
-            error=None if valid else "RMC status is V (no valid fix)",
+            error=None if valid else ("Null-island (0,0) GNSS fix rejected" if is_null_island else "RMC status is V (no valid fix)"),
         )
 
     if stype.endswith("VTG"):
@@ -166,35 +169,50 @@ class HardwareGnssAdapter:
         tcp_host: Optional[str] = None,
         tcp_port: int = 2947,
     ) -> None:
-        self.serial_device = serial_device or os.getenv("TESLA360_GNSS_SERIAL_DEVICE", "/dev/ttyACM0")
-        self.tcp_host = tcp_host or os.getenv("TESLA360_GNSS_TCP_HOST", "")
+        self.serial_device = (
+            serial_device
+            if serial_device is not None
+            else os.getenv("TESLA360_GNSS_SERIAL_DEVICE", "/dev/ttyACM0")
+        )
+        self.tcp_host = tcp_host if tcp_host is not None else os.getenv("TESLA360_GNSS_TCP_HOST", "")
         self.tcp_port = int(os.getenv("TESLA360_GNSS_TCP_PORT", str(tcp_port)))
+        self.reconnect_attempts: int = 0
+        self.last_probe_at: Optional[float] = None
+        self.last_error: Optional[str] = None
 
     def probe_status(self) -> Dict[str, object]:
-        if os.path.exists(self.serial_device):
+        self.last_probe_at = time.time()
+        if self.serial_device and os.path.exists(self.serial_device):
+            self.last_error = None
             return {
                 "connected": False,
                 "status": "device_node_present_unpolled",
                 "transport": "serial_nmea",
                 "device": self.serial_device,
+                "reconnectAttempts": self.reconnect_attempts,
                 "reason": "Serial device path exists; configure pyserial daemon to stream live fixes.",
             }
         if self.tcp_host:
             try:
                 with socket.create_connection((self.tcp_host, self.tcp_port), timeout=0.6):
+                    self.reconnect_attempts = 0
+                    self.last_error = None
                     return {
                         "connected": True,
                         "status": "connected",
                         "transport": "tcp_nmea",
                         "device": f"{self.tcp_host}:{self.tcp_port}",
+                        "reconnectAttempts": 0,
                         "reason": "GNSS TCP stream reachable",
                     }
             except OSError as exc:
+                self.last_error = str(exc)
                 return {
                     "connected": False,
                     "status": "disconnected",
                     "transport": "tcp_nmea",
                     "device": f"{self.tcp_host}:{self.tcp_port}",
+                    "reconnectAttempts": self.reconnect_attempts,
                     "reason": f"GNSS TCP stream unreachable: {exc}",
                 }
 
@@ -203,5 +221,21 @@ class HardwareGnssAdapter:
             "status": "disconnected",
             "transport": "none",
             "device": None,
+            "reconnectAttempts": self.reconnect_attempts,
             "reason": "No physical USB/UART GNSS receiver or NMEA TCP stream detected; use browser geolocation API or manual map pin.",
         }
+
+    def attempt_reconnect(self, max_attempts: int = 3, base_delay_s: float = 0.05) -> Dict[str, object]:
+        """Bounded exponential-backoff GNSS probe that fails cleanly when hardware is absent."""
+        latest: Dict[str, object] = self.probe_status()
+        if bool(latest.get("connected")):
+            return latest
+        if not self.tcp_host and not (self.serial_device and os.path.exists(self.serial_device)):
+            return latest
+        for _ in range(max(1, max_attempts)):
+            self.reconnect_attempts += 1
+            time.sleep(min(0.25, base_delay_s * (2 ** min(self.reconnect_attempts - 1, 3))))
+            latest = self.probe_status()
+            if bool(latest.get("connected")):
+                return latest
+        return latest

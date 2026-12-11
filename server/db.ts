@@ -138,6 +138,17 @@ export interface PlatformSettings {
   announcement: string;
 }
 
+export interface AnprAuditLogRecord {
+  id: string;
+  privacyToken: string;
+  maskedPlate: string;
+  stateCode: string | null;
+  formatType: string;
+  confidence: number;
+  cameraSlot: string;
+  createdAt: string;
+}
+
 const DB_PATH = path.resolve(
   process.cwd(),
   process.env.TESLA360_DB_PATH || 'tesla360_platform.db'
@@ -665,6 +676,29 @@ export function getDb(): DatabaseSync {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS anpr_audit_logs (
+      id TEXT PRIMARY KEY,
+      privacy_token TEXT NOT NULL,
+      masked_plate TEXT NOT NULL,
+      state_code TEXT,
+      format_type TEXT NOT NULL DEFAULT 'unknown',
+      confidence REAL NOT NULL DEFAULT 0,
+      camera_slot TEXT NOT NULL DEFAULT 'front_center',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_favorites_user_id ON favorites(user_id);
+    CREATE INDEX IF NOT EXISTS idx_comparisons_user_id ON comparisons(user_id);
+    CREATE INDEX IF NOT EXISTS idx_drive_logs_vehicle_recorded ON ev_drive_logs(vehicle_id, recorded_at);
+    CREATE INDEX IF NOT EXISTS idx_health_reports_vehicle_created ON vehicle_health_reports(vehicle_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_road_quality_severity_created ON road_quality_reports(severity_score, created_at);
+    CREATE INDEX IF NOT EXISTS idx_can_incidents_created ON can_security_incidents(created_at);
+    CREATE INDEX IF NOT EXISTS idx_analytics_events_type_created ON analytics_events(event_type, created_at);
+    CREATE INDEX IF NOT EXISTS idx_anpr_audit_created ON anpr_audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_anpr_audit_token ON anpr_audit_logs(privacy_token);
   `);
 
   ensureVehicleProvenanceColumns(db);
@@ -930,3 +964,97 @@ export function logAnalyticsEvent(
     new Date().toISOString()
   );
 }
+
+export function logAnprAuditEvent(entry: {
+  id: string;
+  privacyToken: string;
+  maskedPlate: string;
+  stateCode?: string | null;
+  formatType?: string;
+  confidence?: number;
+  cameraSlot?: string;
+}): AnprAuditLogRecord {
+  const db = getDb();
+  const createdAt = new Date().toISOString();
+  const safeMasked = entry.maskedPlate.replace(/[^A-Z0-9*._ -]/gi, '').slice(0, 32);
+  const safeState = entry.stateCode ? entry.stateCode.replace(/[^A-Z]/gi, '').slice(0, 4) : null;
+  const safeFormat = (entry.formatType || 'unknown').slice(0, 32);
+  const safeConf = Number.isFinite(entry.confidence) ? Number(Number(entry.confidence).toFixed(3)) : 0;
+  const safeSlot = (entry.cameraSlot || 'front_center').slice(0, 40);
+
+  db.prepare(`
+    INSERT INTO anpr_audit_logs (
+      id, privacy_token, masked_plate, state_code, format_type, confidence, camera_slot, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    entry.id.slice(0, 80),
+    entry.privacyToken.slice(0, 80),
+    safeMasked,
+    safeState,
+    safeFormat,
+    safeConf,
+    safeSlot,
+    createdAt
+  );
+
+  return {
+    id: entry.id,
+    privacyToken: entry.privacyToken,
+    maskedPlate: safeMasked,
+    stateCode: safeState,
+    formatType: safeFormat,
+    confidence: safeConf,
+    cameraSlot: safeSlot,
+    createdAt,
+  };
+}
+
+export function listAnprAuditEvents(limit = 30): AnprAuditLogRecord[] {
+  const db = getDb();
+  const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+  const rows = db
+    .prepare('SELECT * FROM anpr_audit_logs ORDER BY created_at DESC LIMIT ?')
+    .all(safeLimit) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    id: String(row.id),
+    privacyToken: String(row.privacy_token),
+    maskedPlate: String(row.masked_plate),
+    stateCode: row.state_code ? String(row.state_code) : null,
+    formatType: String(row.format_type || 'unknown'),
+    confidence: Number(row.confidence ?? 0),
+    cameraSlot: String(row.camera_slot || 'front_center'),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function runInTransaction<T>(fn: () => T): T {
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // Ignore secondary rollback failure
+    }
+    throw err;
+  }
+}
+
+export function closeDb(): void {
+  if (!dbInstance) return;
+  try {
+    dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint error during forced teardown
+  }
+  try {
+    dbInstance.close();
+  } finally {
+    dbInstance = null;
+  }
+}
+

@@ -131,3 +131,91 @@ test('Phase 3: BrowserClassicalTracker maintains persistent IDs and computes clo
   assert.ok(frame2[0].relativeSpeedKmh < 0); // closing
   assert.ok(frame2[0].ttcSeconds !== null && frame2[0].ttcSeconds > 0);
 });
+
+test('Phase 3: detectRoadSignsFromRgba detects red regulatory stop/ring sign in upper-right corridor without guessing blank frames', async () => {
+  const { detectRoadSignsFromRgba } = await import('./classicalVisionEngine');
+  const width = 180;
+  const height = 140;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = 80;
+    rgba[i * 4 + 1] = 85;
+    rgba[i * 4 + 2] = 90;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Paint compact red octagon/ring with white inner glyph at upper-right (x: 118..140, y: 26..48)
+  for (let y = 26; y <= 48; y++) {
+    for (let x = 118; x <= 140; x++) {
+      const idx = (y * width + x) * 4;
+      const inInnerWhite = x >= 125 && x <= 133 && y >= 33 && y <= 41;
+      rgba[idx] = inInnerWhite ? 245 : 225;
+      rgba[idx + 1] = inInnerWhite ? 245 : 20;
+      rgba[idx + 2] = inInnerWhite ? 245 : 20;
+      rgba[idx + 3] = 255;
+    }
+  }
+
+  const sign = detectRoadSignsFromRgba({
+    rgba,
+    width,
+    height,
+    cameraSlot: 'front_main',
+  });
+  assert.ok(sign);
+  assert.equal(sign.className, 'stop_sign');
+
+  const blank = new Uint8ClampedArray(width * height * 4).fill(110);
+  assert.equal(
+    detectRoadSignsFromRgba({ rgba: blank, width, height, cameraSlot: 'front_main' }),
+    null
+  );
+});
+
+test('Phase 3: Tracker enforces tentative->confirmed promotion, 2-frame occlusion coasting, bbox clamping, and sky rejection', async () => {
+  const { clampBboxNorm } = await import('./classicalVisionEngine');
+
+  // Sky band false positives (bottomYNorm < 0.28) are rejected to unknown_object
+  const skyBlob = classifyBlobGeometry({
+    widthNorm: 0.16,
+    heightNorm: 0.12,
+    bottomYNorm: 0.2,
+    motionScore: 0.08,
+    edgeDensity: 0.28,
+  });
+  assert.equal(skyBlob.className, 'unknown_object');
+
+  assert.deepEqual(clampBboxNorm([-0.2, 0.999, 1.5, 0.5]), [0, 0.99, 1, 0.01]);
+
+  const tracker = new BrowserClassicalTracker();
+  const baseObj = {
+    id: 'raw-x',
+    className: 'car' as const,
+    label: 'Car',
+    confidence: 0.82,
+    bboxNorm: [0.4, 0.5, 0.15, 0.12] as [number, number, number, number],
+    laneIndex: 0 as const,
+    distanceMeters: 20,
+    distanceUncertaintyMeters: 1.0,
+    relativeSpeedKmh: 0,
+    ttcSeconds: null,
+    wrongSide: false,
+    aggressiveWeave: false,
+    riskLevel: 'nominal' as const,
+    cameraSlot: 'front_main' as const,
+    source: 'live_cv' as const,
+  };
+
+  const t1 = tracker.update([baseObj], 1000);
+  assert.equal(t1[0].confirmationState, 'tentative');
+  assert.equal(t1[0].occluded, false);
+
+  const t2 = tracker.update([{ ...baseObj, distanceMeters: 18 }], 1250);
+  assert.equal(t2[0].confirmationState, 'confirmed');
+
+  // Occluded missed detection coasts cleanly for up to 2 frames with occluded: true
+  const coast1 = tracker.update([], 1500);
+  assert.equal(coast1.length, 1);
+  assert.equal(coast1[0].occluded, true);
+  assert.equal(coast1[0].confirmationState, 'confirmed');
+});

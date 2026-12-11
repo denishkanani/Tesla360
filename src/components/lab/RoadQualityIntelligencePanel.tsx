@@ -104,6 +104,9 @@ export const RoadQualityIntelligencePanel: React.FC<RoadQualityIntelligencePanel
         notes: notes.trim(),
       });
       setReports((prev) => [res.report, ...prev]);
+      if (res.recordToken) {
+        setRecordTokens((prev) => ({ ...prev, [res.report.id]: res.recordToken! }));
+      }
       setSelectedReportId(res.report.id);
       setNotes('');
     } catch (err) {
@@ -113,10 +116,12 @@ export const RoadQualityIntelligencePanel: React.FC<RoadQualityIntelligencePanel
     }
   };
 
+  const [recordTokens, setRecordTokens] = useState<Record<string, string>>({});
+
   const handleDelete = async (id: string) => {
     setError(null);
     try {
-      await platformApi.deleteRoadQualityReport(id);
+      await platformApi.deleteRoadQualityReport(id, recordTokens[id]);
       setReports((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete record.');

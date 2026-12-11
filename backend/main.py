@@ -23,11 +23,12 @@ from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from perception.anpr import scan_frame_for_plate
+from perception.anpr import scan_frame_for_plate, verify_plate_privacy_token
 from perception.calibration import (
     SAFETY_DISCLAIMER,
     CameraIntrinsics,
@@ -55,10 +56,12 @@ app = FastAPI(
     ),
 )
 
-allowed_origins_env = os.getenv("TESLA360_CORS_ORIGINS", "*")
+allowed_origins_env = os.getenv(
+    "TESLA360_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+).strip()
 allowed_origins = (
     ["*"]
-    if allowed_origins_env.strip() == "*"
+    if allowed_origins_env == "*"
     else [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
 )
 
@@ -66,9 +69,24 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=False if allowed_origins == ["*"] else True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith("/api/anpr"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
+@app.exception_handler(Exception)
+async def safe_unhandled_exception_handler(_request: Request, _exc: Exception):
+    return JSONResponse(status_code=500, content={"error": "Perception service error."})
 
 # Active default camera intrinsics (configurable per-slot via /api/cameras/calibration/{position})
 active_intrinsics = CameraIntrinsics(
@@ -126,7 +144,12 @@ class CameraBindRequest(BaseModel):
 
 
 class AnprScanRequest(BaseModel):
-    frame: str = Field(..., min_length=16)
+    frame: str = Field(..., min_length=16, max_length=3_500_000)
+
+
+class AnprVerifyRequest(BaseModel):
+    plate: str = Field(..., min_length=4, max_length=20)
+    privacyToken: str = Field(..., min_length=10, max_length=80)
 
 
 class NmeaParseRequest(BaseModel):
@@ -273,10 +296,20 @@ def evaluate_calibration(payload: CalibrationEvaluationRequest) -> Dict[str, Any
     )
 
 
+MAX_DECODED_FRAME_BYTES = 2_500_000
+
+
 def decode_base64_frame(data_url: str) -> Optional[np.ndarray]:
+    if not isinstance(data_url, str) or len(data_url) > 3_500_000:
+        return None
     if "," in data_url:
         data_url = data_url.split(",", 1)[1]
-    raw = base64.b64decode(data_url)
+    try:
+        raw = base64.b64decode(data_url, validate=True)
+    except Exception:
+        return None
+    if len(raw) == 0 or len(raw) > MAX_DECODED_FRAME_BYTES:
+        return None
     arr = np.frombuffer(raw, dtype=np.uint8)
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
@@ -285,9 +318,17 @@ def decode_base64_frame(data_url: str) -> Optional[np.ndarray]:
 def scan_plate_endpoint(payload: AnprScanRequest) -> Dict[str, Any]:
     frame = decode_base64_frame(payload.frame)
     if frame is None:
-        raise HTTPException(status_code=400, detail="Invalid image frame payload")
+        raise HTTPException(status_code=400, detail="Invalid or oversized image frame payload")
     result = scan_frame_for_plate(frame)
     return result.to_dict()
+
+
+@app.post("/api/anpr/verify")
+def verify_plate_endpoint(payload: AnprVerifyRequest) -> Dict[str, Any]:
+    return {
+        "valid": verify_plate_privacy_token(payload.plate, payload.privacyToken),
+        "algorithm": "hmac-sha256",
+    }
 
 
 @app.get("/api/gnss/status")

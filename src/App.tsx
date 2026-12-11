@@ -15,6 +15,7 @@ import { RealIndiaMap } from './components/RealIndiaMap';
 import { RealityVerificationBar } from './components/RealityVerificationBar';
 import { RealityView3D } from './components/RealityView3D';
 import { Tesla360Hub } from './components/Tesla360Hub';
+import { SystemDiagnosticsModal } from './components/SystemDiagnosticsModal';
 import { VehicleIntelligenceCentre } from './components/intelligence/VehicleIntelligenceCentre';
 import { Tesla360EngineeringLab } from './components/lab/Tesla360EngineeringLab';
 import { useLiveGps } from './hooks/useLiveGps';
@@ -205,6 +206,7 @@ export default function App() {
 
   // Tesla360 Platform State (Workspace, Hub Tabs, SQLite Catalog, Auth strictly in memory, EV Chargers)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('cockpit');
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
   const [hubTab, setHubTab] = useState<HubSectionTab>('discover');
   const [vehicles, setVehicles] = useState<VehicleSpec[]>([]);
   const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
@@ -1294,6 +1296,7 @@ export default function App() {
           pushLog('speed', 'info', `Speed reactivity adjusted for ${w} weather`);
         }}
         onToggleSound={() => setSoundEnabled((s) => !s)}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
       />
 
       <GeocodeSync
@@ -2046,6 +2049,14 @@ export default function App() {
             )}
           </main>
           )}
+
+      <SystemDiagnosticsModal
+        open={diagnosticsOpen}
+        onClose={() => setDiagnosticsOpen(false)}
+        gpsStatus={gpsStatus}
+        gpsAccuracyMeters={gpsReading?.accuracyMeters ?? null}
+        cameraStatus={cameraMeta.status}
+      />
     </div>
   );
 }

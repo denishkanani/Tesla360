@@ -45,6 +45,8 @@ export interface GraphRouteResult {
   trafficTimeSeconds: number;
   delaySeconds: number;
   visitedNodesCount: number;
+  failureReason?: string;
+  timedOut?: boolean;
 }
 
 export interface RouteSwitchProposal {
@@ -57,6 +59,8 @@ export interface RouteSwitchProposal {
   distanceDeltaKm: number;
   reason: string;
   path: LatLngLiteral[];
+  trafficFreshnessStatus?: 'live' | 'cached_fresh' | 'stale' | 'unavailable';
+  trafficDataAgeSeconds?: number;
   requiresDriverApproval: true;
   approved: boolean;
 }
@@ -92,22 +96,61 @@ export class DirectedRoadGraph {
   private readonly nodes = new Map<string, RoadGraphNode>();
   private readonly edges = new Map<string, RoadGraphEdge>();
   private readonly adj = new Map<string, string[]>();
+  private readonly routeCache = new Map<string, GraphRouteResult>();
+  private static readonly MAX_CACHE_ENTRIES = 64;
+
+  private invalidateCache(): void {
+    this.routeCache.clear();
+  }
 
   addNode(node: RoadGraphNode): void {
+    if (
+      !node.id ||
+      !Number.isFinite(node.lat) ||
+      !Number.isFinite(node.lng) ||
+      node.lat < -90 ||
+      node.lat > 90 ||
+      node.lng < -180 ||
+      node.lng > 180
+    ) {
+      throw new Error(`Invalid node coordinates or ID for node ${String(node?.id ?? '')}`);
+    }
     this.nodes.set(node.id, { ...node });
     if (!this.adj.has(node.id)) {
       this.adj.set(node.id, []);
     }
+    this.invalidateCache();
   }
 
-  addEdge(edge: RoadGraphEdge): void {
+  addEdge(edge: RoadGraphEdge, options?: { allowOverwrite?: boolean }): void {
+    if (!edge.id || edge.from === edge.to) {
+      throw new Error(`Invalid edge or self-loop detected for edge ${String(edge?.id ?? '')}`);
+    }
+    if (!Number.isFinite(edge.distanceMeters) || edge.distanceMeters <= 0) {
+      throw new Error(`Edge ${edge.id} distanceMeters must be finite and > 0`);
+    }
+    if (!Number.isFinite(edge.baseSpeedKmh) || edge.baseSpeedKmh <= 0) {
+      throw new Error(`Edge ${edge.id} baseSpeedKmh must be finite and > 0`);
+    }
     if (!this.nodes.has(edge.from) || !this.nodes.has(edge.to)) {
       throw new Error(`Missing endpoint node(s) for edge ${edge.id}`);
+    }
+    if (this.edges.has(edge.id) && !options?.allowOverwrite) {
+      throw new Error(`Duplicate edge ID ${edge.id} already registered`);
+    }
+    if (this.edges.has(edge.id) && options?.allowOverwrite) {
+      const prev = this.edges.get(edge.id)!;
+      const prevList = this.adj.get(prev.from) ?? [];
+      this.adj.set(
+        prev.from,
+        prevList.filter((id) => id !== edge.id)
+      );
     }
     this.edges.set(edge.id, { ...edge });
     const list = this.adj.get(edge.from) ?? [];
     list.push(edge.id);
     this.adj.set(edge.from, list);
+    this.invalidateCache();
   }
 
   addBidirectionalRoad(base: Omit<RoadGraphEdge, 'id'> & { idPrefix: string }): void {
@@ -142,6 +185,7 @@ export class DirectedRoadGraph {
     const existing = this.edges.get(edgeId);
     if (!existing) return;
     this.edges.set(edgeId, { ...existing, ...patch });
+    this.invalidateCache();
   }
 
   getNode(id: string): RoadGraphNode | undefined {
@@ -160,12 +204,25 @@ export class DirectedRoadGraph {
     return Array.from(this.edges.values());
   }
 
+  private setCachedRoute(cacheKey: string, result: GraphRouteResult): void {
+    if (this.routeCache.has(cacheKey)) {
+      this.routeCache.delete(cacheKey);
+    }
+    while (this.routeCache.size >= DirectedRoadGraph.MAX_CACHE_ENTRIES) {
+      const oldest = this.routeCache.keys().next().value;
+      if (!oldest) break;
+      this.routeCache.delete(oldest);
+    }
+    this.routeCache.set(cacheKey, result);
+  }
+
   computeShortestPath(params: {
     startNodeId: string;
     goalNodeId: string;
     algorithm?: 'dijkstra' | 'astar';
     weightingMode?: 'distance' | 'traffic_time';
     edgeCostOverrides?: Record<string, number>;
+    timeoutMs?: number;
   }): GraphRouteResult {
     const {
       startNodeId,
@@ -173,6 +230,7 @@ export class DirectedRoadGraph {
       algorithm = 'astar',
       weightingMode = 'traffic_time',
       edgeCostOverrides = {},
+      timeoutMs = 250,
     } = params;
 
     const goalNode = this.nodes.get(goalNodeId);
@@ -190,6 +248,25 @@ export class DirectedRoadGraph {
         trafficTimeSeconds: 0,
         delaySeconds: 0,
         visitedNodesCount: 0,
+        failureReason: !this.nodes.has(startNodeId)
+          ? `Start node "${startNodeId}" not found in road graph.`
+          : `Destination node "${goalNodeId}" not found in road graph.`,
+      };
+    }
+
+    const overridesKey = Object.entries(edgeCostOverrides)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(',');
+    const cacheKey = `${algorithm}|${weightingMode}|${startNodeId}|${goalNodeId}|${overridesKey}`;
+    const cached = this.routeCache.get(cacheKey);
+    if (cached) {
+      return {
+        ...cached,
+        nodeIds: [...cached.nodeIds],
+        edgeIds: [...cached.edgeIds],
+        roadNames: [...cached.roadNames],
+        path: cached.path.map((p) => ({ ...p })),
       };
     }
 
@@ -218,8 +295,28 @@ export class DirectedRoadGraph {
 
     const open = new Set<string>([startNodeId]);
     let visitedNodesCount = 0;
+    const deadlineMs = Date.now() + Math.max(5, timeoutMs);
 
     while (open.size > 0) {
+      if (visitedNodesCount > 0 && visitedNodesCount % 64 === 0 && Date.now() > deadlineMs) {
+        return {
+          found: false,
+          algorithm,
+          weightingMode,
+          nodeIds: [],
+          edgeIds: [],
+          roadNames: [],
+          path: [],
+          totalDistanceMeters: 0,
+          staticTimeSeconds: 0,
+          trafficTimeSeconds: 0,
+          delaySeconds: 0,
+          visitedNodesCount,
+          timedOut: true,
+          failureReason: `Route computation exceeded ${timeoutMs}ms budget.`,
+        };
+      }
+
       let current: string | null = null;
       let bestF = Number.POSITIVE_INFINITY;
       for (const candidate of open) {
@@ -259,7 +356,7 @@ export class DirectedRoadGraph {
           }
         }
 
-        return {
+        const resolvedResult: GraphRouteResult = {
           found: true,
           algorithm,
           weightingMode,
@@ -276,6 +373,8 @@ export class DirectedRoadGraph {
           delaySeconds: Number(Math.max(0, trafficTimeSeconds - staticTimeSeconds).toFixed(1)),
           visitedNodesCount,
         };
+        this.setCachedRoute(cacheKey, resolvedResult);
+        return resolvedResult;
       }
 
       const outgoing = this.adj.get(current) ?? [];
@@ -300,7 +399,7 @@ export class DirectedRoadGraph {
       }
     }
 
-    return {
+    const unreachableResult: GraphRouteResult = {
       found: false,
       algorithm,
       weightingMode,
@@ -313,7 +412,10 @@ export class DirectedRoadGraph {
       trafficTimeSeconds: 0,
       delaySeconds: 0,
       visitedNodesCount,
+      failureReason: `No traversable directed corridor connects "${startNodeId}" to "${goalNodeId}".`,
     };
+    this.setCachedRoute(cacheKey, unreachableResult);
+    return unreachableResult;
   }
 
   /**
@@ -324,12 +426,20 @@ export class DirectedRoadGraph {
     startNodeId: string;
     goalNodeId: string;
     algorithm?: 'dijkstra' | 'astar';
+    trafficFreshnessStatus?: 'live' | 'cached_fresh' | 'stale' | 'unavailable';
+    trafficDataAgeSeconds?: number;
   }): {
     primary: GraphRouteResult;
     alternative: GraphRouteResult | null;
     proposal: RouteSwitchProposal | null;
   } {
-    const { startNodeId, goalNodeId, algorithm = 'astar' } = params;
+    const {
+      startNodeId,
+      goalNodeId,
+      algorithm = 'astar',
+      trafficFreshnessStatus,
+      trafficDataAgeSeconds,
+    } = params;
     const primary = this.computeShortestPath({
       startNodeId,
       goalNodeId,
@@ -366,12 +476,32 @@ export class DirectedRoadGraph {
     const isSameEdges = (a: GraphRouteResult, b: GraphRouteResult) =>
       a.edgeIds.join('|') === b.edgeIds.join('|');
 
-    const alternative =
-      secondPath.found && !isSameEdges(primary, secondPath)
-        ? secondPath
-        : distanceOptimal.found && !isSameEdges(primary, distanceOptimal)
-        ? distanceOptimal
-        : null;
+    const edgeOverlapJaccard = (a: GraphRouteResult, b: GraphRouteResult): number => {
+      const setA = new Set(a.edgeIds);
+      const setB = new Set(b.edgeIds);
+      if (setA.size === 0 || setB.size === 0) return 0;
+      let intersection = 0;
+      for (const id of setA) {
+        if (setB.has(id)) intersection += 1;
+      }
+      const union = new Set([...setA, ...setB]).size;
+      return union > 0 ? intersection / union : 0;
+    };
+
+    const isDistinctAlternate = (candidate: GraphRouteResult): boolean =>
+      candidate.found &&
+      !isSameEdges(primary, candidate) &&
+      edgeOverlapJaccard(primary, candidate) <= 0.85;
+
+    const alternative = isDistinctAlternate(secondPath)
+      ? secondPath
+      : isDistinctAlternate(distanceOptimal)
+      ? distanceOptimal
+      : secondPath.found && !isSameEdges(primary, secondPath)
+      ? secondPath
+      : distanceOptimal.found && !isSameEdges(primary, distanceOptimal)
+      ? distanceOptimal
+      : null;
 
     let proposal: RouteSwitchProposal | null = null;
     if (
@@ -397,6 +527,8 @@ export class DirectedRoadGraph {
           ' → '
         )}; driver approval needed to switch to faster corridor.`,
         path: primary.path,
+        ...(trafficFreshnessStatus ? { trafficFreshnessStatus } : {}),
+        ...(typeof trafficDataAgeSeconds === 'number' ? { trafficDataAgeSeconds } : {}),
         requiresDriverApproval: true,
         approved: false,
       };

@@ -29,28 +29,9 @@ export interface CameraPositionSpec {
 
 export const NINE_CAMERA_SPECS: readonly CameraPositionSpec[] = [
   {
-    position: 'front_wide',
-    label: 'Front Wide (120°)',
-    shortLabel: 'F-Wide',
-    defaultFacing: 'environment',
-    role: 'Junction cross-traffic, crosswalks & traffic signals',
-    defaultCalibration: {
-      fxNorm: 0.45,
-      fyNorm: 0.8,
-      cxNorm: 0.5,
-      cyNorm: 0.48,
-      mountHeightM: 1.44,
-      yawDeg: 0,
-      pitchDeg: 5.0,
-      fovDeg: 120,
-      calibrated: false,
-      presetLabel: 'Uncalibrated Front Wide Default',
-    },
-  },
-  {
     position: 'front_main',
-    label: 'Front Main (50°)',
-    shortLabel: 'F-Main',
+    label: 'Front Main Camera',
+    shortLabel: 'Front Main',
     defaultFacing: 'environment',
     role: 'Primary lane keeping, lead vehicle & road hazard detection',
     defaultCalibration: {
@@ -67,30 +48,49 @@ export const NINE_CAMERA_SPECS: readonly CameraPositionSpec[] = [
     },
   },
   {
-    position: 'front_tele',
-    label: 'Front Narrow Tele (28°)',
-    shortLabel: 'F-Tele',
+    position: 'left_pillar',
+    label: 'Front Left Camera',
+    shortLabel: 'Front Left',
     defaultFacing: 'environment',
-    role: 'Long-range traffic signs, distant vehicles & plate legibility',
+    role: 'Front-left intersection cross-traffic & curb clearance',
     defaultCalibration: {
-      fxNorm: 1.42,
-      fyNorm: 2.35,
+      fxNorm: 0.62,
+      fyNorm: 1.05,
       cxNorm: 0.5,
       cyNorm: 0.5,
-      mountHeightM: 1.45,
-      yawDeg: 0,
-      pitchDeg: 2.2,
-      fovDeg: 35,
+      mountHeightM: 1.32,
+      yawDeg: -55,
+      pitchDeg: 6.0,
+      fovDeg: 90,
       calibrated: false,
-      presetLabel: 'Uncalibrated Front Tele Default',
+      presetLabel: 'Uncalibrated Front Left Default',
+    },
+  },
+  {
+    position: 'right_pillar',
+    label: 'Front Right Camera',
+    shortLabel: 'Front Right',
+    defaultFacing: 'environment',
+    role: 'Front-right intersection cross-traffic & pedestrian clearance',
+    defaultCalibration: {
+      fxNorm: 0.62,
+      fyNorm: 1.05,
+      cxNorm: 0.5,
+      cyNorm: 0.5,
+      mountHeightM: 1.32,
+      yawDeg: 55,
+      pitchDeg: 6.0,
+      fovDeg: 90,
+      calibrated: false,
+      presetLabel: 'Uncalibrated Front Right Default',
     },
   },
   {
     position: 'rear_main',
-    label: 'Rear View',
-    shortLabel: 'Rear',
+    label: 'Rear Main Camera',
+    shortLabel: 'Rear Main',
     defaultFacing: 'environment',
-    role: 'Tailgating monitor, reverse path & rear cross-traffic',
+    role: 'Tailgating monitor, reverse path & rear approach tracking',
     defaultCalibration: {
       fxNorm: 0.52,
       fyNorm: 0.92,
@@ -101,53 +101,15 @@ export const NINE_CAMERA_SPECS: readonly CameraPositionSpec[] = [
       pitchDeg: 11.0,
       fovDeg: 110,
       calibrated: false,
-      presetLabel: 'Uncalibrated Rear Default',
-    },
-  },
-  {
-    position: 'left_pillar',
-    label: 'Left B-Pillar',
-    shortLabel: 'L-Pillar',
-    defaultFacing: 'environment',
-    role: 'Left-front T-junction & adjacent lane clearance',
-    defaultCalibration: {
-      fxNorm: 0.62,
-      fyNorm: 1.05,
-      cxNorm: 0.5,
-      cyNorm: 0.5,
-      mountHeightM: 1.32,
-      yawDeg: -65,
-      pitchDeg: 6.0,
-      fovDeg: 90,
-      calibrated: false,
-      presetLabel: 'Uncalibrated Left Pillar Default',
-    },
-  },
-  {
-    position: 'right_pillar',
-    label: 'Right B-Pillar',
-    shortLabel: 'R-Pillar',
-    defaultFacing: 'environment',
-    role: 'Right-front T-junction & curb pedestrian clearance',
-    defaultCalibration: {
-      fxNorm: 0.62,
-      fyNorm: 1.05,
-      cxNorm: 0.5,
-      cyNorm: 0.5,
-      mountHeightM: 1.32,
-      yawDeg: 65,
-      pitchDeg: 6.0,
-      fovDeg: 90,
-      calibrated: false,
-      presetLabel: 'Uncalibrated Right Pillar Default',
+      presetLabel: 'Uncalibrated Rear Main Default',
     },
   },
   {
     position: 'left_repeater',
-    label: 'Left Repeater (Rearward)',
-    shortLabel: 'L-Rep',
+    label: 'Rear Left Camera',
+    shortLabel: 'Rear Left',
     defaultFacing: 'environment',
-    role: 'Left blind-spot & merging lane coverage',
+    role: 'Rear-left merging traffic & overtaking two-wheeler coverage',
     defaultCalibration: {
       fxNorm: 0.6,
       fyNorm: 1.02,
@@ -158,15 +120,15 @@ export const NINE_CAMERA_SPECS: readonly CameraPositionSpec[] = [
       pitchDeg: 6.5,
       fovDeg: 85,
       calibrated: false,
-      presetLabel: 'Uncalibrated Left Repeater Default',
+      presetLabel: 'Uncalibrated Rear Left Default',
     },
   },
   {
     position: 'right_repeater',
-    label: 'Right Repeater (Rearward)',
-    shortLabel: 'R-Rep',
+    label: 'Rear Right Camera',
+    shortLabel: 'Rear Right',
     defaultFacing: 'environment',
-    role: 'Right blind-spot & passing two-wheeler coverage',
+    role: 'Rear-right blind-spot & merging lane coverage',
     defaultCalibration: {
       fxNorm: 0.6,
       fyNorm: 1.02,
@@ -177,13 +139,51 @@ export const NINE_CAMERA_SPECS: readonly CameraPositionSpec[] = [
       pitchDeg: 6.5,
       fovDeg: 85,
       calibrated: false,
-      presetLabel: 'Uncalibrated Right Repeater Default',
+      presetLabel: 'Uncalibrated Rear Right Default',
+    },
+  },
+  {
+    position: 'front_wide',
+    label: 'Left Side Camera',
+    shortLabel: 'Left Side',
+    defaultFacing: 'environment',
+    role: 'Left lateral blind-zone & wide junction perimeter scan',
+    defaultCalibration: {
+      fxNorm: 0.45,
+      fyNorm: 0.8,
+      cxNorm: 0.5,
+      cyNorm: 0.48,
+      mountHeightM: 1.44,
+      yawDeg: -90,
+      pitchDeg: 5.0,
+      fovDeg: 120,
+      calibrated: false,
+      presetLabel: 'Uncalibrated Left Side Default',
+    },
+  },
+  {
+    position: 'front_tele',
+    label: 'Right Side Camera',
+    shortLabel: 'Right Side',
+    defaultFacing: 'environment',
+    role: 'Right lateral blind-zone & curb obstacle perimeter scan',
+    defaultCalibration: {
+      fxNorm: 0.45,
+      fyNorm: 0.8,
+      cxNorm: 0.5,
+      cyNorm: 0.5,
+      mountHeightM: 1.44,
+      yawDeg: 90,
+      pitchDeg: 4.5,
+      fovDeg: 110,
+      calibrated: false,
+      presetLabel: 'Uncalibrated Right Side Default',
     },
   },
   {
     position: 'cabin_interior',
-    label: 'Cabin Interior Monitor',
-    shortLabel: 'Cabin',
+    label: 'Cabin/Driver Camera',
+    shortLabel: 'Cabin/Driver',
     defaultFacing: 'user',
     role: 'Driver presence & attention optical feed (local only)',
     defaultCalibration: {
@@ -206,9 +206,16 @@ const LEGACY_POSITION_MAP: Record<string, CanonicalCameraPosition> = {
   rear: 'rear_main',
   left: 'left_repeater',
   right: 'right_repeater',
+  front_left: 'left_pillar',
+  front_right: 'right_pillar',
+  rear_left: 'left_repeater',
+  rear_right: 'right_repeater',
+  left_side: 'front_wide',
+  right_side: 'front_tele',
+  driver: 'cabin_interior',
 };
 
-export function normalizeCameraPosition(slot: CameraSlot): CanonicalCameraPosition {
+export function normalizeCameraPosition(slot: CameraSlot | string): CanonicalCameraPosition {
   return LEGACY_POSITION_MAP[slot] ?? (slot as CanonicalCameraPosition);
 }
 
@@ -376,6 +383,8 @@ export interface CameraSlotBinding {
   processedFrames: number;
   lastFrameAtMs: number | null;
   queueDepth: number;
+  reconnectAttempts: number;
+  outOfOrderFrames: number;
   calibration: CameraCalibrationProfile;
 }
 
@@ -402,6 +411,8 @@ export class MultiCameraManager {
         processedFrames: 0,
         lastFrameAtMs: null,
         queueDepth: 0,
+        reconnectAttempts: 0,
+        outOfOrderFrames: 0,
         calibration: { ...spec.defaultCalibration },
       });
       this.frameTimestamps.set(spec.position, []);
@@ -460,6 +471,49 @@ export class MultiCameraManager {
     return updated;
   }
 
+  markDisconnected(slot: CameraSlot, reason = 'Camera stream disconnected'): CameraSlotBinding {
+    const pos = normalizeCameraPosition(slot);
+    const current = this.bindings.get(pos)!;
+    this.synchronizer.reset(pos);
+    const updated: CameraSlotBinding = {
+      ...current,
+      connectionStatus: 'disconnected',
+      lastError: reason,
+      fps: 0,
+      queueDepth: 0,
+    };
+    this.bindings.set(pos, updated);
+    return updated;
+  }
+
+  attemptReconnect(
+    slot: CameraSlot,
+    maxAttempts = 3
+  ): { allowed: boolean; attempt: number; nextRetryDelayMs: number; binding: CameraSlotBinding } {
+    const pos = normalizeCameraPosition(slot);
+    const current = this.bindings.get(pos)!;
+    const nextAttempt = current.reconnectAttempts + 1;
+    if (nextAttempt > maxAttempts) {
+      const failed: CameraSlotBinding = {
+        ...current,
+        connectionStatus: 'error',
+        lastError: `Camera reconnect limit (${maxAttempts}) reached`,
+        fps: 0,
+      };
+      this.bindings.set(pos, failed);
+      return { allowed: false, attempt: nextAttempt, nextRetryDelayMs: 0, binding: failed };
+    }
+    const nextRetryDelayMs = Math.min(8000, 500 * Math.pow(2, nextAttempt - 1));
+    const retrying: CameraSlotBinding = {
+      ...current,
+      connectionStatus: 'requesting',
+      reconnectAttempts: nextAttempt,
+      lastError: `Reconnecting (${nextAttempt}/${maxAttempts})…`,
+    };
+    this.bindings.set(pos, retrying);
+    return { allowed: true, attempt: nextAttempt, nextRetryDelayMs, binding: retrying };
+  }
+
   recordFrame(params: {
     slot: CameraSlot;
     seq: number;
@@ -470,6 +524,28 @@ export class MultiCameraManager {
     payload?: unknown;
   }): CameraSlotBinding {
     const pos = normalizeCameraPosition(params.slot);
+    const current = this.bindings.get(pos)!;
+    const now = Date.now();
+    if (
+      !Number.isFinite(params.timestampMs) ||
+      params.timestampMs <= 0 ||
+      params.timestampMs - now > 5000
+    ) {
+      throw new Error('Invalid or future-skewed frame timestamp.');
+    }
+
+    const isOutOfOrder =
+      current.lastFrameAtMs !== null && params.timestampMs < current.lastFrameAtMs;
+    if (isOutOfOrder) {
+      const updatedOut: CameraSlotBinding = {
+        ...current,
+        outOfOrderFrames: current.outOfOrderFrames + 1,
+        droppedFrames: current.droppedFrames + 1,
+      };
+      this.bindings.set(pos, updatedOut);
+      return updatedOut;
+    }
+
     const { droppedOldest } = this.synchronizer.pushFrame({
       position: pos,
       seq: params.seq,
@@ -501,20 +577,37 @@ export class MultiCameraManager {
       (latList.reduce((acc, v) => acc + v, 0) / Math.max(1, latList.length)).toFixed(1)
     );
 
-    const current = this.bindings.get(pos)!;
     const stats = this.synchronizer.getQueueStats(pos);
     const updated: CameraSlotBinding = {
       ...current,
       connectionStatus: 'live',
+      lastError: null,
       fps,
       avgLatencyMs,
       processedFrames: current.processedFrames + 1,
       droppedFrames: stats?.droppedCount ?? current.droppedFrames + (droppedOldest ? 1 : 0),
       lastFrameAtMs: params.timestampMs,
       queueDepth: stats?.depth ?? 0,
+      reconnectAttempts: 0,
     };
     this.bindings.set(pos, updated);
     return updated;
+  }
+
+  dispose(): void {
+    this.synchronizer.reset();
+    for (const spec of NINE_CAMERA_SPECS) {
+      const cur = this.bindings.get(spec.position)!;
+      this.frameTimestamps.set(spec.position, []);
+      this.latencies.set(spec.position, []);
+      this.bindings.set(spec.position, {
+        ...cur,
+        connectionStatus: 'standby',
+        fps: 0,
+        queueDepth: 0,
+        lastError: null,
+      });
+    }
   }
 
   getSlot(slot: CameraSlot): CameraSlotBinding {
@@ -538,7 +631,7 @@ export class MultiCameraManager {
     const live = slots.filter((s) => s.connectionStatus === 'live');
     const bound = slots.filter((s) => Boolean(s.deviceId));
     const unhealthy = slots.filter((s) =>
-      ['denied', 'unavailable', 'error'].includes(s.connectionStatus)
+      ['disconnected', 'denied', 'unavailable', 'error'].includes(s.connectionStatus)
     );
     const now = Date.now();
     const stalePositions = live

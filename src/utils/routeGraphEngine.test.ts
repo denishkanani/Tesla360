@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildAdajanToPalRtoGraph, haversineDistanceMeters } from './routeGraphEngine';
+import {
+  DirectedRoadGraph,
+  buildAdajanToPalRtoGraph,
+  haversineDistanceMeters,
+} from './routeGraphEngine';
 
 test('Phase 7: Adajan to Pal RTO corridor verifies Dijkstra vs A* parity and traffic-weighted rerouting with driver approval', () => {
   // 1. Free-flow scenario
@@ -43,6 +47,8 @@ test('Phase 7: Adajan to Pal RTO corridor verifies Dijkstra vs A* parity and tra
     startNodeId: 'adajan_patiya',
     goalNodeId: 'pal_rto',
     algorithm: 'astar',
+    trafficFreshnessStatus: 'live',
+    trafficDataAgeSeconds: 0,
   });
 
   assert.equal(opt.primary.found, true);
@@ -51,5 +57,68 @@ test('Phase 7: Adajan to Pal RTO corridor verifies Dijkstra vs A* parity and tra
   assert.ok(opt.proposal);
   assert.equal(opt.proposal.requiresDriverApproval, true);
   assert.equal(opt.proposal.approved, false);
+  assert.equal(opt.proposal.trafficFreshnessStatus, 'live');
   assert.ok(opt.proposal.delaySavingsMin > 1.0);
+});
+
+test('Phase 7: DirectedRoadGraph validates geometry/edges, invalidates cache on traffic updates, and returns failureReason when disconnected', () => {
+  const g = new DirectedRoadGraph();
+  assert.throws(() => g.addNode({ id: 'bad', name: 'Bad', lat: 120, lng: 72 }), /Invalid node coordinates/);
+  g.addNode({ id: 'n1', name: 'A', lat: 21.19, lng: 72.78 });
+  g.addNode({ id: 'n2', name: 'B', lat: 21.18, lng: 72.76 });
+  g.addNode({ id: 'isolated', name: 'Iso', lat: 21.17, lng: 72.75 });
+
+  assert.throws(
+    () =>
+      g.addEdge({
+        id: 'self',
+        from: 'n1',
+        to: 'n1',
+        roadName: 'Loop',
+        distanceMeters: 100,
+        baseSpeedKmh: 30,
+        trafficMultiplier: 1.0,
+        hazardPenaltySeconds: 0,
+      }),
+    /self-loop/
+  );
+
+  g.addEdge({
+    id: 'e12',
+    from: 'n1',
+    to: 'n2',
+    roadName: 'Link Rd',
+    distanceMeters: 1000,
+    baseSpeedKmh: 36,
+    trafficMultiplier: 1.0,
+    hazardPenaltySeconds: 0,
+  });
+
+  assert.throws(
+    () =>
+      g.addEdge({
+        id: 'e12',
+        from: 'n1',
+        to: 'n2',
+        roadName: 'Dup',
+        distanceMeters: 1000,
+        baseSpeedKmh: 36,
+        trafficMultiplier: 1.0,
+        hazardPenaltySeconds: 0,
+      }),
+    /Duplicate edge ID/
+  );
+
+  const before = g.computeShortestPath({ startNodeId: 'n1', goalNodeId: 'n2', algorithm: 'astar' });
+  assert.equal(before.found, true);
+  assert.equal(before.trafficTimeSeconds, 100);
+
+  // Update traffic should invalidate cache cleanly
+  g.updateEdgeTraffic('e12', { trafficMultiplier: 2.0 });
+  const after = g.computeShortestPath({ startNodeId: 'n1', goalNodeId: 'n2', algorithm: 'astar' });
+  assert.equal(after.trafficTimeSeconds, 200);
+
+  const disconnected = g.computeShortestPath({ startNodeId: 'n1', goalNodeId: 'isolated' });
+  assert.equal(disconnected.found, false);
+  assert.match(disconnected.failureReason ?? '', /No traversable directed corridor/);
 });

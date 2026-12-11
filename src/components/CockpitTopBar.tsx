@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
+  Activity,
   ArrowLeftRight,
   Camera,
   ChevronDown,
@@ -59,6 +60,7 @@ interface CockpitTopBarProps {
   onChangeMobilePane: (pane: 'reality' | 'map' | 'camera' | 'controls') => void;
   onChangeWeather: (weather: WeatherCondition) => void;
   onToggleSound: () => void;
+  onOpenDiagnostics?: () => void;
 }
 
 const WEATHERS: Array<{ id: WeatherCondition; label: string; icon: React.ReactNode }> = [
@@ -115,6 +117,7 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   onChangeMobilePane,
   onChangeWeather,
   onToggleSound,
+  onOpenDiagnostics,
 }) => {
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
@@ -140,9 +143,12 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
   const gpsStatusColor =
     gpsStatus === 'active'
       ? 'text-emerald-400'
-      : gpsStatus === 'poor_accuracy'
+      : gpsStatus === 'poor_accuracy' || gpsStatus === 'stale' || gpsStatus === 'initializing'
       ? 'text-amber-300'
-      : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+      : gpsStatus === 'denied' ||
+        gpsStatus === 'unavailable' ||
+        gpsStatus === 'disconnected' ||
+        gpsStatus === 'invalid_data'
       ? 'text-rose-400'
       : 'text-zinc-400';
 
@@ -155,6 +161,12 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
       ? gpsAccuracyMeters != null
         ? `GPS ±${gpsAccuracyMeters}m`
         : 'GPS Poor'
+      : gpsStatus === 'stale'
+      ? 'GPS Stale'
+      : gpsStatus === 'disconnected'
+      ? 'GPS Off'
+      : gpsStatus === 'invalid_data'
+      ? 'GPS Invalid'
       : gpsStatus === 'denied'
       ? 'GPS Denied'
       : gpsStatus === 'unavailable'
@@ -168,7 +180,10 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
       ? 'text-emerald-400'
       : cameraStatus === 'requesting'
       ? 'text-amber-300'
-      : cameraStatus === 'denied' || cameraStatus === 'error' || cameraStatus === 'unavailable'
+      : cameraStatus === 'denied' ||
+        cameraStatus === 'error' ||
+        cameraStatus === 'unavailable' ||
+        cameraStatus === 'disconnected'
       ? 'text-rose-400'
       : 'text-zinc-400';
 
@@ -177,6 +192,8 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
       ? 'CAM LIVE'
       : cameraStatus === 'requesting'
       ? 'CAM Init'
+      : cameraStatus === 'disconnected'
+      ? 'CAM Off'
       : cameraStatus === 'denied'
       ? 'CAM Denied'
       : cameraStatus === 'unavailable'
@@ -458,6 +475,19 @@ export const CockpitTopBar: React.FC<CockpitTopBarProps> = ({
                   <PanelRight className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               </>
+            )}
+
+            {onOpenDiagnostics && (
+              <button
+                type="button"
+                onClick={onOpenDiagnostics}
+                data-testid="topbar-diagnostics-btn"
+                title="System Diagnostics & Calibration"
+                aria-label="System Diagnostics and Calibration"
+                className="p-2 rounded-lg border bg-transparent border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05] transition-colors cursor-pointer"
+              >
+                <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             )}
 
             <button

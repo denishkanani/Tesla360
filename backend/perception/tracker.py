@@ -7,8 +7,8 @@ closing velocity, and computes time-to-collision (TTC) with propagated uncertain
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -21,6 +21,7 @@ class RawDetection:
     distance_uncertainty_m: float
     calibration_status: str
     distance_method: str
+    extra: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -40,6 +41,9 @@ class TrackedDetection:
     tracked_frames: int
     calibration_status: str
     distance_method: str
+    confirmed: bool = False
+    occluded: bool = False
+    extra: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -212,6 +216,9 @@ class MultiObjectTracker:
                     tracked_frames=tr.hits,
                     calibration_status=det.calibration_status,
                     distance_method=det.distance_method,
+                    confirmed=tr.hits >= 2,
+                    occluded=False,
+                    extra=dict(det.extra),
                 )
             )
 
@@ -251,14 +258,41 @@ class MultiObjectTracker:
                     tracked_frames=1,
                     calibration_status=det.calibration_status,
                     distance_method=det.distance_method,
+                    confirmed=False,
+                    occluded=False,
+                    extra=dict(det.extra),
                 )
             )
 
-        # Age out stale tracks
+        # Coast briefly through short occlusions on confirmed tracks, then age out stale tracks
         for stale_id in list(unmatched_tracks):
             tr = self._tracks[stale_id]
             tr.missed += 1
-            if tr.missed > self.max_missed_frames:
+            if tr.missed <= 2 and tr.hits >= 2:
+                dt_coast = max(0.05, min(1.0, timestamp_s - tr.last_timestamp_s))
+                pred_dist = max(0.8, tr.distance_m - tr.velocity_mps * dt_coast)
+                results.append(
+                    TrackedDetection(
+                        track_id=tr.track_id,
+                        label=tr.label,
+                        category=tr.category,
+                        confidence=0.48,
+                        bbox=tr.bbox,
+                        distance_m=round(pred_dist, 2),
+                        distance_uncertainty_m=round(min(8.0, tr.distance_uncertainty_m * 1.25), 2),
+                        relative_velocity_mps=round(tr.velocity_mps, 2),
+                        relative_speed_kmh=round(tr.velocity_mps * 3.6, 1),
+                        velocity_uncertainty_mps=round(tr.velocity_uncertainty_mps, 2),
+                        ttc_seconds=None,
+                        ttc_uncertainty_seconds=None,
+                        tracked_frames=tr.hits,
+                        calibration_status="coasting",
+                        distance_method="occlusion_velocity_prediction",
+                        confirmed=True,
+                        occluded=True,
+                    )
+                )
+            elif tr.missed > self.max_missed_frames:
                 del self._tracks[stale_id]
 
         results.sort(key=lambda item: item.distance_m)

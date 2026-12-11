@@ -17,18 +17,26 @@ import {
   type AuthedRequest,
 } from './server/auth.ts';
 import {
+  closeDb,
   getDb,
   getPlatformSettings,
+  listAnprAuditEvents,
   logAnalyticsEvent,
+  logAnprAuditEvent,
   mapCanIncidentRow,
   mapDriveLogRow,
   mapHealthReportRow,
   mapRoadQualityRow,
   mapVehicleRow,
+  runInTransaction,
   type VehicleIndiaAvailability,
   type VehiclePriceStatus,
   type VehicleRecord,
 } from './server/db.ts';
+import {
+  createRecordOwnershipToken,
+  verifyRecordOwnershipToken,
+} from './server/anprSecurity.ts';
 import { classifyRoadDamageAndPriority, type RoadDamageType, type TrafficVolumeTier } from './src/utils/roadQualityEngine.ts';
 import {
   generateDeterministicAdvisorReply,
@@ -277,11 +285,37 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '512kb' }));
 
-  // Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works cleanly)
-  app.use((_req, res, next) => {
+  // Baseline security headers (avoid X-Frame-Options/frame-ancestors 'none' so AI Studio preview iframe works cleanly)
+  const scriptSrcDirective = IS_PROD ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'";
+  const cspHeader = [
+    "default-src 'self'",
+    scriptSrcDirective,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.openstreetmap.org",
+    "connect-src 'self' ws: wss: http://127.0.0.1:8000 ws://127.0.0.1:8000 https://nominatim.openstreetmap.org https://overpass-api.de https://router.project-osrm.org",
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+  ].join('; ');
+
+  app.use((req, res, next) => {
+    res.setHeader('Content-Security-Policy', cspHeader);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self)');
+    if (IS_PROD || req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (
+      req.path.startsWith('/api/auth') ||
+      req.path.startsWith('/api/anpr') ||
+      req.path.startsWith('/api/admin')
+    ) {
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+    }
     next();
   });
 
@@ -302,7 +336,7 @@ async function startServer() {
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Record-Token');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
@@ -313,6 +347,35 @@ async function startServer() {
   });
 
   app.use('/api', attachUser);
+
+  const canModifyScopedRecord = (
+    req: AuthedRequest,
+    scope: string,
+    id: string,
+    protectedSeedPrefix?: string
+  ): { allowed: boolean; status: 401 | 403; error: string } => {
+    if (protectedSeedPrefix && id.startsWith(protectedSeedPrefix)) {
+      if (req.user?.role === 'admin') {
+        return { allowed: true, status: 401, error: '' };
+      }
+      return {
+        allowed: false,
+        status: 403,
+        error: 'Administrator privileges are required to delete seeded baseline corridor records.',
+      };
+    }
+    if (req.user) {
+      return { allowed: true, status: 401, error: '' };
+    }
+    if (verifyRecordOwnershipToken(scope, id, req.header('x-record-token'))) {
+      return { allowed: true, status: 401, error: '' };
+    }
+    return {
+      allowed: false,
+      status: 401,
+      error: 'Authentication or a valid record ownership token is required to delete this record.',
+    };
+  };
 
   // 1. Health & Deployment Monitoring
   app.get('/api/health', (_req, res) => {
@@ -402,6 +465,8 @@ async function startServer() {
       }
       return { available: false, message: 'Optical CV Perception Backend Not Connected' };
     },
+    recordAnprAudit: logAnprAuditEvent,
+    listAnprAudits: listAnprAuditEvents,
   });
 
   // 1c. Free OpenStreetMap Nominatim, Overpass & OSRM Routes (Rate-limited & Cached)
@@ -706,31 +771,39 @@ async function startServer() {
 
     const now = new Date().toISOString();
     const hashed = hashPassword(passcode);
+    let adminUser: { id: string; email: string; name: string };
+    let token: string;
     try {
-      db.prepare(
-        'INSERT INTO admin_claim (id, password_hash, claimed_by_email, claimed_at) VALUES (1, ?, ?, ?)'
-      ).run(hashed, email, now);
+      const txResult = runInTransaction(() => {
+        db.prepare(
+          'INSERT INTO admin_claim (id, password_hash, claimed_by_email, claimed_at) VALUES (1, ?, ?, ?)'
+        ).run(hashed, email, now);
+
+        let userRow = db.prepare('SELECT id, email, name FROM users WHERE email = ?').get(email) as
+          | { id: string; email: string; name: string }
+          | undefined;
+
+        if (!userRow) {
+          const id = `adm-${crypto.randomUUID()}`;
+          db.prepare(
+            'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+          ).run(id, email, name, 'admin', hashed, now);
+          userRow = { id, email, name };
+        } else {
+          db.prepare('UPDATE users SET role = ? WHERE id = ?').run('admin', userRow.id);
+        }
+
+        const sessionToken = createSession(userRow.id, 'admin');
+        logAnalyticsEvent('admin_claimed', null, `Platform admin claimed by ${email}`);
+        return { adminUser: userRow, token: sessionToken };
+      });
+      adminUser = txResult.adminUser;
+      token = txResult.token;
     } catch {
       res.status(409).json({ error: 'Admin access was already claimed.' });
       return;
     }
 
-    let adminUser = db.prepare('SELECT id, email, name FROM users WHERE email = ?').get(email) as
-      | { id: string; email: string; name: string }
-      | undefined;
-
-    if (!adminUser) {
-      const id = `adm-${crypto.randomUUID()}`;
-      db.prepare(
-        'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(id, email, name, 'admin', hashed, now);
-      adminUser = { id, email, name };
-    } else {
-      db.prepare('UPDATE users SET role = ? WHERE id = ?').run('admin', adminUser.id);
-    }
-
-    const token = createSession(adminUser.id, 'admin');
-    logAnalyticsEvent('admin_claimed', null, `Platform admin claimed by ${email}`);
     res.status(201).json({
       token,
       user: { id: adminUser.id, email: adminUser.email, name: adminUser.name, role: 'admin' as const },
@@ -1048,11 +1121,19 @@ async function startServer() {
       vehicleId,
       `Logged ${distanceKm.toFixed(0)} km trip (${actualWhPerKm} Wh/km actual vs ${predictedWhPerKm.toFixed(0)} predicted)`
     );
-    res.status(201).json({ log: mapDriveLogRow(inserted) });
+    res.status(201).json({
+      log: mapDriveLogRow(inserted),
+      recordToken: createRecordOwnershipToken('drive_log', id),
+    });
   });
 
-  app.delete('/api/telemetry/drive-logs/:id', (req, res) => {
+  app.delete('/api/telemetry/drive-logs/:id', (req: AuthedRequest, res) => {
     const id = cleanText(req.params.id, 80);
+    const guard = canModifyScopedRecord(req, 'drive_log', id);
+    if (!guard.allowed) {
+      res.status(guard.status).json({ error: guard.error });
+      return;
+    }
     db.prepare('DELETE FROM ev_drive_logs WHERE id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1167,11 +1248,19 @@ async function startServer() {
       vehicleId,
       `Saved Vehicle Health Report (${sohPct.toFixed(1)}% SOH, ${activeFaultCodes.length} DTCs)`
     );
-    res.status(201).json({ report: mapHealthReportRow(inserted) });
+    res.status(201).json({
+      report: mapHealthReportRow(inserted),
+      recordToken: createRecordOwnershipToken('health_report', id),
+    });
   });
 
-  app.delete('/api/intelligence/reports/:id', (req, res) => {
+  app.delete('/api/intelligence/reports/:id', (req: AuthedRequest, res) => {
     const id = cleanText(req.params.id, 80);
+    const guard = canModifyScopedRecord(req, 'health_report', id);
+    if (!guard.allowed) {
+      res.status(guard.status).json({ error: guard.error });
+      return;
+    }
     db.prepare('DELETE FROM vehicle_health_reports WHERE id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1280,11 +1369,19 @@ async function startServer() {
       .prepare('SELECT * FROM road_quality_reports WHERE id = ?')
       .get(id) as Record<string, unknown>;
     logAnalyticsEvent('road_quality_logged', null, `Logged ${scored.priorityCode} ${damageType} on ${roadName}`);
-    res.status(201).json({ report: mapRoadQualityRow(inserted) });
+    res.status(201).json({
+      report: mapRoadQualityRow(inserted),
+      recordToken: createRecordOwnershipToken('road_quality', id),
+    });
   });
 
-  app.delete('/api/road-quality/reports/:id', (req, res) => {
+  app.delete('/api/road-quality/reports/:id', (req: AuthedRequest, res) => {
     const id = cleanText(req.params.id, 80);
+    const guard = canModifyScopedRecord(req, 'road_quality', id, 'rq-seed-');
+    if (!guard.allowed) {
+      res.status(guard.status).json({ error: guard.error });
+      return;
+    }
     db.prepare('DELETE FROM road_quality_reports WHERE id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1343,11 +1440,19 @@ async function startServer() {
     const inserted = db
       .prepare('SELECT * FROM can_security_incidents WHERE id = ?')
       .get(id) as Record<string, unknown>;
-    res.status(201).json({ incident: mapCanIncidentRow(inserted) });
+    res.status(201).json({
+      incident: mapCanIncidentRow(inserted),
+      recordToken: createRecordOwnershipToken('can_incident', id),
+    });
   });
 
-  app.delete('/api/engineering-lab/can-incidents/:id', (req, res) => {
+  app.delete('/api/engineering-lab/can-incidents/:id', (req: AuthedRequest, res) => {
     const id = cleanText(req.params.id, 80);
+    const guard = canModifyScopedRecord(req, 'can_incident', id);
+    if (!guard.allowed) {
+      res.status(guard.status).json({ error: guard.error });
+      return;
+    }
     db.prepare('DELETE FROM can_security_incidents WHERE id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1585,9 +1690,11 @@ async function startServer() {
       res.status(404).json({ error: 'Vehicle not found.' });
       return;
     }
-    db.prepare('DELETE FROM favorites WHERE vehicle_id = ?').run(id);
-    db.prepare('DELETE FROM vehicles WHERE id = ?').run(id);
-    logAnalyticsEvent('admin_vehicle_deleted', id, `Admin removed ${existing.make} ${existing.model}`);
+    runInTransaction(() => {
+      db.prepare('DELETE FROM favorites WHERE vehicle_id = ?').run(id);
+      db.prepare('DELETE FROM vehicles WHERE id = ?').run(id);
+      logAnalyticsEvent('admin_vehicle_deleted', id, `Admin removed ${existing.make} ${existing.model}`);
+    });
     res.json({ ok: true });
   });
 
@@ -1615,6 +1722,27 @@ async function startServer() {
     res.json({ settings: getPlatformSettings() });
   });
 
+  // Safe JSON error handler for /api/* (redacts stack traces and internal paths)
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      const safeMessage =
+        status >= 400 && status < 500 && err instanceof Error
+          ? err.message
+          : 'An unexpected server error occurred.';
+      res.status(status).json({ error: safeMessage });
+    }
+  );
+
   // Mount Vite Dev Middleware dynamically ONLY in development mode
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -1636,12 +1764,27 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Tesla360 server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
   });
+
+  const gracefulShutdown = () => {
+    httpServer.close(() => {
+      closeDb();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDb();
+      process.exit(0);
+    }, 3000).unref();
+  };
+
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
 }
 
 startServer().catch((err) => {
   console.error('Failed to start Tesla360 server:', err);
+  closeDb();
   process.exit(1);
 });

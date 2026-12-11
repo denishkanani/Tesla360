@@ -56,23 +56,34 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
   const accuracyColor =
     gpsStatus === 'active'
       ? 'text-emerald-400'
-      : gpsStatus === 'poor_accuracy'
+      : gpsStatus === 'poor_accuracy' || gpsStatus === 'stale' || gpsStatus === 'initializing'
       ? 'text-amber-300'
-      : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+      : gpsStatus === 'denied' ||
+        gpsStatus === 'unavailable' ||
+        gpsStatus === 'disconnected' ||
+        gpsStatus === 'invalid_data'
       ? 'text-rose-400'
-      : 'text-zinc-300';
+      : 'text-zinc-400';
 
   const accuracyBarColor =
     gpsStatus === 'active'
       ? 'bg-emerald-400'
-      : gpsStatus === 'poor_accuracy'
+      : gpsStatus === 'poor_accuracy' || gpsStatus === 'stale' || gpsStatus === 'initializing'
       ? 'bg-amber-400'
-      : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+      : gpsStatus === 'denied' ||
+        gpsStatus === 'unavailable' ||
+        gpsStatus === 'disconnected' ||
+        gpsStatus === 'invalid_data'
       ? 'bg-rose-500'
       : 'bg-zinc-600';
 
   const showRetryGps =
-    gpsStatus === 'denied' || gpsStatus === 'unavailable' || gpsStatus === 'poor_accuracy';
+    gpsStatus === 'denied' ||
+    gpsStatus === 'unavailable' ||
+    gpsStatus === 'poor_accuracy' ||
+    gpsStatus === 'stale' ||
+    gpsStatus === 'disconnected' ||
+    gpsStatus === 'invalid_data';
   const showEnableGps = gpsStatus === 'permission_required';
 
   return (

@@ -45,6 +45,7 @@ import {
   computeCameraTrafficIntelligence,
   type CameraTrafficIntelligence,
 } from '../utils/trafficIntelligenceEngine';
+import { platformApi } from '../services/platformApi';
 
 export interface CameraMetaSnapshot {
   status: CameraConnectionStatus;
@@ -201,6 +202,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const multiCamRef = useRef<MultiCameraManager>(new MultiCameraManager(120));
   const classicalDetectorRef = useRef<ClassicalBrowserDetector>(new ClassicalBrowserDetector());
   const frameSeqRef = useRef<number>(0);
+  const lastTokenizedPlateRef = useRef<string>('');
   const [cameraBindings, setCameraBindings] = useState<CameraSlotBinding[]>(() =>
     multiCamRef.current.getAllSlots()
   );
@@ -533,7 +535,12 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
         videoTrack.onended = () => {
           if (!mountedRef.current) return;
-          setCameraStatus('unavailable');
+          multiCamRef.current.markDisconnected(
+            activeSlot,
+            'Physical camera disconnected. Reconnect and click Start Camera.'
+          );
+          setCameraBindings(multiCamRef.current.getAllSlots());
+          setCameraStatus('disconnected');
           setActiveDeviceLabel(null);
           setCameraError('Physical camera disconnected. Reconnect and click Start Camera.');
         };
@@ -642,6 +649,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       mountedRef.current = false;
       startSeqRef.current += 1;
       stopTracksAndSocket();
+      multiCamRef.current.dispose();
     };
   }, [refreshDevices, stopTracksAndSocket]);
 
@@ -1015,6 +1023,34 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 height: work.height,
               });
               setAnprResult(anpr);
+              if (
+                anpr.readable &&
+                anpr.rawPlate &&
+                anpr.rawPlate !== lastTokenizedPlateRef.current
+              ) {
+                lastTokenizedPlateRef.current = anpr.rawPlate;
+                void platformApi
+                  .tokenizeAnprPlate({
+                    plate: anpr.rawPlate,
+                    confidence: anpr.confidence,
+                    cameraSlot: activeSlot,
+                  })
+                  .then((tok) => {
+                    if (!mountedRef.current) return;
+                    setAnprResult((prev) =>
+                      prev && prev.rawPlate === anpr.rawPlate
+                        ? {
+                            ...prev,
+                            privacyToken: tok.privacyToken,
+                            maskedPlate: tok.maskedPlate,
+                          }
+                        : prev
+                    );
+                  })
+                  .catch(() => {
+                    // Preserve local ephemeral UUID fallback cleanly when offline
+                  });
+              }
             }
 
             setVisibilityEstimate(
@@ -1184,8 +1220,13 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             ) : (
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error'
+                  cameraStatus === 'denied' ||
+                  cameraStatus === 'unavailable' ||
+                  cameraStatus === 'disconnected' ||
+                  cameraStatus === 'error'
                     ? 'bg-rose-400'
+                    : cameraStatus === 'requesting'
+                    ? 'bg-amber-300'
                     : 'bg-zinc-500'
                 }`}
                 aria-hidden="true"
@@ -1196,8 +1237,13 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               className={`text-[11px] font-medium truncate ${
                 cameraActive
                   ? 'text-zinc-100'
-                  : cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error'
+                  : cameraStatus === 'denied' ||
+                    cameraStatus === 'unavailable' ||
+                    cameraStatus === 'disconnected' ||
+                    cameraStatus === 'error'
                   ? 'text-rose-300'
+                  : cameraStatus === 'requesting'
+                  ? 'text-amber-200'
                   : 'text-zinc-300'
               }`}
               data-testid="vision-provenance-label"
@@ -1280,8 +1326,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           >
             <div className="max-w-md flex flex-col items-center">
               <div className="w-12 h-12 rounded-full bg-white/[0.04] border border-white/[0.1] flex items-center justify-center mb-4">
-                {cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error' ? (
-                  <AlertTriangle className="w-5 h-5 text-amber-400" aria-hidden="true" />
+                {cameraStatus === 'denied' ||
+                cameraStatus === 'unavailable' ||
+                cameraStatus === 'disconnected' ||
+                cameraStatus === 'error' ? (
+                  <AlertTriangle className="w-5 h-5 text-rose-400" aria-hidden="true" />
                 ) : (
                   <Camera className="w-5 h-5 text-zinc-200" aria-hidden="true" />
                 )}
@@ -1290,6 +1339,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               <h2 className="font-display text-xl md:text-2xl font-medium tracking-tight text-white">
                 {cameraStatus === 'denied'
                   ? 'Camera Permission Required'
+                  : cameraStatus === 'disconnected'
+                  ? 'Camera Disconnected'
                   : cameraStatus === 'unavailable'
                   ? 'Camera Unavailable'
                   : cameraStatus === 'requesting'
@@ -1577,14 +1628,14 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                       ? revealPlateRaw && anprResult.rawPlate
                         ? anprResult.rawPlate
                         : anprResult.maskedPlate
-                      : 'Unreadable Plate'
+                      : anprResult.displayText || 'Number plate not readable.'
                     : cameraActive
                     ? 'Scanning (no plate cropped)'
                     : 'Camera Standby'}
                 </div>
                 <div className="text-[10px] text-zinc-500 truncate">
                   {anprResult?.readable
-                    ? `Token ${anprResult.privacyToken} · Raw crop not stored`
+                    ? `Token ${anprResult.privacyToken} · Session-only view, never stored`
                     : 'Template OCR + Indian RTO validator · zero neural nets'}
                 </div>
               </div>

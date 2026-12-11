@@ -1,5 +1,6 @@
 import ast
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -9,9 +10,11 @@ if str(BACKEND_DIR) not in sys.path:
 
 from perception.anpr import (
     GLYPH_TEMPLATES_5X7,
+    hash_plate_privacy_token,
     mask_plate_number,
     recognize_character_bitmaps,
     validate_indian_plate,
+    verify_plate_privacy_token,
 )
 from perception.calibration import CameraIntrinsics
 from perception.camera_manager import (
@@ -21,6 +24,7 @@ from perception.camera_manager import (
 )
 from perception.classical_detector import classify_contour_geometry, evaluate_hsv_signal_counts
 from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence, verify_nmea_checksum
+from perception.tracker import MultiObjectTracker, RawDetection
 from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
 
@@ -57,7 +61,24 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertIn("front_wide", bundle["matchedPositions"])
         self.assertIn("rear_main", bundle["outOfSyncPositions"])
 
-    def test_classical_contour_classifier_and_unknown_fallback(self) -> None:
+        # Future-skew rejection, out-of-order guard, disconnect, bounded reconnect, shutdown
+        with self.assertRaises(ValueError):
+            mgr.push_frame("front_main", None, 640, 360, timestamp_s=time.time() + 30.0)
+
+        out_order = mgr.push_frame("front_main", None, 640, 360, timestamp_s=99.5)
+        self.assertEqual(out_order["outOfOrderFrames"], 1)
+
+        disc = mgr.mark_disconnected("front_main", "Cable lost")
+        self.assertEqual(disc["status"], "disconnected")
+        self.assertTrue(mgr.schedule_reconnect("front_main", max_attempts=2)["allowed"])
+        self.assertTrue(mgr.schedule_reconnect("front_main", max_attempts=2)["allowed"])
+        r3 = mgr.schedule_reconnect("front_main", max_attempts=2)
+        self.assertFalse(r3["allowed"])
+        self.assertEqual(r3["slot"]["status"], "error")
+        mgr.shutdown()
+        self.assertEqual(mgr.slots["front_main"].status, "standby")
+
+    def test_classical_contour_classifier_tracker_and_unknown_fallback(self) -> None:
         intr = CameraIntrinsics(calibrated=True)
         car_res = classify_contour_geometry(0.18, 0.12, 0.72, 0.7, intr)
         self.assertEqual(car_res[0], "car")
@@ -72,11 +93,40 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertIsNotNone(sig)
         self.assertEqual(sig[0], "red")
 
-    def test_non_neural_anpr_indian_validation_and_privacy(self) -> None:
+        tracker = MultiObjectTracker()
+        det = RawDetection(
+            label="car",
+            category="vehicle",
+            confidence=0.85,
+            bbox=(0.4, 0.5, 0.18, 0.12),
+            distance_m=22.0,
+            distance_uncertainty_m=1.1,
+            calibration_status="calibrated",
+            distance_method="pinhole_ground",
+            extra={"lane": 0},
+        )
+        t1 = tracker.update([det], 10.0)
+        self.assertFalse(t1[0].confirmed)
+        self.assertEqual(t1[0].extra.get("lane"), 0)
+        t2 = tracker.update([RawDetection("car", "vehicle", 0.87, (0.4, 0.5, 0.18, 0.12), 19.0, 1.0, "calibrated", "pinhole_ground", {"lane": 0})], 10.5)
+        self.assertTrue(t2[0].confirmed)
+        coast = tracker.update([], 11.0)
+        self.assertEqual(len(coast), 1)
+        self.assertTrue(coast[0].occluded)
+        self.assertTrue(coast[0].confirmed)
+
+    def test_non_neural_anpr_indian_validation_hmac_rotation_and_privacy(self) -> None:
         self.assertTrue(validate_indian_plate("MH12DE1433").valid)
         self.assertTrue(validate_indian_plate("23BH1234AB").valid)
         self.assertFalse(validate_indian_plate("XX99AB1234").valid)
         self.assertEqual(mask_plate_number("GJ05AB1234"), "GJ05••••34")
+
+        old_key = b"tesla360-python-old-secret-01"
+        new_key = b"tesla360-python-new-secret-02"
+        tok = hash_plate_privacy_token("GJ05AB1234", key_override=old_key)
+        self.assertTrue(tok.startswith("hmac-"))
+        self.assertTrue(verify_plate_privacy_token("GJ05AB1234", tok, key_override=new_key, previous_key_override=old_key))
+        self.assertFalse(verify_plate_privacy_token("MH12DE1433", tok, key_override=new_key, previous_key_override=old_key))
 
         bitmaps = [
             [1 if c == "1" else 0 for c in GLYPH_TEMPLATES_5X7[ch]]
@@ -86,12 +136,14 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertTrue(res.readable)
         self.assertEqual(res.masked_plate, "GJ05••••34")
         self.assertFalse(res.raw_crop_stored)
+        self.assertIsNotNone(res.privacy_token)
+        self.assertTrue(res.privacy_token.startswith("hmac-"))
 
         fallback = recognize_character_bitmaps([[0] * 35])
         self.assertFalse(fallback.readable)
-        self.assertEqual(fallback.display_text, "Unreadable Plate")
+        self.assertEqual(fallback.display_text, "Number plate not readable.")
 
-    def test_gnss_nmea_parser_and_disconnected_hardware(self) -> None:
+    def test_gnss_nmea_parser_null_island_and_disconnected_hardware(self) -> None:
         gga = _nmea_with_checksum(
             "$GPGGA,092725.00,2111.5440,N,07246.5300,E,1,08,0.9,14.2,M,-65.0,M,,"
         )
@@ -101,18 +153,29 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertAlmostEqual(fix.lat or 0.0, 21.1924, delta=0.001)
         self.assertAlmostEqual(fix.lng or 0.0, 72.7755, delta=0.001)
 
+        # Reject Null-Island (0,0) uninitialized receiver fixes even with fix_quality=1
+        null_gga = _nmea_with_checksum(
+            "$GPGGA,092725.00,0000.0000,N,00000.0000,E,1,04,1.2,0.0,M,0.0,M,,"
+        )
+        null_fix = parse_nmea_sentence(null_gga)
+        self.assertFalse(null_fix.valid)
+        self.assertIn("Null-island", null_fix.error or "")
+
         adapter = HardwareGnssAdapter(serial_device="/dev/nonexistent_gnss_999")
-        status = adapter.probe_status()
+        status = adapter.attempt_reconnect(max_attempts=2, base_delay_s=0.01)
         self.assertFalse(status["connected"])
         self.assertEqual(status["status"], "disconnected")
 
-    def test_traffic_metrics_speed_requires_calibration_and_multi_frame_track(self) -> None:
+    def test_traffic_metrics_speed_and_provenance_fields(self) -> None:
         uncal = compute_camera_traffic_metrics(
             [TrafficMetricInput("car", (0.3, 0.5, 0.2, 0.2), 14.0, 2.0, 4, "uncalibrated_approx")],
             ego_speed_mps=10.0,
         )
         self.assertFalse(uncal["speedAvailable"])
         self.assertIsNone(uncal["estimatedTrafficSpeedKmh"])
+        self.assertEqual(uncal["source"], "classical_camera_cv")
+        self.assertEqual(uncal["freshness"], "live")
+        self.assertTrue(bool(uncal["timestampIso"]))
 
         cal = compute_camera_traffic_metrics(
             [TrafficMetricInput("car", (0.3, 0.5, 0.2, 0.2), 14.0, 2.0, 4, "calibrated")],
@@ -120,6 +183,8 @@ class TestPhase2To8Python(unittest.TestCase):
         )
         self.assertTrue(cal["speedAvailable"])
         self.assertAlmostEqual(cal["estimatedTrafficSpeedKmh"], 28.8, delta=0.2)
+        self.assertEqual(cal["dataStatus"], "live_camera")
+        self.assertGreater(cal["confidence"], 0.7)
 
     def test_zero_ai_or_ml_imports_across_all_backend_python_modules(self) -> None:
         forbidden = ("ultralytics", "yolo", "torch", "tensorflow", "gemini", "google.generativeai", "easyocr", "paddleocr")

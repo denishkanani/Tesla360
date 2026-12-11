@@ -423,10 +423,13 @@ The Python backend is separate from the main Express server and is optional duri
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | GET | `/api/health` | Application health and advisor readiness. |
-| GET | `/api/diagnostics/system` | Security-safe runtime, SQLite, traffic-key flags, GNSS, and Python backend diagnostics. |
+| GET | `/api/diagnostics/system` | Security-safe runtime, SQLite WAL, ANPR HMAC security status, traffic provider health, GNSS, and Python backend diagnostics. |
 | GET | `/api/perception/status` | Checks optional Python OpenCV perception backend availability. |
 | GET | `/api/gnss/status` | Physical Serial/TCP GNSS receiver readiness (honest `disconnected` when absent). |
-| GET | `/api/traffic/live` | Server-side HERE Traffic v7 / TomTom Flow v4 query (returns `unavailable` when keys absent). |
+| GET | `/api/traffic/live` | Server-side HERE Traffic v7 / TomTom Flow v4 query with bounded retry & TTL cache (returns `unavailable` when keys absent). |
+| POST | `/api/anpr/tokenize` | Computes keyed HMAC-SHA256 privacy token & masked display (`GJ05**1234`), storing only masked audit metadata (never raw plates). |
+| POST | `/api/anpr/verify` | Constant-time (`timingSafeEqual`) HMAC plate verification supporting key rotation (`TESLA360_ANPR_HMAC_SECRET_PREVIOUS`). |
+| GET | `/api/anpr/audit-logs` | Authenticated masked ANPR audit log feed (`rawPlatePersisted: false`). |
 | POST | `/api/navigation/optimize-route` | Dijkstra / A\* directed-graph routing with delay comparison (incl. `adajan_pal_rto` preset; `requiresDriverApproval: true`). |
 | GET | `/api/osm/search`, `/api/osm/reverse` | Rate-limited Nominatim search and reverse geocoding. |
 | GET | `/api/osm/chargers`, `/api/osm/buildings` | Overpass API EV charger and nearby building discovery. |
@@ -441,16 +444,18 @@ The Python backend is separate from the main Express server and is optional duri
 | POST | `/api/cameras/{position}/bind` | Bind hardware OpenCV index (`VideoCapture`) or browser WS adapter cleanly. |
 | POST | `/api/cameras/{position}/unbind` | Disconnect and reset a camera slot. |
 | POST | `/api/cameras/calibration/{position}` | Per-slot pinhole intrinsics and mount geometry calibration. |
-| POST | `/api/anpr/scan` | Classical non-neural Indian ANPR scan (masked output + `Unreadable Plate` fallback; zero crop persistence). |
-| GET | `/api/gnss/status` / POST `/api/gnss/parse-nmea` | Hardware GNSS status and NMEA-0183 (`$GPGGA`, `$GNRMC`, `$GPVTG`) parser. |
+| POST | `/api/anpr/scan` | Classical non-neural Indian ANPR scan (masked output + HMAC token + `Unreadable Plate` fallback; zero crop persistence). |
+| POST | `/api/anpr/verify` | Constant-time HMAC-SHA256 verification supporting key rotation. |
+| GET | `/api/gnss/status` / POST `/api/gnss/parse-nmea` | Hardware GNSS status and NMEA-0183 (`$GPGGA`, `$GNRMC`, `$GPVTG`) parser with Null-Island `(0,0)` rejection. |
 | WebSocket | `/ws/perception` | Classical MOG2/Canny detector (`Unknown Object` fallback), IPM lanes, shadow-rejected potholes, IoU tracker, & traffic metrics. |
 
 ## 18. Environment Variables
 - `HERE_API_KEY`: Optional server-side HERE Traffic API v7 key (never expose with `VITE_` prefix).
 - `TOMTOM_API_KEY`: Optional server-side TomTom Traffic Flow v4 key (never expose with `VITE_` prefix).
+- `TESLA360_ANPR_HMAC_SECRET` / `TESLA360_ANPR_HMAC_SECRET_PREVIOUS`: Optional server-side HMAC-SHA256 keys (min 16 chars) for deterministic privacy-preserving plate tokenization and key rotation (falls back to runtime random secret if unset).
 - `TESLA360_GNSS_SERIAL_DEVICE`: Optional Linux serial GNSS device path (e.g. `/dev/ttyACM0`).
 - `TESLA360_GNSS_TCP_HOST` / `TESLA360_GNSS_TCP_PORT`: Optional `gpsd`/NMEA TCP stream host and port.
-- `TESLA360_ADMIN_PASSCODE`, `PERCEPTION_INTERNAL_URL`, `PERCEPTION_PUBLIC_WS_URL`, `VITE_PERCEPTION_API_URL`, `VITE_PERCEPTION_WS_URL`.
+- `TESLA360_ADMIN_PASSCODE`, `TESLA360_ALLOWED_ORIGINS`, `PERCEPTION_INTERNAL_URL`, `PERCEPTION_PUBLIC_WS_URL`, `VITE_PERCEPTION_API_URL`, `VITE_PERCEPTION_WS_URL`.
 
 ## 21. Build and Quality Checks
 ```bash
@@ -459,6 +464,14 @@ npm run lint
 npm test
 python3 -m unittest discover -s backend/tests -v
 ```
+
+## 22. Engineering & Testing Documentation
+- [Audit Report](./TESLA360_AUDIT_REPORT.md)
+- [Implementation Report](./TESLA360_IMPLEMENTATION_REPORT.md)
+- [Test Report](./TESLA360_TEST_REPORT.md)
+- [Security Report](./TESLA360_SECURITY_REPORT.md)
+- [Deployment Guide](./TESLA360_DEPLOYMENT_GUIDE.md)
+- [Hardware Testing Guide](./TESLA360_HARDWARE_TESTING_GUIDE.md)
 
 ## 24. Important Limitations
 Tesla360 is a deterministic engineering prototype using zero neural/AI inference models. Physical hardware cameras, physical GNSS receivers, and paid HERE/TomTom traffic keys require actual hardware and user credentials; when absent, the application honestly reports `Unavailable` / `Disconnected` / `Unreadable Plate` / `Unknown Object` and never fabricates live telemetry or automatically actuates vehicle controls.

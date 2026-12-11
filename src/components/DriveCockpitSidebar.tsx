@@ -269,7 +269,12 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
       : 'text-white';
 
   const needsRetryGps =
-    gpsStatus === 'denied' || gpsStatus === 'unavailable' || gpsStatus === 'poor_accuracy';
+    gpsStatus === 'denied' ||
+    gpsStatus === 'unavailable' ||
+    gpsStatus === 'poor_accuracy' ||
+    gpsStatus === 'stale' ||
+    gpsStatus === 'disconnected' ||
+    gpsStatus === 'invalid_data';
 
   return (
     <aside
@@ -451,9 +456,14 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   className={`text-[11px] font-mono-tabular font-medium inline-flex items-center gap-1.5 ${
                     cameraMeta.status === 'live'
                       ? 'text-emerald-400'
-                      : cameraMeta.status === 'denied' || cameraMeta.status === 'error'
+                      : cameraMeta.status === 'requesting'
+                      ? 'text-amber-300'
+                      : cameraMeta.status === 'denied' ||
+                        cameraMeta.status === 'error' ||
+                        cameraMeta.status === 'unavailable' ||
+                        cameraMeta.status === 'disconnected'
                       ? 'text-rose-400'
-                      : 'text-zinc-500'
+                      : 'text-zinc-400'
                   }`}
                   data-testid="sidebar-camera-status"
                 >
@@ -601,11 +611,16 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   className={`text-[11px] font-mono-tabular font-medium ${
                     gpsStatus === 'active'
                       ? 'text-emerald-400'
-                      : gpsStatus === 'poor_accuracy'
+                      : gpsStatus === 'poor_accuracy' ||
+                        gpsStatus === 'stale' ||
+                        gpsStatus === 'initializing'
                       ? 'text-amber-300'
-                      : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+                      : gpsStatus === 'denied' ||
+                        gpsStatus === 'unavailable' ||
+                        gpsStatus === 'disconnected' ||
+                        gpsStatus === 'invalid_data'
                       ? 'text-rose-400'
-                      : 'text-zinc-500'
+                      : 'text-zinc-400'
                   }`}
                   data-testid="sidebar-gps-status-label"
                 >
@@ -637,9 +652,14 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                     className={`h-full transition-all duration-300 rounded-full ${
                       gpsStatus === 'active'
                         ? 'bg-emerald-400'
-                        : gpsStatus === 'poor_accuracy'
+                        : gpsStatus === 'poor_accuracy' ||
+                          gpsStatus === 'stale' ||
+                          gpsStatus === 'initializing'
                         ? 'bg-amber-400'
-                        : gpsStatus === 'denied' || gpsStatus === 'unavailable'
+                        : gpsStatus === 'denied' ||
+                          gpsStatus === 'unavailable' ||
+                          gpsStatus === 'disconnected' ||
+                          gpsStatus === 'invalid_data'
                         ? 'bg-rose-500'
                         : 'bg-zinc-600'
                     }`}
@@ -1212,8 +1232,10 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   <span
                     className={
                       externalTraffic?.status === 'ok'
-                        ? 'text-emerald-400 font-medium'
-                        : 'text-amber-300/90'
+                        ? externalTraffic.freshnessStatus === 'stale'
+                          ? 'text-amber-300 font-medium'
+                          : 'text-emerald-400 font-medium'
+                        : 'text-zinc-400'
                     }
                     data-testid="external-traffic-status"
                     title={externalTraffic?.message ?? 'Query live HERE/TomTom traffic'}
@@ -1222,7 +1244,7 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                       ? `${externalTraffic.provider.toUpperCase()} · ${externalTraffic.currentSpeedKmh} km/h`
                       : externalTraffic
                       ? 'Unavailable'
-                      : 'Not Queried'}
+                      : 'Standby'}
                   </span>
                 </div>
                 {externalTraffic && (

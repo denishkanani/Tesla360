@@ -7,7 +7,7 @@
  * 3. Non-neural normalized cross-correlation (NCC) template OCR on 5x7 dot-matrix glyphs (0-9, A-Z)
  * 4. Strict Indian registration number plate syntax & state code validation
  * 5. Privacy-first masking by default (no raw plate crop persistence)
- * 6. Honest "Unreadable Plate" fallback whenever confidence or syntax validation fails
+ * 6. Honest "Number plate not readable." fallback whenever confidence or syntax validation fails
  */
 
 const VALID_INDIAN_STATE_CODES = new Set([
@@ -126,16 +126,15 @@ export function maskIndianPlate(plate: string): string {
   return `${cleaned.slice(0, 4)}${'•'.repeat(Math.max(2, cleaned.length - 6))}${cleaned.slice(-2)}`;
 }
 
-function stablePrivacyToken(input: string): string {
-  // Deterministic 64-bit FNV-1a pair hex digest for local privacy pseudonymization (not a raw plate)
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < input.length; i++) {
-    const c = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+function ephemeralLocalPlateToken(): string {
+  // Ephemeral non-secret local display tag only; authoritative privacy tokens are HMAC-SHA256 generated on the server.
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+    return `anpr-${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   }
-  return `anpr-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`.slice(0, 14);
+  const rand = Math.floor(Math.random() * 0xffffffff)
+    .toString(16)
+    .padStart(8, '0');
+  return `anpr-${rand}`;
 }
 
 /**
@@ -205,8 +204,8 @@ export function runClassicalAnprOnRgba(params: {
   if (width < 40 || height < 16 || rgba.length < width * height * 4) {
     return {
       readable: false,
-      displayText: 'Unreadable Plate',
-      maskedPlate: 'Unreadable Plate',
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
       rawPlate: null,
       privacyToken: null,
       confidence: 0,
@@ -253,8 +252,8 @@ export function runClassicalAnprOnRgba(params: {
   if (!bestBand || bestBand.score < 10) {
     return {
       readable: false,
-      displayText: 'Unreadable Plate',
-      maskedPlate: 'Unreadable Plate',
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
       rawPlate: null,
       privacyToken: null,
       confidence: 0,
@@ -279,8 +278,8 @@ export function runClassicalAnprOnRgba(params: {
   if (maxL - minL < 38) {
     return {
       readable: false,
-      displayText: 'Unreadable Plate',
-      maskedPlate: 'Unreadable Plate',
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
       rawPlate: null,
       privacyToken: null,
       confidence: 0,
@@ -348,14 +347,86 @@ export function runClassicalAnprOnRgba(params: {
   const yEnd = inkTop <= inkBottom ? inkBottom + 1 : bestBand.y1;
   const bandHeight = Math.max(1, yEnd - yStart);
 
-  // Vertical projection histogram inside isolated plate rectangle to segment characters
-  const colInk = new Uint16Array(bandWidth);
-  for (let x = 0; x < bandWidth; x++) {
-    let ink = 0;
-    for (let y = yStart; y < yEnd; y++) {
+  // Estimate horizontal row-centroid skew across left vs right half of plate
+  const halfX = Math.floor(bandWidth / 2);
+  let leftSumY = 0;
+  let leftCnt = 0;
+  let rightSumY = 0;
+  let rightCnt = 0;
+  for (let y = yStart; y < yEnd; y++) {
+    for (let x = 0; x < bandWidth; x++) {
       const i = (y * width + (plateLeft + x)) * 4;
       const lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-      if (lum < thresh) ink += 1;
+      if (lum < thresh) {
+        if (x < halfX) {
+          leftSumY += y - yStart;
+          leftCnt += 1;
+        } else {
+          rightSumY += y - yStart;
+          rightCnt += 1;
+        }
+      }
+    }
+  }
+  const skewDeltaY =
+    leftCnt > 3 && rightCnt > 3 ? rightSumY / rightCnt - leftSumY / leftCnt : 0;
+  const skewSlope = Math.abs(skewDeltaY) / Math.max(12, halfX);
+  if (skewSlope > 0.35) {
+    return {
+      readable: false,
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
+      rawPlate: null,
+      privacyToken: null,
+      confidence: 0,
+      bboxNorm: [
+        plateLeft / width,
+        yStart / height,
+        bandWidth / width,
+        bandHeight / height,
+      ],
+      reason: 'Unreadable Plate — severe angular skew distortion',
+      rawCropStored: false,
+    };
+  }
+
+  // Noise-smoothed adaptive luminance lookup with gentle deskew compensation
+  const deskewSlope = Math.abs(skewDeltaY) >= 1.5 ? skewDeltaY / Math.max(12, halfX) : 0;
+  const sampleSmoothedLuma = (px: number, py: number): number => {
+    const xClamped = Math.max(1, Math.min(width - 2, px));
+    const yClamped = Math.max(1, Math.min(height - 2, py));
+    let sum = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const idx = ((yClamped + dy) * width + (xClamped + dx)) * 4;
+        const w = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1;
+        sum += w * (0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2]);
+      }
+    }
+    return sum / 16;
+  };
+
+  // Vertical projection histogram with local column adaptive threshold to tolerate uneven shading
+  const colInk = new Uint16Array(bandWidth);
+  const colThresh = new Float32Array(bandWidth);
+  for (let x = 0; x < bandWidth; x++) {
+    let colSum = 0;
+    let colMax = 0;
+    const deskewShift = Math.round((x - halfX) * deskewSlope);
+    for (let y = yStart; y < yEnd; y++) {
+      const sy = Math.max(ry0, Math.min(ry0 + rh - 1, y + deskewShift));
+      const lum = sampleSmoothedLuma(plateLeft + x, sy);
+      colSum += lum;
+      if (lum > colMax) colMax = lum;
+    }
+    const colMean = colSum / Math.max(1, bandHeight);
+    const localCut = Math.min(thresh, (colMean + colMax) * 0.48);
+    colThresh[x] = localCut;
+    let ink = 0;
+    for (let y = yStart; y < yEnd; y++) {
+      const sy = Math.max(ry0, Math.min(ry0 + rh - 1, y + deskewShift));
+      const lum = sampleSmoothedLuma(plateLeft + x, sy);
+      if (lum < localCut) ink += 1;
     }
     colInk[x] = ink;
   }
@@ -370,20 +441,21 @@ export function runClassicalAnprOnRgba(params: {
       spanStart = x;
     } else if (!hasInk && inSpan) {
       inSpan = false;
-      if (x - spanStart >= 2) {
+      const spanW = x - spanStart;
+      if (spanW >= 2 && spanW <= bandHeight * 1.45) {
         charSpans.push({ xStart: spanStart, xEnd: x - 1 });
       }
     }
   }
-  if (inSpan && bandWidth - spanStart >= 2) {
+  if (inSpan && bandWidth - spanStart >= 2 && bandWidth - spanStart <= bandHeight * 1.45) {
     charSpans.push({ xStart: spanStart, xEnd: bandWidth - 1 });
   }
 
   if (charSpans.length < 8 || charSpans.length > 12) {
     return {
       readable: false,
-      displayText: 'Unreadable Plate',
-      maskedPlate: 'Unreadable Plate',
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
       rawPlate: null,
       privacyToken: null,
       confidence: 0,
@@ -407,10 +479,13 @@ export function runClassicalAnprOnRgba(params: {
     for (let gy = 0; gy < 7; gy++) {
       const py = yStart + Math.min(bandHeight - 1, Math.floor(((gy + 0.5) / 7) * bandHeight));
       for (let gx = 0; gx < 5; gx++) {
-        const px = plateLeft + span.xStart + Math.min(sw - 1, Math.floor(((gx + 0.5) / 5) * sw));
-        const i = (py * width + px) * 4;
+        const localX = span.xStart + Math.min(sw - 1, Math.floor(((gx + 0.5) / 5) * sw));
+        const px = plateLeft + localX;
+        const deskewShift = Math.round((localX - halfX) * deskewSlope);
+        const sy = Math.max(ry0, Math.min(ry0 + rh - 1, py + deskewShift));
+        const i = (sy * width + px) * 4;
         const lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-        bitmap.push(lum < thresh ? 1 : 0);
+        bitmap.push(lum < colThresh[localX] ? 1 : 0);
       }
     }
     const { char, score } = matchGlyph5x7(bitmap);
@@ -423,8 +498,8 @@ export function runClassicalAnprOnRgba(params: {
   if (!validation.valid || avgConf < 0.68) {
     return {
       readable: false,
-      displayText: 'Unreadable Plate',
-      maskedPlate: 'Unreadable Plate',
+      displayText: 'Number plate not readable.',
+      maskedPlate: 'Number plate not readable.',
       rawPlate: null,
       privacyToken: null,
       confidence: Number(avgConf.toFixed(2)),
@@ -445,7 +520,7 @@ export function runClassicalAnprOnRgba(params: {
     displayText: masked,
     maskedPlate: masked,
     rawPlate: validation.normalized,
-    privacyToken: stablePrivacyToken(validation.normalized),
+    privacyToken: ephemeralLocalPlateToken(),
     confidence: Number(avgConf.toFixed(2)),
     bboxNorm: [
       Number((plateLeft / width).toFixed(4)),

@@ -119,3 +119,59 @@ test('Phase 2: MultiCameraManager tracks device binding, FPS, latency, and healt
   assert.equal(health.liveCount, 1);
   assert.equal(health.unhealthyCount, 1);
 });
+
+test('Phase 2: MultiCameraManager enforces monotonic/future-skew guards, reconnect limits, disconnect, and dispose', () => {
+  const manager = new MultiCameraManager(120);
+  const now = Date.now();
+
+  // Reject future-skewed timestamp (> 5s in future)
+  assert.throws(
+    () =>
+      manager.recordFrame({
+        slot: 'front_main',
+        seq: 1,
+        timestampMs: now + 20_000,
+        processingLatencyMs: 8,
+        width: 640,
+        height: 360,
+      }),
+    /Invalid or future-skewed frame timestamp/
+  );
+
+  manager.recordFrame({
+    slot: 'front_main',
+    seq: 1,
+    timestampMs: now - 50,
+    processingLatencyMs: 8,
+    width: 640,
+    height: 360,
+  });
+
+  // Out-of-order older frame increments outOfOrderFrames instead of corrupting order
+  const outOfOrder = manager.recordFrame({
+    slot: 'front_main',
+    seq: 2,
+    timestampMs: now - 200,
+    processingLatencyMs: 9,
+    width: 640,
+    height: 360,
+  });
+  assert.equal(outOfOrder.outOfOrderFrames, 1);
+
+  // Disconnect & bounded reconnect attempts
+  const disconnected = manager.markDisconnected('front_main', 'USB unplugged');
+  assert.equal(disconnected.connectionStatus, 'disconnected');
+
+  const r1 = manager.attemptReconnect('front_main', 2);
+  const r2 = manager.attemptReconnect('front_main', 2);
+  const r3 = manager.attemptReconnect('front_main', 2);
+  assert.equal(r1.allowed, true);
+  assert.equal(r2.allowed, true);
+  assert.equal(r3.allowed, false);
+  assert.equal(r3.binding.connectionStatus, 'error');
+
+  // Dispose resets queues and restores standby safely
+  manager.dispose();
+  assert.equal(manager.getSlot('front_main').connectionStatus, 'standby');
+  assert.equal(manager.getSlot('front_main').queueDepth, 0);
+});

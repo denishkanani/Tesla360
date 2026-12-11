@@ -149,19 +149,77 @@ export function isSecureOriginForDeviceSensors(loc?: {
   return false;
 }
 
+export const GPS_STALE_THRESHOLD_MS = 15_000;
+export const MAX_PLAUSIBLE_SPEED_MPS = 1_000; // 1 km/s guards against corrupted telemetry jumps
+
+export interface GpsCoordinateValidation {
+  valid: boolean;
+  reason: string | null;
+}
+
+function haversineMetersSimple(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const R = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function validateGpsCoordinates(params: {
+  lat: number;
+  lng: number;
+  prevReading?: { lat: number; lng: number; timestamp: number } | null;
+  timestampMs?: number;
+}): GpsCoordinateValidation {
+  const { lat, lng, prevReading, timestampMs = Date.now() } = params;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return { valid: false, reason: 'GPS fix returned non-finite coordinates.' };
+  }
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return { valid: false, reason: 'GPS coordinates outside Earth WGS-84 latitude/longitude bounds.' };
+  }
+  // Reject "Null Island" (0, 0) uninitialized receiver default
+  if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) {
+    return { valid: false, reason: 'Rejected null-island (0, 0) uninitialized GNSS fix.' };
+  }
+  if (prevReading && Number.isFinite(prevReading.timestamp) && timestampMs > prevReading.timestamp) {
+    const dtSec = Math.max(0.25, (timestampMs - prevReading.timestamp) / 1000);
+    const distM = haversineMetersSimple(prevReading.lat, prevReading.lng, lat, lng);
+    if (distM / dtSec > MAX_PLAUSIBLE_SPEED_MPS && distM > 2500) {
+      return {
+        valid: false,
+        reason: `Rejected implausible GPS position jump (${Math.round(distM / 1000)} km in ${dtSec.toFixed(1)}s).`,
+      };
+    }
+  }
+  return { valid: true, reason: null };
+}
+
 export const GPS_STATUS_LABELS: Record<GpsPermissionStatus, string> = {
   initializing: 'Initializing',
   permission_required: 'Permission Required',
   active: 'Active',
+  stale: 'Stale Signal',
+  disconnected: 'Disconnected',
   denied: 'Denied',
   unavailable: 'Unavailable',
   poor_accuracy: 'Poor Accuracy',
+  invalid_data: 'Invalid GPS Data',
 };
 
 export const CAMERA_STATUS_LABELS: Record<CameraConnectionStatus, string> = {
   standby: 'Standby',
   requesting: 'Connecting',
   live: 'LIVE',
+  disconnected: 'Disconnected',
   denied: 'Permission Denied',
   unavailable: 'Unavailable',
   error: 'Camera Error',

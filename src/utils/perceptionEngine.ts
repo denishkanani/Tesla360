@@ -483,6 +483,9 @@ export function evaluatePerceptionSafety(params: {
   laneDetected: boolean;
   leftLaneOffsetMeters: number;
   rightLaneOffsetMeters: number;
+  cameraCalibrated?: boolean;
+  laneConfidence?: number;
+  alertSource?: string;
 }): RoadConditionSummary {
   const {
     objects,
@@ -491,6 +494,9 @@ export function evaluatePerceptionSafety(params: {
     laneDetected,
     leftLaneOffsetMeters,
     rightLaneOffsetMeters,
+    cameraCalibrated = true,
+    laneConfidence = laneDetected ? 0.72 : 0,
+    alertSource = 'Classical CV Perception',
   } = params;
 
   const headwaySeconds = weather === 'monsoon' || weather === 'fog' ? 3.2 : 2.2;
@@ -562,16 +568,25 @@ export function evaluatePerceptionSafety(params: {
   const pedestrianCrossingActive = Boolean(crossingPedestrian);
 
   const alerts: SafetyAlert[] = [];
+  const emittedAt = new Date().toISOString();
+  const pushAlert = (alert: SafetyAlert, sourceOverride?: string) => {
+    alerts.push({
+      ...alert,
+      source: sourceOverride ?? alert.source ?? alertSource,
+      timestamp: alert.timestamp ?? emittedAt,
+      valid: alert.valid ?? true,
+    });
+  };
 
   if (signalState === 'off' && crossingPedestrian) {
-    alerts.push({
+    pushAlert({
       id: `alert-signal-off-ped-${crossingPedestrian.id}`,
       severity: 'critical',
       title: 'Signal Off · Pedestrian Crossing Road',
       detail: `Unlit signal & person crossing ${crossingPedestrian.distanceMeters}m ahead — brake & yield immediately`,
     });
   } else if (crossingPedestrian) {
-    alerts.push({
+    pushAlert({
       id: `alert-ped-crossing-${crossingPedestrian.id}`,
       severity: crossingPedestrian.distanceMeters < 18 || signalState === 'red' ? 'critical' : 'caution',
       title: 'Pedestrian Crossing Road Ahead',
@@ -580,14 +595,14 @@ export function evaluatePerceptionSafety(params: {
   }
 
   if (signalState === 'off' && !crossingPedestrian) {
-    alerts.push({
+    pushAlert({
       id: 'alert-signal-off',
       severity: 'caution',
       title: 'Traffic Signal Off · Uncontrolled Junction',
       detail: 'Signal dark/no power ahead — scan crosswalk for crossing pedestrians & proceed cautiously',
     });
   } else if (signalState === 'red') {
-    alerts.push({
+    pushAlert({
       id: 'alert-signal-red',
       severity: 'critical',
       title: 'Red Traffic Signal Ahead',
@@ -597,7 +612,7 @@ export function evaluatePerceptionSafety(params: {
 
   const wrongSideObj = objects.find((o) => o.wrongSide);
   if (wrongSideObj) {
-    alerts.push({
+    pushAlert({
       id: `alert-wrongside-${wrongSideObj.id}`,
       severity: 'critical',
       title: `Wrong-Side ${wrongSideObj.label}`,
@@ -607,7 +622,7 @@ export function evaluatePerceptionSafety(params: {
 
   const rageObj = objects.find((o) => o.aggressiveWeave);
   if (rageObj) {
-    alerts.push({
+    pushAlert({
       id: `alert-rage-${rageObj.id}`,
       severity: 'critical',
       title: `Erratic Weaving / Road Rage (${rageObj.label})`,
@@ -615,8 +630,25 @@ export function evaluatePerceptionSafety(params: {
     });
   }
 
+  // Safety-critical lane boundary warning gated strictly on camera calibration + lane confidence
+  const laneConfidenceOk = laneDetected && cameraCalibrated && laneConfidence >= 0.6;
+  if (
+    laneConfidenceOk &&
+    egoSpeedKmh >= 20 &&
+    (leftLaneOffsetMeters < 0.75 || rightLaneOffsetMeters < 0.75)
+  ) {
+    const driftedSide = leftLaneOffsetMeters < rightLaneOffsetMeters ? 'Left' : 'Right';
+    const minOffset = Math.min(leftLaneOffsetMeters, rightLaneOffsetMeters).toFixed(2);
+    pushAlert({
+      id: `alert-lane-drift-${driftedSide.toLowerCase()}`,
+      severity: 'caution',
+      title: `${driftedSide} Lane Boundary Drift`,
+      detail: `Calibrated offset ${minOffset}m from lane marking — stay centered`,
+    }, 'Calibrated Lane Geometry');
+  }
+
   if (nearestLead && !safeDistanceOk) {
-    alerts.push({
+    pushAlert({
       id: `alert-gap-${nearestLead.id}`,
       severity: nearestLead.distanceMeters < 8 ? 'critical' : 'caution',
       title: `Safe Distance Warning (${nearestLead.label})`,
@@ -626,7 +658,7 @@ export function evaluatePerceptionSafety(params: {
 
   const nearbyPothole = objects.find((o) => o.className === 'pothole' && o.distanceMeters < 22);
   if (nearbyPothole) {
-    alerts.push({
+    pushAlert({
       id: `alert-pothole-${nearbyPothole.id}`,
       severity: nearbyPothole.distanceMeters < 12 ? 'critical' : 'caution',
       title: 'Pothole Detected Ahead',
@@ -641,7 +673,7 @@ export function evaluatePerceptionSafety(params: {
       o.id !== crossingPedestrian?.id
   );
   if (nearbyAnimalOrPed) {
-    alerts.push({
+    pushAlert({
       id: `alert-vulnerable-${nearbyAnimalOrPed.id}`,
       severity: nearbyAnimalOrPed.distanceMeters < 12 ? 'critical' : 'caution',
       title: `${nearbyAnimalOrPed.label} in Corridor`,
@@ -650,7 +682,7 @@ export function evaluatePerceptionSafety(params: {
   }
 
   if (congestionLevel === 'jam') {
-    alerts.push({
+    pushAlert({
       id: 'alert-jam',
       severity: 'info',
       title: 'Heavy Traffic Jam Detected',

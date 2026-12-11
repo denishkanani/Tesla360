@@ -100,6 +100,7 @@ export type CameraConnectionStatus =
   | 'standby'
   | 'requesting'
   | 'live'
+  | 'disconnected'
   | 'denied'
   | 'unavailable'
   | 'error';
@@ -267,6 +268,10 @@ export interface DetectedPerceptionObject {
   calibrationStatus?: 'calibrated' | 'uncalibrated_approx';
   /** Method used to estimate distance (e.g. pinhole_ground_plane_fusion or pinhole_height_prior) */
   distanceMethod?: string;
+  /** Temporal confirmation state across consecutive frames */
+  confirmationState?: 'tentative' | 'confirmed';
+  /** True when the track is temporarily coasting through a brief 1-2 frame occlusion */
+  occluded?: boolean;
 }
 
 export interface SafetyAlert {
@@ -274,6 +279,9 @@ export interface SafetyAlert {
   severity: 'info' | 'caution' | 'critical';
   title: string;
   detail: string;
+  source?: string;
+  timestamp?: string;
+  valid?: boolean;
 }
 
 export interface RoadConditionSummary {
@@ -338,9 +346,12 @@ export type GpsPermissionStatus =
   | 'initializing'
   | 'permission_required'
   | 'active'
+  | 'stale'
+  | 'disconnected'
   | 'denied'
   | 'unavailable'
-  | 'poor_accuracy';
+  | 'poor_accuracy'
+  | 'invalid_data';
 
 export interface RouteLegSummary {
   distanceMeters: number;
