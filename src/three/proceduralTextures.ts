@@ -611,7 +611,7 @@ export function createIndianBuildingFacadeTexture(
 }
 
 /**
- * Generates crisp architectural brushed-metal building fascia signboard synced to real Google Maps places.
+ * Generates crisp architectural brushed-metal building fascia signboard synced to real OpenStreetMap places.
  */
 export function createBuildingSignboardTexture(
   title: string,

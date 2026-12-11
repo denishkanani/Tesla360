@@ -751,7 +751,7 @@ export function getDb(): DatabaseSync {
     const upsert = db.prepare(
       'INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?)'
     );
-    upsert.run('heroHeadline', 'AI-Powered Electric Mobility & Live Road Intelligence', now);
+    upsert.run('heroHeadline', 'Deterministic EV Mobility & Live Road Intelligence', now);
     upsert.run('electricityRateInrPerKwh', '9.5', now);
     upsert.run('featuredVehicleId', 'mahindra-xev-9e-pack3', now);
     upsert.run(
@@ -906,7 +906,7 @@ export function getPlatformSettings(): PlatformSettings {
   });
   return {
     heroHeadline:
-      map.heroHeadline || 'AI-Powered Electric Mobility & Live Road Intelligence',
+      map.heroHeadline || 'Deterministic EV Mobility & Live Road Intelligence',
     electricityRateInrPerKwh: Number(map.electricityRateInrPerKwh || 9.5),
     featuredVehicleId: map.featuredVehicleId || 'mahindra-xev-9e-pack3',
     announcement:

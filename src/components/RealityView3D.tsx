@@ -497,7 +497,7 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       dynamicSignTextures = [];
       scrollingBuildings = [];
 
-      // In live_objects_only mode or when no genuine Google Maps buildings exist, render ZERO synthetic buildings!
+      // In live_objects_only mode or when no genuine OpenStreetMap buildings exist, render ZERO synthetic buildings!
       if (worldMode === 'live_objects_only') {
         skylineGroup.visible = false;
         return;
@@ -597,9 +597,9 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       .join('|')}`;
     rebuildBuildings(initialNearby, initialTracked, initialWorldMode);
 
-    // Authentic Dark-Reflective NHAI Overhead Highway Gantry (synced to real Google Maps road name)
-    let signTex = createHighwaySignTexture('TESLA360 · LIVE', 'REAL-TIME PERCEPTION STAGE', maxAniso);
-    let lastGantryLabel = 'TESLA360 · LIVE|REAL-TIME PERCEPTION STAGE';
+    // Authentic Dark-Reflective NHAI Overhead Highway Gantry (synced to real OpenStreetMap road name)
+    let signTex = createHighwaySignTexture('TESLA360 · STANDBY', 'LOCAL PERCEPTION STAGE', maxAniso);
+    let lastGantryLabel = 'TESLA360 · STANDBY|LOCAL PERCEPTION STAGE';
     const gantry = new THREE.Group();
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x7a8594, metalness: 0.72, roughness: 0.34 });
     [-6.1, 6.1].forEach((px) => {
@@ -830,14 +830,14 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       const activeRoadLabel =
         cur.passByState?.currentRoadName ??
         cur.liveRoadContext?.roadName ??
-        'TESLA360 · LIVE';
+        'TESLA360 · STANDBY';
       const liveRoadTitle = activeRoadLabel.toUpperCase().slice(0, 22);
       const liveRoadSub = (
         cur.passByState?.passingNowBuilding
           ? `PASSING: ${cur.passByState.passingNowBuilding.name}`
           : cur.liveRoadContext?.city
-          ? `${cur.liveRoadContext.city} · LIVE CORRIDOR`
-          : 'REAL-TIME PERCEPTION STAGE'
+          ? `${cur.liveRoadContext.city} · OSM CORRIDOR`
+          : 'LOCAL PERCEPTION STAGE'
       )
         .toUpperCase()
         .slice(0, 26);
@@ -962,7 +962,7 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
       cur.objects.forEach((obj) => {
         seenIds.add(obj.id);
         const isLead = obj.id === leadId;
-        const sigKey = `${obj.className}:${isLead}:${obj.riskLevel}:${obj.wrongSide}:${obj.aggressiveWeave}:${obj.signalState ?? 'green'}:${Boolean(obj.crossingRoad)}:${obj.appearanceSeed ?? 0}:${obj.rawCocoClass ?? ''}`;
+        const sigKey = `${obj.className}:${isLead}:${obj.riskLevel}:${obj.wrongSide}:${obj.aggressiveWeave}:${obj.signalState ?? 'green'}:${Boolean(obj.crossingRoad)}:${obj.appearanceSeed ?? 0}:${obj.rawObjectLabel ?? ''}`;
         const targetX =
           typeof obj.lateralMeters === 'number'
             ? obj.lateralMeters
@@ -987,7 +987,7 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
               crossingRoad: obj.crossingRoad,
               appearanceSeed: obj.appearanceSeed,
               label: obj.label,
-              rawCocoClass: obj.rawCocoClass,
+              rawObjectLabel: obj.rawObjectLabel,
             },
             shadowTex
           );
@@ -1199,12 +1199,10 @@ export const RealityView3D: React.FC<RealityView3DProps> = (props) => {
             <div className="text-[11px] font-semibold text-white truncate">
               {props.parkingMode
                 ? '360° Parking Assist'
-                : props.visionSource === 'fastapi_yolo'
-                ? 'Live FastAPI YOLOv8 · FSD'
-                : props.visionSource === 'browser_tfjs'
-                ? 'Live Camera AI · FSD'
-                : props.visionSource === 'prototype_test'
-                ? 'OPTICAL TEST · FSD OCCUPANCY'
+                : props.visionSource === 'fastapi_cv'
+                ? 'Live OpenCV Backend · FSD'
+                : props.visionSource === 'browser_cv'
+                ? 'Live Optical CV · FSD'
                 : 'FSD (Supervised) · Standby'}
             </div>
             <span className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${hudSpeedClasses.label}`}>

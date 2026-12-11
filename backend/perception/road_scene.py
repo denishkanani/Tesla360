@@ -1,20 +1,15 @@
-"""Dedicated road-scene lane & road-hazard perception pipeline.
+"""Dedicated deterministic OpenCV road-scene lane & road-hazard perception pipeline.
 
 Architecture:
-1. Model-first mode: loads trained road-scene lane segmentation/detection weights
-   (`TESLA360_LANE_MODEL_PATH`) and dedicated road-damage/pothole model weights
-   (`TESLA360_HAZARD_MODEL_PATH`, e.g., trained on RDD2022 / BDD100K / CULane) when configured.
-2. Verified classical CV fallback: replaces naive Canny+Hough and raw dark-thresholding with:
-   - Inverse Perspective Mapping (IPM) bird's-eye warp + HLS white/yellow lane paint masking
-     + 2nd-order polynomial fit + geometric lane-width consistency gate (2.6m - 4.4m).
-   - Dual-cue pothole verification (dark local contrast + Laplacian boundary texture roughness
-     + HSV shadow-ratio rejection) with multi-frame temporal persistence (>= 3 consecutive frames)
-     so flat tree/building shadows and smooth tar patches are rejected.
+1. Inverse Perspective Mapping (IPM) bird's-eye warp + HLS white/yellow lane paint masking
+   + 2nd-order polynomial fit + geometric lane-width consistency gate (2.6m - 4.4m).
+2. Dual-cue pothole verification (dark local contrast + Laplacian boundary texture roughness
+   + HSV shadow-ratio rejection) with multi-frame temporal persistence (>= 3 consecutive frames)
+   so flat tree/building shadows and smooth tar patches are rejected.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -27,14 +22,6 @@ except Exception:
     cv2 = None  # type: ignore
     np = None  # type: ignore
     CV2_AVAILABLE = False
-
-try:
-    from ultralytics import YOLO  # type: ignore
-
-    YOLO_AVAILABLE = True
-except Exception:
-    YOLO = None  # type: ignore
-    YOLO_AVAILABLE = False
 
 
 def evaluate_pothole_candidate_features(
@@ -101,50 +88,29 @@ class RoadSceneResult:
     lane_deviation_pct: float = 0.0
     lane_width_m: Optional[float] = None
     lane_confidence: float = 0.0
-    lane_pipeline_mode: str = "classical_ipm_poly_fallback"
-    hazard_pipeline_mode: str = "classical_shadow_rejected_fallback"
+    lane_pipeline_mode: str = "classical_ipm_poly"
+    hazard_pipeline_mode: str = "classical_shadow_rejected"
     hazards: List[RoadHazardDetection] = field(default_factory=list)
 
 
 class RoadScenePipeline:
-    """Model-first road-scene lane & hazard analyzer with verified classical CV fallback."""
+    """Deterministic OpenCV road-scene lane & shadow-rejected hazard analyzer."""
 
     def __init__(
         self,
-        lane_model_path: Optional[str] = None,
-        hazard_model_path: Optional[str] = None,
         min_hazard_persistence_frames: int = 3,
     ) -> None:
-        self.lane_model_path = lane_model_path or os.getenv("TESLA360_LANE_MODEL_PATH")
-        self.hazard_model_path = hazard_model_path or os.getenv("TESLA360_HAZARD_MODEL_PATH")
         self.min_hazard_persistence_frames = max(1, min_hazard_persistence_frames)
-        self.lane_model = None
-        self.hazard_model = None
-        self.lane_mode = "classical_ipm_poly_fallback"
-        self.hazard_mode = "classical_shadow_rejected_fallback"
+        self.lane_mode = "classical_ipm_poly"
+        self.hazard_mode = "classical_shadow_rejected"
         # Temporal persistence table for shadow-rejected pothole candidates: grid_key -> count
         self._hazard_persistence: Dict[Tuple[int, int], int] = {}
-
-        if YOLO_AVAILABLE and self.lane_model_path and os.path.isfile(self.lane_model_path):
-            try:
-                self.lane_model = YOLO(self.lane_model_path)
-                self.lane_mode = "trained_lane_model"
-            except Exception:
-                self.lane_model = None
-
-        if YOLO_AVAILABLE and self.hazard_model_path and os.path.isfile(self.hazard_model_path):
-            try:
-                self.hazard_model = YOLO(self.hazard_model_path)
-                self.hazard_mode = "trained_road_damage_model"
-            except Exception:
-                self.hazard_model = None
 
     def describe(self) -> Dict[str, object]:
         return {
             "lanePipelineMode": self.lane_mode,
             "hazardPipelineMode": self.hazard_mode,
-            "laneModelConfigured": bool(self.lane_model is not None),
-            "hazardModelConfigured": bool(self.hazard_model is not None),
+            "cvBackendAvailable": CV2_AVAILABLE,
             "minHazardPersistenceFrames": self.min_hazard_persistence_frames,
         }
 
@@ -173,28 +139,7 @@ class RoadScenePipeline:
     ) -> Tuple[List[Dict[str, float]], float, Optional[float], float]:
         h, w = frame_bgr.shape[:2]
 
-        # 1. Model-first branch if a trained lane model is configured
-        if self.lane_model is not None:
-            try:
-                preds = self.lane_model.predict(source=frame_bgr, conf=0.35, verbose=False)
-                lines: List[Dict[str, float]] = []
-                if preds and preds[0].boxes is not None:
-                    for box in preds[0].boxes:
-                        x1, y1, x2, y2 = box.xyxy[0].tolist()
-                        lines.append(
-                            {
-                                "x1": round(x1 / w, 4),
-                                "y1": round(y2 / h, 4),
-                                "x2": round(x2 / w, 4),
-                                "y2": round(y1 / h, 4),
-                            }
-                        )
-                if lines:
-                    return lines[:4], 0.0, 3.5, 0.85
-            except Exception:
-                pass
-
-        # 2. Verified classical CV fallback: IPM warp + HLS paint mask + 2nd-order polyfit + width gate
+        # IPM warp + HLS paint mask + 2nd-order polyfit + width gate
         src = np.float32(
             [
                 [w * 0.42, h * 0.62],
@@ -298,34 +243,7 @@ class RoadScenePipeline:
     def _detect_hazards(self, frame_bgr) -> List[RoadHazardDetection]:
         h, w = frame_bgr.shape[:2]
 
-        # 1. Trained road-damage/pothole model branch
-        if self.hazard_model is not None:
-            hazards: List[RoadHazardDetection] = []
-            try:
-                preds = self.hazard_model.predict(source=frame_bgr, conf=0.35, verbose=False)
-                if preds and preds[0].boxes is not None:
-                    for box in preds[0].boxes:
-                        x1, y1, x2, y2 = box.xyxy[0].tolist()
-                        conf = float(box.conf[0].item())
-                        hazards.append(
-                            RoadHazardDetection(
-                                label="pothole",
-                                confidence=round(conf, 2),
-                                bbox=(
-                                    round(x1 / w, 4),
-                                    round(y1 / h, 4),
-                                    round((x2 - x1) / w, 4),
-                                    round((y2 - y1) / h, 4),
-                                ),
-                                confirmed_frames=self.min_hazard_persistence_frames,
-                                verification_reason="trained_road_damage_model",
-                            )
-                        )
-                return hazards[:4]
-            except Exception:
-                pass
-
-        # 2. Shadow-rejecting dual-cue classical fallback with multi-frame persistence
+        # Shadow-rejecting dual-cue classical detector with multi-frame persistence
         y_start = int(h * 0.62)
         roi = frame_bgr[y_start:h, int(w * 0.14) : int(w * 0.86)]
         if roi.size == 0:

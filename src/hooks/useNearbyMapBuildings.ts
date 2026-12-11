@@ -1,150 +1,53 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMapsLibrary } from '@vis.gl/react-google-maps';
-import { BuildingArchetype, LatLngLiteral, NearbyMapBuilding } from '../types/trip';
+import { LatLngLiteral, NearbyMapBuilding } from '../types/trip';
 import { haversineMeters } from '../utils/tripEngine';
 
 /**
- * Pure mapper converting Google Maps Places API (New) primaryType strings
- * into realistic 3D Indian architectural archetypes for RealityView3D.
- */
-export function mapPlaceTypeToArchetype(primaryType: string | null | undefined): BuildingArchetype {
-  const t = (primaryType ?? '').toLowerCase();
-  if (/hospital|clinic|pharmacy|doctor|police|city_hall|local_government|university|school/.test(t)) {
-    return 'hospital_civic';
-  }
-  if (/shopping_mall|department_store|movie_theater|supermarket|hotel|resort/.test(t)) {
-    return 'mall_plaza';
-  }
-  if (/temple|mosque|church|museum|historical|monument|tourist_attraction|fort|palace/.test(t)) {
-    return 'heritage';
-  }
-  if (/corporate|office|bank|finance|consultant|software|technology|airport|train_station|subway/.test(t)) {
-    return 'it_tower';
-  }
-  if (/restaurant|cafe|bakery|store|shop|market|pharmacy|clothing|electronics|jewelry/.test(t)) {
-    return 'shop_complex';
-  }
-  return 'apartment';
-}
-
-const PLACES_QUOTA_OR_BILLING_RE =
-  /quota|maps-no-account|over_query_limit|request_denied|billing|apinotactivated|not authorized|resource_exhausted|429/i;
-
-/**
- * Fetches genuine nearby buildings and landmarks around the active vehicle location
- * using Google Maps Places API (New) `Place.searchNearby`, throttled cleanly (>= 260m move)
- * with zero retry storms and strict zero-hallucination provenance.
+ * Fetches genuine nearby real-world buildings and landmarks around the vehicle
+ * using OpenStreetMap Overpass API, throttled cleanly (>= 280m move or >= 60s).
  */
 export function useNearbyMapBuildings(
   position: LatLngLiteral | null,
   online: boolean
 ): NearbyMapBuilding[] {
-  const placesLib = useMapsLibrary('places');
   const [buildings, setBuildings] = useState<NearbyMapBuilding[]>([]);
-
-  const lastPosRef = useRef<LatLngLiteral | null>(null);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const serviceBlockedRef = useRef<boolean>(false);
-
-  const posKey = position ? `${position.lat.toFixed(3)},${position.lng.toFixed(3)}` : '';
+  const lastFetchedRef = useRef<{ pos: LatLngLiteral; at: number } | null>(null);
 
   useEffect(() => {
     if (!position || !online) {
-      setBuildings([]);
-      lastPosRef.current = null;
+      if (!position) setBuildings([]);
       return;
     }
 
-    if (serviceBlockedRef.current || !placesLib?.Place?.searchNearby) return;
-    if (lastFetchedKeyRef.current === posKey) return;
-
-    const prevPos = lastPosRef.current;
-    if (prevPos && haversineMeters(prevPos, position) < 260) {
+    const now = Date.now();
+    const last = lastFetchedRef.current;
+    if (last && haversineMeters(last.pos, position) < 280 && now - last.at < 60_000) {
       return;
     }
 
-    let cancelled = false;
-    lastPosRef.current = position;
+    lastFetchedRef.current = { pos: position, at: now };
+    const ctrl = new AbortController();
 
-    const request: google.maps.places.SearchNearbyRequest = {
-      fields: ['id', 'displayName', 'location', 'primaryType'],
-      locationRestriction: {
-        center: position,
-        radius: 450,
-      },
-      maxResultCount: 14,
-      rankPreference:
-        placesLib.SearchNearbyRankPreference?.POPULARITY ??
-        placesLib.SearchNearbyRankPreference?.DISTANCE,
-    };
+    const url = `/api/osm/buildings?lat=${encodeURIComponent(
+      position.lat.toFixed(5)
+    )}&lng=${encodeURIComponent(position.lng.toFixed(5))}`;
 
-    const normalizeRootName = (name: string) =>
-      name
-        .toLowerCase()
-        .split(/[-–—,|]/)[0]
-        .replace(/[^a-z0-9\s]/g, '')
-        .trim()
-        .slice(0, 18);
-
-    placesLib.Place.searchNearby(request)
-      .then(({ places }) => {
-        if (cancelled) return;
-        lastFetchedKeyRef.current = posKey;
-        const fresh: NearbyMapBuilding[] = (places ?? [])
-          .filter((p) => p.location && p.displayName)
-          .slice(0, 14)
-          .map((p, idx) => {
-            const loc = p.location!;
-            const lat = typeof loc.lat === 'function' ? loc.lat() : Number(loc.lat);
-            const lng = typeof loc.lng === 'function' ? loc.lng() : Number(loc.lng);
-            const pType = p.primaryType ?? 'establishment';
-            return {
-              placeId: p.id || `nearby-${posKey}-${idx}`,
-              name: String(p.displayName).slice(0, 34),
-              primaryType: pType,
-              archetype: mapPlaceTypeToArchetype(pType),
-              location: { lat, lng },
-            };
-          });
-
-        // Merge with previously scanned buildings & deduplicate sub-units of the same complex
-        setBuildings((prev) => {
-          const combined: NearbyMapBuilding[] = [];
-          const seenIds = new Set<string>();
-          const seenRoots = new Set<string>();
-
-          const consider = (b: NearbyMapBuilding) => {
-            if (seenIds.has(b.placeId)) return;
-            if (haversineMeters(position, b.location) > 1400) return;
-            const root = normalizeRootName(b.name);
-            if (root.length >= 6 && seenRoots.has(root)) return;
-            if (combined.some((ex) => haversineMeters(ex.location, b.location) < 22)) return;
-            seenIds.add(b.placeId);
-            if (root.length >= 6) seenRoots.add(root);
-            combined.push(b);
-          };
-
-          prev.forEach(consider);
-          fresh.forEach(consider);
-
-          return combined
-            .sort((a, b) => haversineMeters(position, a.location) - haversineMeters(position, b.location))
-            .slice(0, 36);
-        });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        lastFetchedKeyRef.current = posKey;
-        const msg = String(err instanceof Error ? err.message : err);
-        if (PLACES_QUOTA_OR_BILLING_RE.test(msg)) {
-          serviceBlockedRef.current = true;
+    fetch(url, { signal: ctrl.signal })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { buildings?: NearbyMapBuilding[] };
+        if (!ctrl.signal.aborted && Array.isArray(data.buildings)) {
+          setBuildings(data.buildings);
         }
+      })
+      .catch(() => {
+        // Keep existing buildings on transient network error
       });
 
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
-  }, [placesLib, posKey, online]);
+  }, [position?.lat, position?.lng, online]);
 
   return buildings;
 }

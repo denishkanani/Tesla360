@@ -1,6 +1,6 @@
 {
-  "name": "FSD Supervised v15 · India",
-  "description": "Real-time Tesla-inspired Full Self-Driving (Supervised) v15 cockpit with 3D Reality View, pothole and road-rage detection, 360-degree blind-spot lane changes, Autopark, Smart Summon, and All-India road map navigation.",
+  "name": "Tesla360 · Automotive Perception & Live Road Intelligence",
+  "description": "Tesla360 deterministic automotive platform featuring 1:1 Map-Synced Real View, interactive 360° EV viewer, rule-based EV & DTC advisor, EV range and maintenance calculators, vehicle comparison, live EV charging locator, and analytics dashboards.",
   "requestFramePermissions": ["camera", "geolocation"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

@@ -1,3 +1,4 @@
+import ast
 import math
 import sys
 import unittest
@@ -15,6 +16,7 @@ from perception.calibration import (
     evaluate_distance_calibration,
 )
 from perception.road_scene import (
+    RoadScenePipeline,
     evaluate_pothole_candidate_features,
     validate_lane_width_meters,
 )
@@ -151,6 +153,26 @@ class TestRoadSceneVerification(unittest.TestCase):
         self.assertTrue(validate_lane_width_meters(1.0, 4.5))  # 3.5m standard lane
         self.assertFalse(validate_lane_width_meters(1.0, 2.2))  # 1.2m too narrow (curb/crack)
         self.assertFalse(validate_lane_width_meters(0.5, 6.5))  # 6.0m too wide
+
+    def test_deterministic_classical_pipeline_has_no_ml_dependencies(self) -> None:
+        pipeline = RoadScenePipeline()
+        desc = pipeline.describe()
+        self.assertEqual(desc["lanePipelineMode"], "classical_ipm_poly")
+        self.assertEqual(desc["hazardPipelineMode"], "classical_shadow_rejected")
+
+        for rel_path in ("main.py", "perception/road_scene.py"):
+            src = (BACKEND_DIR / rel_path).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            imported = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.append(node.module)
+            self.assertFalse(
+                any("ultralytics" in mod.lower() or "yolo" in mod.lower() or "torch" in mod.lower() for mod in imported),
+                f"Unexpected ML import in {rel_path}: {imported}",
+            )
 
 
 if __name__ == "__main__":

@@ -3,13 +3,13 @@ import {
   AlertTriangle,
   Camera,
   CameraOff,
-  FlaskConical,
   RefreshCw,
   SlidersHorizontal,
   SwitchCamera,
   X,
 } from 'lucide-react';
 import {
+  DetectedObjectClass,
   CameraConnectionStatus,
   CameraFacingMode,
   CameraSlot,
@@ -25,17 +25,12 @@ import {
 } from '../utils/gpsPrecision';
 import {
   analyzeRoadSurfacePixels,
-  buildPrototypeTestScenario,
   CAMERA_INTRINSICS_PRESETS,
-  computeRoiTextureVariance,
-  computeTtcWithUncertaintyBrowser,
-  estimateCalibratedDistanceBrowser,
   estimateCameraVisibility,
   estimateLaneIndex,
   evaluateBlindSpotZones,
   evaluatePersonAuthenticity,
   formatRealObjectLabel,
-  mapCocoClass,
 } from '../utils/perceptionEngine';
 import { resolvePerceptionEndpoints } from '../utils/perceptionConfig';
 
@@ -61,7 +56,6 @@ export interface CameraControlHandle {
 interface LiveCameraFeedProps {
   activeSlot: CameraSlot;
   autoStartSignal: boolean;
-  prototypeTestActive: boolean;
   minConfidence?: number;
   strictLiveness?: boolean;
   compact?: boolean;
@@ -73,14 +67,34 @@ interface LiveCameraFeedProps {
   cameraControlRef?: React.MutableRefObject<CameraControlHandle | null>;
   onCameraMetaChange?: (meta: CameraMetaSnapshot) => void;
   onSelectSlot: (slot: CameraSlot) => void;
-  onTogglePrototypeTest: () => void;
-  onModelStatusChange?: (status: 'idle' | 'loading' | 'ready' | 'fastapi') => void;
+  onEngineStatusChange?: (status: 'idle' | 'ready' | 'fastapi') => void;
   onRegisterSnapshotter?: (fn: (() => string | null) | null) => void;
   onDetectionsUpdate: (
     objects: DetectedPerceptionObject[],
     source: VisionEngineSource,
     laneMeta: { laneDetected: boolean; leftOffset: number; rightOffset: number }
   ) => void;
+}
+
+const DOMAIN_CLASS_BY_LABEL: Record<string, DetectedObjectClass> = {
+  car: 'car',
+  motorcycle: 'motorcycle',
+  motorbike: 'motorcycle',
+  bicycle: 'bicycle',
+  bus: 'bus',
+  truck: 'truck',
+  person: 'pedestrian',
+  pedestrian: 'pedestrian',
+  pothole: 'pothole',
+  speed_breaker: 'speed_breaker',
+  waterlogging: 'waterlogging',
+  debris: 'debris',
+  'traffic light': 'traffic_light',
+  'stop sign': 'stop_sign',
+};
+
+function normalizeBackendLabel(rawLabel: string): DetectedObjectClass {
+  return DOMAIN_CLASS_BY_LABEL[rawLabel.trim().toLowerCase()] ?? 'real_object';
 }
 
 const SLOTS: Array<{ id: CameraSlot; label: string }> = [
@@ -93,7 +107,6 @@ const SLOTS: Array<{ id: CameraSlot; label: string }> = [
 export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   activeSlot,
   autoStartSignal,
-  prototypeTestActive,
   minConfidence = 0.45,
   strictLiveness = true,
   compact = false,
@@ -105,8 +118,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   cameraControlRef,
   onCameraMetaChange,
   onSelectSlot,
-  onTogglePrototypeTest,
-  onModelStatusChange,
+  onEngineStatusChange,
   onRegisterSnapshotter,
   onDetectionsUpdate,
 }) => {
@@ -117,14 +129,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const startSeqRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
-  const cocoModelRef = useRef<{
-    detect: (
-      input: HTMLVideoElement | HTMLCanvasElement
-    ) => Promise<Array<{ class: string; score: number; bbox: [number, number, number, number] }>>;
-  } | null>(null);
-  const prevBoxesRef = useRef<
-    Map<string, { cx: number; cy: number; h: number; ts: number; frames: number; motionAvg: number }>
-  >(new Map());
   const onUpdateRef = useRef(onDetectionsUpdate);
   onUpdateRef.current = onDetectionsUpdate;
   const onCameraMetaRef = useRef(onCameraMetaChange);
@@ -159,7 +163,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const [activeDeviceLabel, setActiveDeviceLabel] = useState<string | null>(null);
   const [cameraStatus, setCameraStatus] = useState<CameraConnectionStatus>('standby');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'fastapi'>('idle');
+  const [cvEngineStatus, setCvEngineStatus] = useState<'idle' | 'ready' | 'fastapi'>('idle');
   const [liveObjects, setLiveObjects] = useState<DetectedPerceptionObject[]>([]);
   const [lastDetectionAt, setLastDetectionAt] = useState<number | null>(null);
   const [calibrationPresetId, setCalibrationPresetId] = useState<string>('uncalibrated_default');
@@ -172,8 +176,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     meanLuminance: 124,
     disclaimer: 'Prototype image-contrast heuristic — not weather-sensor certified.',
   });
+  const [pythonBackendConnected, setPythonBackendConnected] = useState<boolean>(false);
   const [backendConnectionNote, setBackendConnectionNote] = useState<string>(
-    'On-device TF.js COCO-SSD ready (FastAPI optional)'
+    'Optical CV Perception Backend Not Connected · Browser Optical CV Ready'
   );
   const [sensorDrawerOpen, setSensorDrawerOpen] = useState<boolean>(false);
   const calibrationPresetRef = useRef(CAMERA_INTRINSICS_PRESETS.uncalibrated_default);
@@ -182,9 +187,93 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
   const cameraActive = cameraStatus === 'live';
 
+  // Probe optional Python perception backend cleanly via Express /api/perception/status (no console connection errors when offline)
+  const checkOptionalPythonBackend = useCallback(async (): Promise<{
+    available: boolean;
+    wsUrl: string | null;
+    note: string;
+  }> => {
+    const envApiUrl = (import.meta.env.VITE_PERCEPTION_API_URL as string | undefined) ?? '';
+    const envWsUrl = (import.meta.env.VITE_PERCEPTION_WS_URL as string | undefined) ?? '';
+
+    if (envApiUrl.trim()) {
+      const endpoints = resolvePerceptionEndpoints({ envApiUrl, envWsUrl });
+      if (endpoints.configured && endpoints.healthUrl && endpoints.wsUrl) {
+        try {
+          const ctrl = new AbortController();
+          const t = window.setTimeout(() => ctrl.abort(), 1100);
+          const res = await fetch(endpoints.healthUrl, { signal: ctrl.signal });
+          window.clearTimeout(t);
+          if (res.ok) {
+            return {
+              available: true,
+              wsUrl: endpoints.wsUrl,
+              note:
+                endpoints.mode === 'configured_remote'
+                  ? 'Connected to FastAPI OpenCV perception server (WSS)'
+                  : 'Connected to local FastAPI OpenCV perception server',
+            };
+          }
+        } catch {
+          return {
+            available: false,
+            wsUrl: null,
+            note: 'Optical CV Perception Backend Not Connected · Browser Optical CV Ready',
+          };
+        }
+      }
+      return {
+        available: false,
+        wsUrl: null,
+        note: 'Optical CV Perception Backend Not Connected · Browser Optical CV Ready',
+      };
+    }
+
+    try {
+      const ctrl = new AbortController();
+      const t = window.setTimeout(() => ctrl.abort(), 900);
+      const res = await fetch('/api/perception/status', { signal: ctrl.signal });
+      window.clearTimeout(t);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          available?: boolean;
+          wsUrl?: string | null;
+          message?: string;
+        };
+        if (data.available && data.wsUrl) {
+          return {
+            available: true,
+            wsUrl: data.wsUrl,
+            note: data.message || 'Connected to OpenCV Perception backend',
+          };
+        }
+      }
+    } catch {
+      // Optional backend check failed; remain gracefully on deterministic browser CV
+    }
+
+    return {
+      available: false,
+      wsUrl: null,
+      note: 'Optical CV Perception Backend Not Connected · Browser Optical CV Ready',
+    };
+  }, []);
+
   useEffect(() => {
-    onModelStatusChange?.(modelStatus);
-  }, [modelStatus, onModelStatusChange]);
+    let active = true;
+    void checkOptionalPythonBackend().then((status) => {
+      if (!active || !mountedRef.current) return;
+      setPythonBackendConnected(status.available);
+      setBackendConnectionNote(status.note);
+    });
+    return () => {
+      active = false;
+    };
+  }, [checkOptionalPythonBackend]);
+
+  useEffect(() => {
+    onEngineStatusChange?.(cvEngineStatus);
+  }, [cvEngineStatus, onEngineStatusChange]);
 
   useEffect(() => {
     onCameraMetaRef.current?.({
@@ -264,21 +353,19 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     stopTracksAndSocket();
     setCameraStatus('standby');
     setActiveDeviceLabel(null);
-    if (!prototypeTestActive) {
-      setLiveObjects([]);
-      setLastDetectionAt(null);
-      const canvas = overlayCanvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        ctx?.clearRect(0, 0, canvas.width, canvas.height);
-      }
-      onUpdateRef.current([], 'standby', {
-        laneDetected: false,
-        leftOffset: 1.75,
-        rightOffset: 1.75,
-      });
+    setLiveObjects([]);
+    setLastDetectionAt(null);
+    const canvas = overlayCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, [prototypeTestActive, stopTracksAndSocket]);
+    onUpdateRef.current([], 'standby', {
+      laneDetected: false,
+      leftOffset: 1.75,
+      rightOffset: 1.75,
+    });
+  }, [stopTracksAndSocket]);
 
   const refreshDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
@@ -291,82 +378,48 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     }
   }, []);
 
-  const loadBrowserTfjsModel = useCallback(async () => {
-    if (cocoModelRef.current) {
-      if (mountedRef.current) setModelStatus('ready');
-      return;
-    }
-    if (mountedRef.current) setModelStatus('loading');
-    try {
-      const tf = await import('@tensorflow/tfjs');
-      await tf.ready();
-      const cocoSsd = await import('@tensorflow-models/coco-ssd');
-      const model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
-      if (!mountedRef.current) return;
-      cocoModelRef.current = model;
-      setModelStatus('ready');
-    } catch (err) {
-      console.error('TF.js model initialization error:', err);
-      if (!mountedRef.current) return;
-      setBackendConnectionNote(
-        'TF.js model could not load; optical road-surface analysis remains active.'
-      );
-      setModelStatus('ready');
-    }
-  }, []);
+  const connectOptionalCvBackend = useCallback(async () => {
+    const status = await checkOptionalPythonBackend();
+    if (!mountedRef.current) return;
+    setPythonBackendConnected(status.available);
+    setBackendConnectionNote(status.note);
 
-  const ensureModelsLoaded = useCallback(async () => {
-    // 1. Probe environment-configured FastAPI YOLOv8 backend (never probes localhost from a deployed HTTPS origin)
-    const endpoints = resolvePerceptionEndpoints({
-      envApiUrl: import.meta.env.VITE_PERCEPTION_API_URL as string | undefined,
-      envWsUrl: import.meta.env.VITE_PERCEPTION_WS_URL as string | undefined,
-    });
-    setBackendConnectionNote(endpoints.reason);
-
-    if (endpoints.configured && endpoints.healthUrl && endpoints.wsUrl) {
+    if (status.available && status.wsUrl) {
       try {
-        const ctrl = new AbortController();
-        const t = window.setTimeout(() => ctrl.abort(), 1100);
-        const res = await fetch(endpoints.healthUrl, { signal: ctrl.signal });
-        window.clearTimeout(t);
-        if (res.ok && mountedRef.current) {
-          const ws = new WebSocket(endpoints.wsUrl);
-          ws.onerror = () => {
-            if (!mountedRef.current) return;
-            wsRef.current = null;
-            setBackendConnectionNote(
-              'FastAPI AI backend disconnected; switched cleanly to on-device TF.js COCO-SSD.'
-            );
-            void loadBrowserTfjsModel();
-          };
-          ws.onclose = () => {
-            if (!mountedRef.current) return;
-            if (wsRef.current === ws) {
-              wsRef.current = null;
-              setBackendConnectionNote(
-                'FastAPI AI backend closed; running on-device TF.js COCO-SSD.'
-              );
-              void loadBrowserTfjsModel();
-            }
-          };
-          wsRef.current = ws;
-          setModelStatus('fastapi');
+        const ws = new WebSocket(status.wsUrl);
+        ws.onerror = () => {
+          if (!mountedRef.current) return;
+          wsRef.current = null;
+          setPythonBackendConnected(false);
           setBackendConnectionNote(
-            endpoints.mode === 'configured_remote'
-              ? 'Connected to production FastAPI YOLOv8 server (WSS)'
-              : 'Connected to local FastAPI YOLOv8 perception server'
+            'Optical CV Perception Backend Not Connected · Running browser optical CV'
           );
-          return;
-        }
+          setCvEngineStatus('ready');
+        };
+        ws.onclose = () => {
+          if (!mountedRef.current) return;
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+            setPythonBackendConnected(false);
+            setBackendConnectionNote(
+              'Optical CV Perception Backend Not Connected · Running browser optical CV'
+            );
+            setCvEngineStatus('ready');
+          }
+        };
+        wsRef.current = ws;
+        setCvEngineStatus('fastapi');
+        return;
       } catch {
+        setPythonBackendConnected(false);
         setBackendConnectionNote(
-          'AI perception server unavailable; running on-device TF.js COCO-SSD.'
+          'Optical CV Perception Backend Not Connected · Running browser optical CV'
         );
       }
     }
 
-    await loadBrowserTfjsModel();
-  }, [loadBrowserTfjsModel]);
+    setCvEngineStatus('ready');
+  }, [checkOptionalPythonBackend]);
 
   const startCameraWithOpts = useCallback(
     async (opts?: { facing?: CameraFacingMode; deviceId?: string }) => {
@@ -469,7 +522,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
         setCameraStatus('live');
         void refreshDevices();
-        void ensureModelsLoaded();
+        void connectOptionalCvBackend();
       } catch (err) {
         if (!mountedRef.current || seq !== startSeqRef.current) return;
         const mapped = mapCameraErrorToState(err);
@@ -478,7 +531,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         setActiveDeviceLabel(null);
       }
     },
-    [facingMode, selectedDeviceId, stopTracksAndSocket, refreshDevices, ensureModelsLoaded]
+    [facingMode, selectedDeviceId, stopTracksAndSocket, refreshDevices, connectOptionalCvBackend]
   );
 
   const startCamera = useCallback(async () => {
@@ -525,10 +578,10 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
   // Auto-activate live camera only when explicit autoStartSignal activates AND camera is currently standby without error
   useEffect(() => {
-    if (autoStartSignal && cameraStatus === 'standby' && !cameraError && !prototypeTestActive) {
+    if (autoStartSignal && cameraStatus === 'standby' && !cameraError) {
       void startCamera();
     }
-  }, [autoStartSignal, cameraStatus, cameraError, prototypeTestActive, startCamera]);
+  }, [autoStartSignal, cameraStatus, cameraError, startCamera]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -541,8 +594,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   }, [refreshDevices, stopTracksAndSocket]);
 
   // Draw crisp automotive CV corner-bracket bounding boxes + subtle drivable corridor on transparent canvas
-  const drawDetectionsOverlay = useCallback(
-    (objects: DetectedPerceptionObject[], isPrototype: boolean) => {
+  const drawDetectionsOverlay = useCallback((objects: DetectedPerceptionObject[]) => {
       const canvas = overlayCanvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -584,7 +636,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       ctx.lineTo(w * 0.5, h * 0.48 + 7);
       ctx.stroke();
 
-      // Precision YOLOv8-style corner brackets + collision-free compact telemetry tags
+      // Precision automotive corner brackets + collision-free compact telemetry tags
       const placedTags: Array<{ x: number; y: number; w: number; h: number }> = [];
 
       const formatCompactTag = (obj: DetectedPerceptionObject): string => {
@@ -598,9 +650,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         }
         if (obj.wrongSide) return `ONCOMING · ${confPct}% · ${obj.distanceMeters}m`;
         if (obj.className === 'pedestrian') {
-          if (obj.source === 'prototype_test' || obj.authenticity === 'simulated_not_real') {
-            return `SIM PED (NOT REAL) · ${confPct}% · ${obj.distanceMeters}m`;
-          }
           if (obj.authenticity === 'verified_real') {
             return `REAL PERSON ✓ · ${confPct}% · ${obj.distanceMeters}m`;
           }
@@ -628,7 +677,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         };
         const name =
           obj.className === 'real_object'
-            ? (obj.rawCocoClass ?? obj.label).toUpperCase().slice(0, 14)
+            ? (obj.rawObjectLabel ?? obj.label).toUpperCase().slice(0, 14)
             : shortClass[obj.className] ?? obj.className.toUpperCase();
         const uncSuffix =
           typeof obj.distanceUncertaintyMeters === 'number'
@@ -751,9 +800,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     []
   );
 
-  // Real-Time Inference Loop for Live Camera (TF.js + OpenCV ROI OR FastAPI YOLOv8 WS)
+  // Real-Time Deterministic CV Loop for Live Camera (Browser Optical CV or FastAPI OpenCV WS)
   useEffect(() => {
-    if (!cameraActive || prototypeTestActive) return;
+    if (!cameraActive) return;
 
     let active = true;
     let timer = 0;
@@ -765,7 +814,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     }
 
     const ws = wsRef.current;
-    if (ws && modelStatus === 'fastapi') {
+    if (ws && cvEngineStatus === 'fastapi') {
       ws.onmessage = (evt) => {
         if (!active) return;
         try {
@@ -792,8 +841,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           const rawItems: DetectedPerceptionObject[] = payload.objects
             ? payload.objects
                 .map((item, idx): DetectedPerceptionObject | null => {
-                  const mapped =
-                    item.label === 'pothole' ? 'pothole' : mapCocoClass(item.label) ?? 'real_object';
+                  const mapped = normalizeBackendLabel(item.label);
                   const [nx, ny, nw, nh] = item.bbox;
                   const cx = nx + nw * 0.5;
                   const closingKmh = item.relativeSpeedKmh ?? 0;
@@ -802,7 +850,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                     trackId: item.trackId,
                     className: mapped,
                     label: formatRealObjectLabel(item.label),
-                    rawCocoClass: item.label,
+                    rawObjectLabel: item.label,
                     confidence: item.confidence,
                     bboxNorm: [nx, ny, nw, nh],
                     laneIndex: estimateLaneIndex(cx),
@@ -823,7 +871,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                         ? 'caution'
                         : 'nominal',
                     cameraSlot: activeSlot,
-                    source: 'live_ai',
+                    source: 'live_cv',
                     trackedFrames: item.trackedFrames ?? 1,
                     calibrationStatus: item.calibrationStatus,
                     distanceMethod: item.distanceMethod,
@@ -842,11 +890,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 wrongSide: Boolean(d.wrongSide),
                 aggressiveWeave: Boolean(d.aggressiveWeave),
                 riskLevel: d.riskLevel ?? (d.distanceMeters < 10 ? 'critical' : 'nominal'),
-                source: 'live_ai',
+                source: 'live_cv',
               };
               if (baseObj.className === 'pedestrian') {
                 const verdict = evaluatePersonAuthenticity({
-                  source: 'live_ai',
+                  source: 'live_cv',
                   confidence: baseObj.confidence,
                   bboxNorm: baseObj.bboxNorm,
                   trackedFrames: baseObj.trackedFrames ?? 3,
@@ -862,8 +910,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             });
           setLiveObjects(enriched);
           setLastDetectionAt(Date.now());
-          drawDetectionsOverlay(enriched, false);
-          onUpdateRef.current(enriched, 'fastapi_yolo', {
+          drawDetectionsOverlay(enriched);
+          onUpdateRef.current(enriched, 'fastapi_cv', {
             laneDetected: Boolean(
               payload.laneDetected ?? (payload.laneLines && payload.laneLines.length >= 2)
             ),
@@ -904,146 +952,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               })
             );
 
-            const now = Date.now();
             const detected: DetectedPerceptionObject[] = [...road.hazards];
-
-            if (cocoModelRef.current) {
-              try {
-                const preds = await cocoModelRef.current.detect(work);
-                const confFloor = Math.max(0.32, minConfRef.current - 0.08);
-                preds.forEach((p, idx) => {
-                  const mapped = mapCocoClass(p.class);
-                  if (!mapped || p.score < confFloor) return;
-                  const [px, py, pw, ph] = p.bbox;
-                  const nx = px / work.width;
-                  const ny = py / work.height;
-                  const nw = pw / work.width;
-                  const nh = ph / work.height;
-                  const cx = nx + nw * 0.5;
-                  const cy = ny + nh * 0.5;
-                  const distRes = estimateCalibratedDistanceBrowser({
-                    bboxHeightNorm: nh,
-                    bottomYNorm: ny + nh,
-                    objectClass: mapped,
-                    intrinsics: calibrationPresetRef.current,
-                  });
-                  const dist = distRes.distanceMeters;
-
-                  const trackKey = `${mapped}-${Math.round(cx * 5)}`;
-                  const prev = prevBoxesRef.current.get(trackKey);
-                  let wrongSide = false;
-                  let aggressiveWeave = false;
-                  let relSpeedKmh = 0;
-                  let trackedFrames = 1;
-                  let motionAvg = 0;
-
-                  if (prev && now - prev.ts < 1800) {
-                    const dtSec = Math.max(0.1, (now - prev.ts) / 1000);
-                    const lateralRate = Math.abs(cx - prev.cx) / dtSec;
-                    const heightGrowthRate = (nh - prev.h) / dtSec;
-                    aggressiveWeave = lateralRate > 0.38 && dist < 24;
-                    wrongSide = heightGrowthRate > 0.22 && dist < 26 && mapped !== 'pedestrian';
-                    relSpeedKmh = Math.round(-heightGrowthRate * 95);
-                    trackedFrames = prev.frames + 1;
-                    const instantMotion = Math.min(
-                      1,
-                      Math.hypot(cx - prev.cx, cy - prev.cy) * 3.5 + Math.abs(nh - prev.h) * 2.5
-                    );
-                    motionAvg = Number((prev.motionAvg * 0.55 + instantMotion * 0.45).toFixed(3));
-                  }
-                  prevBoxesRef.current.set(trackKey, {
-                    cx,
-                    cy,
-                    h: nh,
-                    ts: now,
-                    frames: trackedFrames,
-                    motionAvg,
-                  });
-
-                  const ttcCalc = computeTtcWithUncertaintyBrowser({
-                    distanceMeters: dist,
-                    distanceUncertaintyMeters: distRes.uncertaintyMeters,
-                    closingSpeedKmh: -relSpeedKmh,
-                    velocityUncertaintyMps: trackedFrames >= 3 ? 0.9 : 2.0,
-                  });
-
-                  const textureVariance =
-                    mapped === 'pedestrian'
-                      ? computeRoiTextureVariance({
-                          rgba: imgData.data,
-                          width: work.width,
-                          height: work.height,
-                          bboxNorm: [nx, ny, nw, nh],
-                        })
-                      : undefined;
-
-                  const personVerdict =
-                    mapped === 'pedestrian'
-                      ? evaluatePersonAuthenticity({
-                          source: 'live_ai',
-                          confidence: p.score,
-                          bboxNorm: [nx, ny, nw, nh],
-                          trackedFrames,
-                          motionScore: motionAvg,
-                          textureVariance,
-                          minConfidence: minConfRef.current,
-                          strictLiveness: strictLivenessRef.current,
-                        })
-                      : null;
-
-                  if (mapped !== 'pedestrian' && p.score < minConfRef.current) return;
-
-                  const prettyLabel =
-                    mapped === 'real_object'
-                      ? formatRealObjectLabel(p.class)
-                      : mapped === 'stop_sign'
-                      ? 'Stop Sign'
-                      : wrongSide
-                      ? `Oncoming ${mapped}`
-                      : formatRealObjectLabel(mapped.replace('_', ' '));
-
-                  detected.push({
-                    id: `tf-${idx}-${mapped}`,
-                    trackId: trackKey,
-                    className: mapped,
-                    label: prettyLabel,
-                    rawCocoClass: p.class,
-                    confidence: Number(p.score.toFixed(2)),
-                    bboxNorm: [nx, ny, nw, nh],
-                    laneIndex: estimateLaneIndex(cx),
-                    distanceMeters: dist,
-                    distanceUncertaintyMeters: distRes.uncertaintyMeters,
-                    calibrationStatus: distRes.calibrationStatus,
-                    distanceMethod: distRes.method,
-                    relativeSpeedKmh: relSpeedKmh,
-                    ttcSeconds: ttcCalc.ttcSeconds,
-                    ttcUncertaintySeconds: ttcCalc.ttcUncertaintySeconds,
-                    wrongSide,
-                    aggressiveWeave,
-                    riskLevel:
-                      wrongSide || aggressiveWeave || (mapped !== 'real_object' && dist < 9)
-                        ? 'critical'
-                        : dist < 16
-                        ? 'caution'
-                        : 'nominal',
-                    cameraSlot: activeSlot,
-                    source: 'live_ai',
-                    trackedFrames,
-                    motionScore: motionAvg,
-                    textureVariance,
-                    authenticity: personVerdict?.status,
-                    authenticityReason: personVerdict?.reason,
-                  });
-                });
-              } catch {
-                // ignore transient frame error
-              }
-            }
-
             setLiveObjects(detected);
             setLastDetectionAt(Date.now());
-            drawDetectionsOverlay(detected, false);
-            onUpdateRef.current(detected, 'browser_tfjs', {
+            drawDetectionsOverlay(detected);
+            onUpdateRef.current(detected, 'browser_cv', {
               laneDetected: road.laneDetected,
               leftOffset: road.leftLaneOffsetMeters,
               rightOffset: road.rightLaneOffsetMeters,
@@ -1063,43 +976,14 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [cameraActive, prototypeTestActive, activeSlot, modelStatus, drawDetectionsOverlay]);
+  }, [cameraActive, activeSlot, cvEngineStatus, drawDetectionsOverlay]);
 
-  // Optical Prototype Test Overlay Render (shared perception state is managed in App.tsx)
   useEffect(() => {
-    if (!prototypeTestActive) {
-      if (!cameraActive && overlayCanvasRef.current) {
-        const ctx = overlayCanvasRef.current.getContext('2d');
-        ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
-      }
-      return;
+    if (!cameraActive && overlayCanvasRef.current) {
+      const ctx = overlayCanvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
     }
-
-    const start = Date.now();
-    const runStep = () => {
-      const phase = (Date.now() - start) / 1000;
-      const proto = buildPrototypeTestScenario(phase).filter(
-        (o) =>
-          o.className === 'traffic_light' ||
-          o.className === 'speed_limit_sign' ||
-          o.confidence >= minConfRef.current
-      );
-      setLiveObjects(proto);
-      setLastDetectionAt(Date.now());
-      setVisibilityEstimate({
-        condition: 'haze_fog',
-        visibilityScorePct: 68,
-        label: 'Urban Haze · Simulated',
-        contrastScore: 0.44,
-        meanLuminance: 132,
-        disclaimer: 'Prototype image-contrast heuristic — not weather-sensor certified.',
-      });
-      drawDetectionsOverlay(proto, true);
-    };
-    runStep();
-    const timer = window.setInterval(runStep, 400);
-    return () => window.clearInterval(timer);
-  }, [prototypeTestActive, cameraActive, minConfidence, drawDetectionsOverlay]);
+  }, [cameraActive]);
 
   const blindSpotStatus = evaluateBlindSpotZones({
     objects: liveObjects,
@@ -1109,25 +993,15 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const detectedStopSign = liveObjects.find((o) => o.className === 'stop_sign') ?? null;
   const detectedSignal = liveObjects.find((o) => o.className === 'traffic_light') ?? null;
 
-  const activeSourceLabel = prototypeTestActive
-    ? 'SIMULATED PROTOTYPE TEST (NOT LIVE CAMERA)'
-    : cameraActive
-    ? modelStatus === 'fastapi'
-      ? 'PHYSICAL CAMERA · FASTAPI YOLOv8'
-      : modelStatus === 'loading'
-      ? 'PHYSICAL CAMERA · LOADING TF.JS AI'
-      : 'PHYSICAL CAMERA · TF.JS LIVE AI'
+  const activeSourceLabel = cameraActive
+    ? cvEngineStatus === 'fastapi'
+      ? 'PHYSICAL CAMERA · OPENCV BACKEND'
+      : 'PHYSICAL CAMERA · OPTICAL CV'
     : `PHYSICAL CAMERA · ${CAMERA_STATUS_LABELS[cameraStatus].toUpperCase()}`;
 
-  const compactSourceLabel = prototypeTestActive
-    ? 'Simulated Test'
-    : cameraActive
+  const compactSourceLabel = cameraActive
     ? `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${
-        modelStatus === 'fastapi'
-          ? 'YOLOv8'
-          : modelStatus === 'loading'
-          ? 'Loading AI'
-          : 'TF.js AI'
+        cvEngineStatus === 'fastapi' ? 'OpenCV CV' : 'Optical CV'
       }`
     : `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${CAMERA_STATUS_LABELS[cameraStatus]}`;
 
@@ -1154,12 +1028,12 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           autoPlay
           data-testid="physical-camera-video"
           className={`w-full h-full object-cover ${
-            cameraActive && !prototypeTestActive ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            cameraActive ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         />
 
-        {/* Refined Obsidian Optical Horizon Backdrop when Camera is Off or Prototype Test Active */}
-        {(!cameraActive || prototypeTestActive) && (
+        {/* Refined Obsidian Optical Horizon Backdrop when Camera is Off */}
+        {!cameraActive && (
           <div
             aria-hidden="true"
             className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_42%,rgba(30,41,59,0.28)_0%,rgba(6,8,12,0.96)_68%,#06080C_100%)]"
@@ -1187,13 +1061,13 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         />
 
         {/* Subtle Top/Bottom Vignette for Legible Floating Glass Controls */}
-        {cameraActive && !prototypeTestActive && (
+        {cameraActive && (
           <div
             aria-hidden="true"
             className="absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/55 to-transparent pointer-events-none"
           />
         )}
-        {cameraActive && !prototypeTestActive && !compact && (
+        {cameraActive && !compact && (
           <div
             aria-hidden="true"
             className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/65 to-transparent pointer-events-none"
@@ -1207,7 +1081,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           }`}
         >
           <div className="cockpit-glass rounded-full px-3 py-1.5 flex items-center gap-2 max-w-full">
-            {cameraActive && !prototypeTestActive ? (
+            {cameraActive ? (
               <span
                 className="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold tracking-wide text-emerald-400 shrink-0"
                 data-testid="camera-live-indicator"
@@ -1218,9 +1092,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             ) : (
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  prototypeTestActive
-                    ? 'bg-amber-400'
-                    : cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error'
+                  cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error'
                     ? 'bg-rose-400'
                     : 'bg-zinc-500'
                 }`}
@@ -1230,9 +1102,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
             <span
               className={`text-[11px] font-medium truncate ${
-                prototypeTestActive
-                  ? 'text-amber-300'
-                  : cameraActive
+                cameraActive
                   ? 'text-zinc-100'
                   : cameraStatus === 'denied' || cameraStatus === 'unavailable' || cameraStatus === 'error'
                   ? 'text-rose-300'
@@ -1251,6 +1121,15 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             )}
           </div>
 
+          {!compact && !pythonBackendConnected && (
+            <span
+              className="hidden md:inline-flex items-center px-2.5 py-1 rounded-full bg-amber-950/80 border border-amber-500/40 text-[10.5px] font-medium text-amber-200 whitespace-nowrap"
+              data-testid="python-backend-status-badge"
+            >
+              Optical CV Perception Backend Not Connected
+            </span>
+          )}
+
           {compact && (
             <button
               type="button"
@@ -1268,18 +1147,14 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           )}
         </div>
 
-        {/* Top-Right Floating Provenance Stamp & Live AI Detections (when Live or Sim Active) */}
-        {(cameraActive || prototypeTestActive) && !compact && (
+        {/* Top-Right Floating Provenance Stamp & Live AI Detections (strictly when real hardware stream is Live) */}
+        {cameraActive && !compact && (
           <div className="absolute top-3.5 right-4 z-20 flex flex-col items-end gap-1.5 pointer-events-none max-w-[55%]">
             <div
-              className={`cockpit-glass rounded-full px-3 py-1 text-[10px] font-mono tabular-nums font-medium tracking-wide ${
-                prototypeTestActive ? 'text-amber-300 border-amber-500/40' : 'text-zinc-200'
-              }`}
+              className="cockpit-glass rounded-full px-3 py-1 text-[10px] font-mono tabular-nums font-medium tracking-wide text-zinc-200"
               data-testid="camera-feed-stamp"
             >
-              {prototypeTestActive
-                ? 'SIMULATED TEST DATA · NOT LIVE CAMERA'
-                : `${facingMode === 'environment' ? 'REAR' : 'FRONT'} CAM · ${formatSensorClock(lastDetectionAt)}`}
+              {`${facingMode === 'environment' ? 'REAR' : 'FRONT'} CAM · ${formatSensorClock(lastDetectionAt)}`}
             </div>
 
             {!embedded && (
@@ -1306,7 +1181,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         )}
 
         {/* Minimal Flagship Standby / Permission / Error Overlay */}
-        {!cameraActive && !prototypeTestActive && (
+        {!cameraActive && (
           <div
             className="absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 text-center"
             data-testid="camera-standby-overlay"
@@ -1340,12 +1215,21 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                   'Stream your physical device camera with real-time on-device vehicle, pedestrian, and lane perception.'}
               </p>
 
+              {!pythonBackendConnected && (
+                <div
+                  className="mt-3 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/35 text-[11px] font-medium text-amber-200"
+                  data-testid="camera-standby-backend-status"
+                >
+                  Optical CV Perception Backend Not Connected · Browser Optical CV Ready
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => void startCamera()}
                 disabled={cameraStatus === 'requesting'}
                 data-testid="camera-primary-start-btn"
-                className="mt-6 px-7 py-2.5 text-sm font-semibold bg-white hover:bg-zinc-200 text-black rounded-full transition-colors cursor-pointer inline-flex items-center gap-2 shadow-xl disabled:opacity-60"
+                className="mt-5 px-7 py-2.5 text-sm font-semibold bg-white hover:bg-zinc-200 text-black rounded-full transition-colors cursor-pointer inline-flex items-center gap-2 shadow-xl disabled:opacity-60"
               >
                 <Camera className="w-4 h-4" aria-hidden="true" />
                 <span>
@@ -1369,33 +1253,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                       {facingMode === 'environment' ? 'Using Rear Lens' : 'Using Front Lens'}
                     </span>
                   </button>
-                  <span className="text-zinc-700" aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={onTogglePrototypeTest}
-                    data-testid="prototype-test-toggle"
-                    className="hover:text-amber-300 transition-colors cursor-pointer inline-flex items-center gap-1.5"
-                  >
-                    <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Sensor Simulation</span>
-                  </button>
                 </div>
               )}
             </div>
-          </div>
-        )}
-
-        {/* Active Prototype Test Notice (Floating Pill Above Dock) */}
-        {prototypeTestActive && !compact && (
-          <div className="absolute bottom-[74px] left-1/2 -translate-x-1/2 z-20 cockpit-glass border-amber-500/40 rounded-full px-4 py-1.5 flex items-center gap-3 text-[11px] text-amber-200 max-w-[92%]">
-            <span className="truncate">Simulated sensor overlay — synthetic objects only</span>
-            <button
-              type="button"
-              onClick={onTogglePrototypeTest}
-              className="font-semibold text-white hover:text-amber-200 underline shrink-0 cursor-pointer"
-            >
-              Exit
-            </button>
           </div>
         )}
 
@@ -1412,11 +1272,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 </span>
                 <span className="text-[11px] font-mono tabular-nums text-zinc-400">
                   · {liveObjects.length} detected ·{' '}
-                  {modelStatus === 'fastapi'
-                    ? 'YOLOv8'
-                    : modelStatus === 'loading'
-                    ? 'Loading TF.js'
-                    : 'TF.js COCO-SSD'}
+                  {cvEngineStatus === 'fastapi'
+                    ? 'OpenCV Backend'
+                    : 'Deterministic Optical CV'}
                 </span>
               </div>
               <button
@@ -1557,7 +1415,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               </div>
             </div>
 
-            {/* Quiet Safety Footnote + Sim Toggle */}
+            {/* Quiet Safety Footnote */}
             <div
               className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-white/[0.08] text-[11px] text-zinc-500"
               data-testid="camera-safety-disclaimer"
@@ -1566,13 +1424,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 Awareness prototype only — monocular distance and road-sign estimates are unvalidated.{' '}
                 {backendConnectionNote.replace(/\.+$/, '')}.
               </span>
-              <button
-                type="button"
-                onClick={onTogglePrototypeTest}
-                className="text-amber-300 hover:text-amber-200 font-medium cursor-pointer shrink-0"
-              >
-                {prototypeTestActive ? 'Stop Simulation' : 'Test Overlay'}
-              </button>
             </div>
           </div>
         )}
@@ -1589,8 +1440,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60 ${
                 cameraActive
                   ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30'
-                  : prototypeTestActive
-                  ? 'bg-white hover:bg-zinc-200 text-black'
                   : 'bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100 border border-white/[0.1]'
               }`}
             >

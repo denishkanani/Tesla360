@@ -2,21 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeRoadSurfacePixels,
-  buildPrototypeTestScenario,
   estimateDistanceMeters,
   estimateLaneIndex,
   evaluateLaneChangeAssist,
   evaluatePerceptionSafety,
-  mapCocoClass,
 } from './perceptionEngine';
 import { DetectedPerceptionObject } from '../types/trip';
 
-test('mapCocoClass and distance/lane estimation map Indian road actors accurately', () => {
-  assert.equal(mapCocoClass('cow'), 'animal');
-  assert.equal(mapCocoClass('person'), 'pedestrian');
-  assert.equal(mapCocoClass('motorcycle'), 'motorcycle');
-  assert.equal(mapCocoClass('unknown_item'), null);
-
+test('distance and lane estimation map Indian road actors accurately', () => {
   assert.equal(estimateLaneIndex(0.2), -1);
   assert.equal(estimateLaneIndex(0.5), 0);
   assert.equal(estimateLaneIndex(0.8), 1);
@@ -78,7 +71,7 @@ test('evaluatePerceptionSafety triggers collision, wrong-side, road-rage, and we
       aggressiveWeave: false,
       riskLevel: 'critical',
       cameraSlot: 'front',
-      source: 'live_ai',
+      source: 'live_cv',
     },
     {
       id: 'o2',
@@ -94,7 +87,7 @@ test('evaluatePerceptionSafety triggers collision, wrong-side, road-rage, and we
       aggressiveWeave: true,
       riskLevel: 'critical',
       cameraSlot: 'front',
-      source: 'live_ai',
+      source: 'live_cv',
     },
   ];
 
@@ -129,7 +122,7 @@ test('evaluateLaneChangeAssist checks 360 blind spots before advising lane shift
     aggressiveWeave: false,
     riskLevel: 'caution',
     cameraSlot: 'front',
-    source: 'live_ai',
+    source: 'live_cv',
   };
 
   const blocked = evaluateLaneChangeAssist({
@@ -153,20 +146,47 @@ test('evaluateLaneChangeAssist checks 360 blind spots before advising lane shift
   assert.equal(clearRight.effectiveShiftLane, 1);
 });
 
-test('buildPrototypeTestScenario strictly tags outputs as prototype_test and animates crossing pedestrians when signal is off', () => {
-  const protoA = buildPrototypeTestScenario(1.5, 'off');
-  const protoB = buildPrototypeTestScenario(3.5, 'off');
-  assert.ok(protoA.length >= 6);
-  assert.ok(protoA.every((o) => o.source === 'prototype_test'));
-
-  const pedA = protoA.find((o) => o.id === 'proto-ped-cross-1');
-  const pedB = protoB.find((o) => o.id === 'proto-ped-cross-1');
-  assert.ok(pedA && pedB, 'Expected crossing pedestrian in scenario');
-  assert.equal(pedA.crossingRoad, true);
-  assert.notEqual(pedA.lateralMeters, pedB.lateralMeters, 'Crossing pedestrian must move laterally across road');
+test('evaluatePerceptionSafety triggers priority alerts for crossing pedestrian when traffic signal is off', () => {
+  const signalAndPed: DetectedPerceptionObject[] = [
+    {
+      id: 'sig-off-1',
+      className: 'traffic_light',
+      label: 'Signal Off',
+      signalState: 'off',
+      confidence: 0.86,
+      bboxNorm: [0.46, 0.14, 0.06, 0.14],
+      laneIndex: 0,
+      distanceMeters: 28,
+      relativeSpeedKmh: 0,
+      ttcSeconds: null,
+      wrongSide: false,
+      aggressiveWeave: false,
+      riskLevel: 'caution',
+      cameraSlot: 'front',
+      source: 'live_cv',
+    },
+    {
+      id: 'ped-cross-1',
+      className: 'pedestrian',
+      label: 'Pedestrian Crossing',
+      confidence: 0.9,
+      bboxNorm: [0.44, 0.42, 0.08, 0.24],
+      laneIndex: 0,
+      lateralMeters: 0.6,
+      crossingRoad: true,
+      distanceMeters: 16,
+      relativeSpeedKmh: -25,
+      ttcSeconds: 2.3,
+      wrongSide: false,
+      aggressiveWeave: false,
+      riskLevel: 'critical',
+      cameraSlot: 'front',
+      source: 'live_cv',
+    },
+  ];
 
   const safety = evaluatePerceptionSafety({
-    objects: protoA,
+    objects: signalAndPed,
     egoSpeedKmh: 38,
     weather: 'clear',
     laneDetected: true,
@@ -183,26 +203,12 @@ test('buildPrototypeTestScenario strictly tags outputs as prototype_test and ani
   );
 });
 
-test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish real moving people, static photos, and simulated test actors', async () => {
+test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish real moving people, static figures, and low-confidence artifacts', async () => {
   const { evaluatePersonAuthenticity, summarizeRealityVerification } = await import('./perceptionEngine');
 
-  // 1. Simulated test actor is NEVER reported as real
-  const simVerdict = evaluatePersonAuthenticity({
-    source: 'prototype_test',
-    confidence: 0.96,
-    bboxNorm: [0.4, 0.4, 0.08, 0.24],
-    trackedFrames: 10,
-    motionScore: 0.4,
-    textureVariance: 0.5,
-    minConfidence: 0.45,
-    strictLiveness: true,
-  });
-  assert.equal(simVerdict.status, 'simulated_not_real');
-  assert.equal(simVerdict.isReal, false);
-
-  // 2. Real live camera moving person tracked across multiple frames -> verified_real
+  // 1. Real live camera moving person tracked across multiple frames -> verified_real
   const realVerdict = evaluatePersonAuthenticity({
-    source: 'live_ai',
+    source: 'live_cv',
     confidence: 0.88,
     bboxNorm: [0.42, 0.35, 0.12, 0.32],
     trackedFrames: 5,
@@ -214,9 +220,9 @@ test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish re
   assert.equal(realVerdict.status, 'verified_real');
   assert.equal(realVerdict.isReal, true);
 
-  // 3. Live camera motionless figure -> uncertain_static (photo/poster/mannequin check)
+  // 2. Live camera motionless figure -> uncertain_static (photo/poster/mannequin check)
   const staticVerdict = evaluatePersonAuthenticity({
-    source: 'live_ai',
+    source: 'live_cv',
     confidence: 0.84,
     bboxNorm: [0.42, 0.35, 0.12, 0.32],
     trackedFrames: 5,
@@ -228,9 +234,9 @@ test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish re
   assert.equal(staticVerdict.status, 'uncertain_static');
   assert.equal(staticVerdict.isReal, false);
 
-  // 4. Below user-adjustable confidence threshold -> false_positive
+  // 3. Below user-adjustable confidence threshold -> false_positive
   const lowConf = evaluatePersonAuthenticity({
-    source: 'live_ai',
+    source: 'live_cv',
     confidence: 0.48,
     bboxNorm: [0.42, 0.35, 0.12, 0.32],
     trackedFrames: 5,
@@ -242,17 +248,48 @@ test('evaluatePersonAuthenticity and summarizeRealityVerification distinguish re
   assert.equal(lowConf.status, 'false_positive');
   assert.equal(lowConf.isReal, false);
 
-  // 5. Summary cleanly flags simulated prototype feed as NOT REAL
-  const protoObjs = buildPrototypeTestScenario(2.0, 'off');
-  const summary = summarizeRealityVerification({
-    visionSource: 'prototype_test',
-    objects: protoObjs,
+  // 4. Standby summary cleanly reports no live camera feed
+  const standbySummary = summarizeRealityVerification({
+    visionSource: 'standby',
+    objects: [],
     minConfidence: 0.45,
     strictLiveness: true,
   });
-  assert.equal(summary.feedIsReal, false);
-  assert.equal(summary.realPeopleCount, 0);
-  assert.equal(summary.simulatedPeopleCount, 2);
+  assert.equal(standbySummary.feedStatus, 'standby_no_feed');
+  assert.equal(standbySummary.feedIsReal, false);
+  assert.equal(standbySummary.realPeopleCount, 0);
+
+  // 5. Browser CV summary verifies real live feed and moving pedestrian
+  const liveObjs: DetectedPerceptionObject[] = [
+    {
+      id: 'live-ped-1',
+      className: 'pedestrian',
+      label: 'Pedestrian',
+      confidence: 0.89,
+      bboxNorm: [0.4, 0.35, 0.12, 0.32],
+      laneIndex: 0,
+      distanceMeters: 14,
+      relativeSpeedKmh: -10,
+      ttcSeconds: 4.5,
+      wrongSide: false,
+      aggressiveWeave: false,
+      riskLevel: 'caution',
+      cameraSlot: 'front',
+      source: 'live_cv',
+      trackedFrames: 6,
+      motionScore: 0.11,
+      textureVariance: 0.34,
+    },
+  ];
+  const liveSummary = summarizeRealityVerification({
+    visionSource: 'browser_cv',
+    objects: liveObjs,
+    minConfidence: 0.45,
+    strictLiveness: true,
+  });
+  assert.equal(liveSummary.feedStatus, 'real_live_camera');
+  assert.equal(liveSummary.feedIsReal, true);
+  assert.equal(liveSummary.realPeopleCount, 1);
 });
 
 test('estimateCalibratedDistanceBrowser and computeTtcWithUncertaintyBrowser propagate calibration uncertainty', async () => {
@@ -341,18 +378,32 @@ test('estimateCameraVisibility distinguishes dense fog/rain veil, low light, and
   assert.ok(clearRes.visibilityScorePct >= 75);
 });
 
-test('evaluateBlindSpotZones respects configurable range and prototype scenario exposes speed limit sign', async () => {
+test('evaluateBlindSpotZones respects configurable alert range for adjacent lane actors', async () => {
   const { evaluateBlindSpotZones } = await import('./perceptionEngine');
-  const proto = buildPrototypeTestScenario(2.0, 'red');
-  const speedSign = proto.find((o) => o.className === 'speed_limit_sign');
-  assert.ok(speedSign, 'Expected prototype speed_limit_sign object');
-  assert.equal(speedSign.speedLimitKmh, 60);
+  const objects: DetectedPerceptionObject[] = [
+    {
+      id: 'left-moto-1',
+      className: 'motorcycle',
+      label: 'Motorcycle',
+      confidence: 0.9,
+      bboxNorm: [0.16, 0.44, 0.09, 0.18],
+      laneIndex: -1,
+      distanceMeters: 12.5,
+      relativeSpeedKmh: 2,
+      ttcSeconds: null,
+      wrongSide: false,
+      aggressiveWeave: false,
+      riskLevel: 'caution',
+      cameraSlot: 'front',
+      source: 'live_cv',
+    },
+  ];
 
-  const tightZone = evaluateBlindSpotZones({ objects: proto, alertRangeMeters: 8 });
-  const wideZone = evaluateBlindSpotZones({ objects: proto, alertRangeMeters: 16 });
+  const tightZone = evaluateBlindSpotZones({ objects, alertRangeMeters: 8 });
+  const wideZone = evaluateBlindSpotZones({ objects, alertRangeMeters: 16 });
   assert.equal(tightZone.alertRangeMeters, 8);
   assert.equal(wideZone.alertRangeMeters, 16);
-  // Motorcycle in left lane at ~12.5m is outside 8m zone but inside 16m zone
+  // Motorcycle in left lane at 12.5m is outside 8m zone but inside 16m zone
   assert.equal(tightZone.leftBlocked, false);
   assert.equal(wideZone.leftBlocked, true);
   assert.equal(wideZone.leftNearestLabel, 'Motorcycle');

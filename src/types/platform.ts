@@ -200,7 +200,7 @@ export interface AnalyticsSnapshot {
     totalFavorites: number;
     totalComparisons: number;
     totalUsers: number;
-    totalAiQuestions: number;
+    totalAdvisorQueries: number;
   };
   vehicleInterest: Array<{
     id: string;

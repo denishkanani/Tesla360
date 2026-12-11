@@ -1,15 +1,11 @@
-# Tesla360 · FastAPI Perception & SQLite Persistence Backend
+# Tesla360 · FastAPI Classical Computer Vision Perception Backend
 
-Optional local Python backend that accelerates camera perception with **Ultralytics YOLOv8 + OpenCV** and persists trip summaries, dashcam incident snapshots, and telemetry in a local **SQLite** database.
+Optional local Python backend that processes dashcam video frames using **deterministic classical OpenCV algorithms** (Inverse Perspective Mapping lane detection, shadow-rejected pothole verification, calibrated pinhole + ground-plane fusion, and multi-frame IoU + alpha-beta tracking). Zero machine-learning or neural-network dependencies are required.
 
 ## Features
-- **WebSocket Perception (`WS /ws/perception`)**: Accepts base64 JPEG frames (`<= 1.5 MB`, paced up to `15 fps`) and returns detected vehicles, pedestrians, animals, traffic lights, stop signs, everyday real-world objects (`chair`, `laptop`, `bottle`, `backpack`, etc.), and OpenCV road potholes/lane lines.
-- **SQLite Persistence**: Automatically initializes `trips`, `incidents`, and `telemetry_events` tables in WAL mode using strictly parameterized SQL queries.
-- **Security Hardening**:
-  - Explicit CORS allowlist via `TESLA360_ALLOWED_ORIGINS` (defaults to `http://localhost:3000,http://127.0.0.1:3000`).
-  - Optional `X-API-Key` authentication via `TESLA360_API_KEY` (verified with constant-time `hmac.compare_digest`).
-  - Sliding-window per-client REST rate limiting (`120 req/min`).
-  - Security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options`).
+- **WebSocket Perception (`WS /ws/perception`)**: Accepts base64 JPEG frames and returns detected road hazards, fitted lane lines, lane deviation percentage, calibrated distance bounds, relative velocity, and TTC uncertainty.
+- **Camera Calibration (`GET /api/calibration`, `POST /api/calibration`, `POST /api/calibration/evaluate`)**: Inspects or updates camera intrinsics/mounting geometry and evaluates distance RMSE against ground-truth samples.
+- **Health Check (`GET /api/health`)**: Reports OpenCV pipeline readiness, calibration state, and `RoadScenePipeline` mode (`classical_ipm_poly`, `classical_shadow_rejected`).
 
 ## Installation & Running
 
@@ -25,19 +21,18 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/health` | Service health, YOLOv8 model status, and SQLite readiness |
-| `GET` | `/api/trips` | List saved trips (latest first) |
-| `POST` | `/api/trips` | Save validated trip summary (`TripCreate`) |
-| `GET` | `/api/incidents` | List saved dashcam incident snapshots |
-| `POST` | `/api/incidents` | Persist a dashcam incident record (`IncidentCreate`) |
-| `DELETE` | `/api/incidents/{id}` | Remove an incident record by ID |
-| `POST` | `/api/telemetry` | Record GPS speed & object count telemetry point |
-| `WS` | `/ws/perception` | Real-time video frame perception stream |
+| `GET` | `/api/health` | Service health, OpenCV `RoadScenePipeline` readiness, and calibration status |
+| `GET` | `/api/calibration` | Active pinhole camera intrinsics & mounting geometry |
+| `POST` | `/api/calibration` | Update camera calibration parameters (`CalibrationUpdateRequest`) |
+| `POST` | `/api/calibration/evaluate` | Evaluate calibrated distance RMSE on ground-truth samples |
+| `WS` | `/ws/perception` | Real-time classical OpenCV lane & hazard perception stream |
 
 ## Environment Variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TESLA360_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed browser origins |
-| `TESLA360_API_KEY` | *(empty — local dev open)* | Optional shared key required via `X-API-Key` header |
-| `TESLA360_DB_PATH` | `./tesla360.db` | Local SQLite database file path |
+| `TESLA360_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+| `TESLA360_CAM_FX` | `920.0` | Horizontal focal length (px) |
+| `TESLA360_CAM_FY` | `920.0` | Vertical focal length (px) |
+| `TESLA360_CAM_HEIGHT_M` | `1.32` | Camera mount height above road plane (m) |
+| `TESLA360_CAM_PITCH_DEG` | `4.0` | Downward camera pitch angle (degrees) |

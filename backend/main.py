@@ -1,10 +1,9 @@
-"""Tesla360 Consolidated Computer Vision Perception Backend (FastAPI).
+"""Tesla360 Consolidated Classical Computer Vision Perception Backend (FastAPI).
 
 Single unified Python perception service combining:
-- YOLOv8 object detection (vehicles, pedestrians, cyclists, signs)
+- Classical OpenCV IPM lane & shadow-rejected pothole perception pipeline (RoadScenePipeline)
 - Pinhole intrinsic calibration + ground-plane ray fusion with propagated distance uncertainty
 - Multi-frame IoU + alpha-beta tracker estimating relative velocity and TTC uncertainty
-- Model-first road-scene lane & shadow-rejected pothole perception pipeline
 
 SAFETY NOTICE:
 Research and driver-awareness prototype only. Distance, TTC, lane, and hazard
@@ -35,19 +34,12 @@ from perception.calibration import (
 from perception.road_scene import RoadScenePipeline
 from perception.tracker import MultiObjectTracker, RawDetection
 
-try:
-    from ultralytics import YOLO
-
-    YOLO_AVAILABLE = True
-except Exception:
-    YOLO_AVAILABLE = False
-
 app = FastAPI(
-    title="Tesla360 Consolidated Perception API",
+    title="Tesla360 Consolidated Classical Perception API",
     version="2.0.0",
     description=(
         "Unified FastAPI perception service with pinhole camera calibration, multi-frame "
-        "object tracking, TTC uncertainty propagation, and model-first road-scene lane/hazard pipelines."
+        "object tracking, TTC uncertainty propagation, and classical OpenCV road-scene lane/hazard pipelines."
     ),
 )
 
@@ -66,14 +58,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-model = None
-if YOLO_AVAILABLE:
-    try:
-        weights_path = os.getenv("TESLA360_YOLO_WEIGHTS", "yolov8n.pt")
-        model = YOLO(weights_path)
-    except Exception:
-        model = None
-
 # Active runtime camera calibration (configurable via POST /api/calibration)
 active_intrinsics = CameraIntrinsics(
     fx=float(os.getenv("TESLA360_CAM_FX", "920.0")),
@@ -89,30 +73,6 @@ active_intrinsics = CameraIntrinsics(
 )
 
 road_scene_pipeline = RoadScenePipeline()
-
-# COCO class IDs relevant for road perception
-TARGET_CLASSES: Dict[int, str] = {
-    0: "person",
-    1: "bicycle",
-    2: "car",
-    3: "motorcycle",
-    5: "bus",
-    7: "truck",
-    9: "traffic light",
-    11: "stop sign",
-}
-
-CATEGORY_BY_LABEL: Dict[str, str] = {
-    "person": "pedestrian",
-    "bicycle": "cyclist",
-    "motorcycle": "two_wheeler",
-    "car": "vehicle",
-    "bus": "heavy_vehicle",
-    "truck": "heavy_vehicle",
-    "traffic light": "signal",
-    "stop sign": "sign",
-    "pothole": "road_hazard",
-}
 
 
 class CalibrationUpdateRequest(BaseModel):
@@ -151,10 +111,8 @@ def health_check() -> Dict[str, Any]:
         "status": "ok",
         "service": "tesla360-consolidated-perception",
         "version": "2.0.0",
-        "yoloLoaded": model is not None,
-        "engine": "YOLOv8 + Calibrated Pinhole/Ground Fusion + IoU Tracker + RoadScenePipeline"
-        if model is not None
-        else "OpenCV RoadScenePipeline (YOLOv8 weights not loaded)",
+        "cvLoaded": True,
+        "engine": "OpenCV Classical CV + Calibrated Pinhole/Ground Fusion + IoU Tracker + RoadScenePipeline",
         "calibration": {
             "calibrated": active_intrinsics.calibrated,
             "source": active_intrinsics.calibration_source,
@@ -255,47 +213,7 @@ async def perception_socket(websocket: WebSocket) -> None:
             h, w = frame.shape[:2]
             raw_detections: List[RawDetection] = []
 
-            # 1. YOLOv8 object detection + calibrated distance with propagated uncertainty
-            if model is not None:
-                results = model.predict(source=frame, imgsz=640, conf=0.35, verbose=False)
-                if results and results[0].boxes is not None:
-                    for box in results[0].boxes:
-                        cls_id = int(box.cls[0].item())
-                        if cls_id not in TARGET_CLASSES:
-                            continue
-                        label = TARGET_CLASSES[cls_id]
-                        conf = float(box.conf[0].item())
-                        x1, y1, x2, y2 = box.xyxy[0].tolist()
-                        bw = max(1.0, x2 - x1)
-                        bh = max(1.0, y2 - y1)
-
-                        dist_est = estimate_calibrated_distance(
-                            label=label,
-                            box_height_px=bh,
-                            box_bottom_y_px=y2,
-                            intrinsics=active_intrinsics,
-                            frame_width=w,
-                            frame_height=h,
-                        )
-                        raw_detections.append(
-                            RawDetection(
-                                label=label,
-                                category=CATEGORY_BY_LABEL.get(label, "object"),
-                                confidence=round(conf, 2),
-                                bbox=(
-                                    round(x1 / w, 4),
-                                    round(y1 / h, 4),
-                                    round(bw / w, 4),
-                                    round(bh / h, 4),
-                                ),
-                                distance_m=dist_est.distance_m,
-                                distance_uncertainty_m=dist_est.uncertainty_m,
-                                calibration_status=dist_est.calibration_status,
-                                distance_method=dist_est.method,
-                            )
-                        )
-
-            # 2. Dedicated road-scene lane & shadow-rejected pothole perception
+            # 1. Classical OpenCV road-scene lane & shadow-rejected pothole perception
             road_scene = session_road_pipeline.analyze_frame(frame)
             for hazard in road_scene.hazards:
                 hx, hy, hw, hh = hazard.bbox
@@ -320,7 +238,7 @@ async def perception_socket(websocket: WebSocket) -> None:
                     )
                 )
 
-            # 3. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
+            # 2. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
             tracked = tracker.update(raw_detections, timestamp_s=now_s)
             serialized_objects = [
                 {

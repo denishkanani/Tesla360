@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { LatLngLiteral, LiveRoadContext } from '../types/trip';
-import { extractGeocoderRoadContext } from '../utils/navigationEngine';
 import { haversineMeters } from '../utils/tripEngine';
 
 const INITIAL_UNAVAILABLE: LiveRoadContext = {
@@ -14,73 +12,61 @@ const INITIAL_UNAVAILABLE: LiveRoadContext = {
   updatedAt: null,
 };
 
-const QUOTA_OR_BILLING_RE =
-  /quota|maps-no-account|over_query_limit|request_denied|billing|apinotactivated|not authorized|resource_exhausted|429/i;
-
 /**
- * Reverse-geocodes the active GPS or manual coordinate via genuine Google Maps Geocoding API.
- * Skips redundant calls when route steps already provide genuine road names, throttles live GPS
- * calls (>= 180m move and >= 30s elapsed), and latches cleanly on quota/billing errors.
+ * Reverse-geocodes the active GPS or manual coordinate via OpenStreetMap Nominatim,
+ * respecting Nominatim rate limits (>= 1.5s interval, >= 180m movement, or >= 30s elapsed).
  */
 export function useReverseGeocode(
   position: LatLngLiteral | null,
-  online: boolean,
-  skipGeocode = false
+  online: boolean
 ): LiveRoadContext {
-  const geocodingLib = useMapsLibrary('geocoding');
   const [context, setContext] = useState<LiveRoadContext>(INITIAL_UNAVAILABLE);
-
-  const geocoderRef = useRef<google.maps.Geocoder | null>(null);
-  const lastQueryPosRef = useRef<LatLngLiteral | null>(null);
-  const lastQueryTsRef = useRef<number>(0);
-  const serviceBlockedRef = useRef<boolean>(false);
+  const lastQueriedRef = useRef<{ pos: LatLngLiteral; at: number } | null>(null);
+  const inFlightRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!position || !online) {
-      setContext(INITIAL_UNAVAILABLE);
-      lastQueryPosRef.current = null;
+      if (!position) setContext(INITIAL_UNAVAILABLE);
       return;
-    }
-
-    if (skipGeocode || serviceBlockedRef.current || !geocodingLib) return;
-    if (!geocoderRef.current) {
-      geocoderRef.current = new geocodingLib.Geocoder();
     }
 
     const now = Date.now();
-    const prevPos = lastQueryPosRef.current;
-    const distMoved = prevPos ? haversineMeters(prevPos, position) : Infinity;
-    const elapsedMs = now - lastQueryTsRef.current;
-
-    if (prevPos && (distMoved < 180 || elapsedMs < 30000)) {
-      return;
+    const last = lastQueriedRef.current;
+    if (last) {
+      const movedM = haversineMeters(last.pos, position);
+      const elapsedMs = now - last.at;
+      if (elapsedMs < 2000 || (movedM < 180 && elapsedMs < 30_000)) {
+        return;
+      }
     }
 
-    let cancelled = false;
-    lastQueryPosRef.current = position;
-    lastQueryTsRef.current = now;
+    lastQueriedRef.current = { pos: position, at: now };
+    inFlightRef.current?.abort();
+    const ctrl = new AbortController();
+    inFlightRef.current = ctrl;
 
-    geocoderRef.current
-      .geocode({ location: position })
-      .then(({ results }) => {
-        if (cancelled) return;
-        setContext(extractGeocoderRoadContext(results, Date.now()));
+    const url = `/api/osm/reverse?lat=${encodeURIComponent(
+      position.lat.toFixed(6)
+    )}&lng=${encodeURIComponent(position.lng.toFixed(6))}`;
+
+    fetch(url, { signal: ctrl.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Reverse geocode failed');
+        return (await res.json()) as { context?: LiveRoadContext };
       })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const msg = String(err instanceof Error ? err.message : err);
-        if (QUOTA_OR_BILLING_RE.test(msg)) {
-          serviceBlockedRef.current = true;
-        }
-        setContext((prev) =>
-          prev.source === 'google_geocoder' ? prev : INITIAL_UNAVAILABLE
-        );
+      .then((data) => {
+        if (ctrl.signal.aborted || !data.context) return;
+        setContext(data.context);
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        setContext((prev) => (prev.source === 'nominatim_osm' ? prev : INITIAL_UNAVAILABLE));
       });
 
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
-  }, [position?.lat, position?.lng, online, skipGeocode, geocodingLib]);
+  }, [position?.lat, position?.lng, online]);
 
   return context;
 }

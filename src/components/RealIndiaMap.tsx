@@ -1,41 +1,37 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AdvancedMarker,
-  InfoWindow,
-  Map as GoogleMap,
-  Pin,
-  useAdvancedMarkerRef,
+  MapContainer,
+  Marker,
+  Polyline,
+  Popup,
+  TileLayer,
   useMap,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
-import { Box, Compass, LocateFixed, Maximize2, Navigation, Radio, Zap } from 'lucide-react';
+  useMapEvents,
+} from 'react-leaflet';
+import L from 'leaflet';
+import { Compass, LocateFixed, Maximize2, Navigation, Route, Zap } from 'lucide-react';
 import type { EvChargingStation } from '../types/platform';
-import {
+import type {
   DrivingState,
   GpsReading,
   LatLngLiteral,
   NearbyMapBuilding,
   RealPlace,
-  RouteStepItem,
   RouteSummary,
   TrackedMapBuilding,
-  TrafficDensityLevel,
   TripWaypoint,
 } from '../types/trip';
-import {
-  extractRoadNameFromInstruction,
-  mapGoogleSpeedToTrafficLevel,
-} from '../utils/navigationEngine';
 import { haversineMeters } from '../utils/tripEngine';
 
 const INDIA_DEFAULT_CENTER: LatLngLiteral = { lat: 20.5937, lng: 78.9629 };
 
-function toLatLng(rawPt: unknown): LatLngLiteral {
-  const pt = rawPt as { lat: number | (() => number); lng: number | (() => number) };
-  return {
-    lat: typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat),
-    lng: typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng),
-  };
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function serializeLatLng(pt: LatLngLiteral | null | undefined): string {
@@ -43,455 +39,168 @@ function serializeLatLng(pt: LatLngLiteral | null | undefined): string {
   return `${pt.lat.toFixed(6)},${pt.lng.toFixed(6)}`;
 }
 
-function isQuotaError(err: unknown): boolean {
-  const msg = String(err instanceof Error ? err.message : err);
-  return (
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('OVER_QUERY_LIMIT') ||
-    msg.includes('429') ||
-    msg.includes('Quota')
-  );
-}
-
-interface RouteOverlayProps {
-  origin: LatLngLiteral | null;
-  waypoints: TripWaypoint[];
-  onRouteComputed: (summary: RouteSummary | null, errorMsg: string | null) => void;
-  fitNonce: number;
-}
-
-const RouteOverlay: React.FC<RouteOverlayProps> = ({
-  origin,
-  waypoints,
-  onRouteComputed,
-  fitNonce,
-}) => {
+const MapResizeObserver: React.FC = () => {
   const map = useMap();
-  const routesLib = useMapsLibrary('routes');
-
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const lastTargetKeyRef = useRef<string | null>(null);
-  const lastRouteOriginRef = useRef<LatLngLiteral | null>(null);
-  const lastRoutePathRef = useRef<LatLngLiteral[]>([]);
-  const lastViewportRef = useRef<google.maps.LatLngBounds | null>(null);
-  const onRouteComputedRef = useRef(onRouteComputed);
-
   useEffect(() => {
-    onRouteComputedRef.current = onRouteComputed;
+    const container = map.getContainer();
+    const target = container.parentElement ?? container;
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ pan: false });
+    });
+    ro.observe(target);
+    const t = window.setTimeout(() => map.invalidateSize({ pan: false }), 120);
+    return () => {
+      window.clearTimeout(t);
+      ro.disconnect();
+    };
+  }, [map]);
+  return null;
+};
+
+const MapClickHandler: React.FC<{ onClickPos?: (pos: LatLngLiteral) => void }> = ({ onClickPos }) => {
+  useMapEvents({
+    click(ev) {
+      if (onClickPos) {
+        onClickPos({ lat: ev.latlng.lat, lng: ev.latlng.lng });
+      }
+    },
   });
-
-  const pendingWaypoints = waypoints.filter((w) => !w.completed);
-  const destinationWaypoint =
-    pendingWaypoints.find((w) => w.kind === 'destination') ??
-    pendingWaypoints[pendingWaypoints.length - 1] ??
-    null;
-
-  const stopWaypoints = destinationWaypoint
-    ? pendingWaypoints.filter((w) => w.uid !== destinationWaypoint.uid)
-    : [];
-
-  const originKey = serializeLatLng(origin);
-  const destKey = serializeLatLng(destinationWaypoint?.location);
-  const stopsKey = stopWaypoints.map((s) => serializeLatLng(s.location)).join('|');
-  const targetKey = `${stopsKey}->${destKey}`;
-
-  useEffect(() => {
-    if (!origin || !destinationWaypoint) {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
-      lastTargetKeyRef.current = null;
-      lastRouteOriginRef.current = null;
-      lastRoutePathRef.current = [];
-      lastViewportRef.current = null;
-      onRouteComputedRef.current(null, null);
-      return;
-    }
-
-    if (!routesLib || !map) return;
-
-    const requestKey = `${originKey}->${targetKey}`;
-    const isNewTarget = lastTargetKeyRef.current !== targetKey;
-
-    if (!isNewTarget && lastRouteOriginRef.current) {
-      const movedFromCompute = haversineMeters(lastRouteOriginRef.current, origin);
-      let offRouteDist = 0;
-      if (lastRoutePathRef.current.length > 0) {
-        offRouteDist = lastRoutePathRef.current.reduce(
-          (minD, pt) => Math.min(minD, haversineMeters(origin, pt)),
-          Infinity
-        );
-      }
-      if (movedFromCompute < 250 && offRouteDist < 90) {
-        polylinesRef.current.forEach((p) => {
-          if (p.getMap() !== map) p.setMap(map);
-        });
-        return;
-      }
-    }
-
-    if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
-        if (p.getMap() !== map) p.setMap(map);
-      });
-      return;
-    }
-
-    let cancelled = false;
-    const prevTargetKey = lastTargetKeyRef.current;
-
-    const allowAlternates = stopWaypoints.length === 0;
-    const request: google.maps.routes.ComputeRoutesRequest = {
-      origin,
-      destination: destinationWaypoint.location,
-      ...(stopWaypoints.length > 0
-        ? {
-            intermediates: stopWaypoints.map((wp) => ({
-              location: wp.location,
-            })),
-          }
-        : {}),
-      travelMode: 'DRIVING',
-      routingPreference: 'TRAFFIC_AWARE',
-      extraComputations: ['TRAFFIC_ON_POLYLINE'],
-      computeAlternativeRoutes: allowAlternates,
-      fields: [
-        'path',
-        'distanceMeters',
-        'durationMillis',
-        'staticDurationMillis',
-        'description',
-        'speedPaths',
-        'viewport',
-        'legs',
-      ],
-    };
-
-    routesLib.Route.computeRoutes(request)
-      .then(({ routes }) => {
-        if (cancelled) return;
-        lastFetchedKeyRef.current = requestKey;
-        lastTargetKeyRef.current = targetKey;
-        lastRouteOriginRef.current = origin;
-
-        polylinesRef.current.forEach((p) => p.setMap(null));
-        polylinesRef.current = [];
-
-        if (!routes || routes.length === 0) {
-          lastRoutePathRef.current = [];
-          onRouteComputedRef.current(null, 'No driving route found between these locations.');
-          return;
-        }
-
-        const primaryRoute = routes[0];
-        const createdPolylines: google.maps.Polyline[] = [];
-
-        // Render alternate routes subtly underneath primary corridor
-        routes.slice(1).forEach((altRoute) => {
-          const altLines = altRoute.createPolylines();
-          altLines.forEach((polyline: google.maps.Polyline) => {
-            polyline.setOptions({
-              strokeColor: '#64748B',
-              strokeOpacity: 0.45,
-              strokeWeight: 4,
-              zIndex: 2,
-            });
-            polyline.setMap(map);
-            createdPolylines.push(polyline);
-          });
-        });
-
-        const primaryLines = primaryRoute.createPolylines();
-        primaryLines.forEach((polyline: google.maps.Polyline) => {
-          const currentStroke = polyline.get('strokeColor') as string | undefined;
-          polyline.setOptions({
-            strokeColor: currentStroke || '#3B82F6',
-            strokeOpacity: 0.94,
-            strokeWeight: 6,
-            zIndex: 5,
-          });
-          polyline.setMap(map);
-          createdPolylines.push(polyline);
-        });
-        polylinesRef.current = createdPolylines;
-
-        if (primaryRoute.viewport) {
-          lastViewportRef.current = primaryRoute.viewport;
-          if (prevTargetKey !== targetKey) {
-            map.fitBounds(primaryRoute.viewport, 64);
-          }
-        }
-
-        const extractedPath: LatLngLiteral[] = (primaryRoute.path ?? []).map(toLatLng);
-        lastRoutePathRef.current = extractedPath;
-        const speedSegments: Array<{ anchor: LatLngLiteral; level: TrafficDensityLevel }> = (
-          primaryRoute.speedPaths ?? []
-        )
-          .filter((sp) => sp.path && sp.path.length > 0)
-          .map((sp) => ({
-            anchor: toLatLng(sp.path[Math.floor(sp.path.length / 2)]),
-            level: mapGoogleSpeedToTrafficLevel(sp.speed),
-          }));
-
-        const routeOverallRatio =
-          primaryRoute.durationMillis &&
-          primaryRoute.staticDurationMillis &&
-          primaryRoute.staticDurationMillis > 0
-            ? primaryRoute.durationMillis / primaryRoute.staticDurationMillis
-            : 1.0;
-
-        const extractedLegs = (primaryRoute.legs ?? []).map((leg) => ({
-          distanceMeters: leg.distanceMeters ?? 0,
-          durationMillis: leg.durationMillis ?? 0,
-        }));
-
-        const extractedSteps: RouteStepItem[] = [];
-        (primaryRoute.legs ?? []).forEach((leg, legIdx) => {
-          (leg.steps ?? []).forEach((step, stepIdx) => {
-            const rawInstr = step.instructions ?? '';
-            const cleanInstr = rawInstr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-            const startLoc = step.startLocation ? toLatLng(step.startLocation) : null;
-            const endLoc = step.endLocation ? toLatLng(step.endLocation) : null;
-
-            let trafficLevel: TrafficDensityLevel =
-              routeOverallRatio >= 1.42 ? 'heavy' : routeOverallRatio >= 1.16 ? 'medium' : 'low';
-            if (startLoc && speedSegments.length > 0) {
-              let bestDist = Infinity;
-              for (const seg of speedSegments) {
-                const d = haversineMeters(startLoc, seg.anchor);
-                if (d < bestDist) {
-                  bestDist = d;
-                  trafficLevel = seg.level;
-                }
-              }
-            }
-
-            extractedSteps.push({
-              id: `leg-${legIdx}-step-${stepIdx}`,
-              instruction: cleanInstr || 'Continue along route',
-              roadName: extractRoadNameFromInstruction(cleanInstr),
-              maneuver: step.maneuver ?? null,
-              distanceMeters: step.distanceMeters ?? 0,
-              staticDurationMillis: step.staticDurationMillis ?? null,
-              startLocation: startLoc,
-              endLocation: endLoc,
-              trafficLevel,
-            });
-          });
-        });
-
-        const alternates = routes.slice(1).map((alt, idx) => ({
-          index: idx + 1,
-          description: alt.description ?? `Alternate Route ${idx + 1}`,
-          distanceMeters: alt.distanceMeters ?? 0,
-          durationMillis: alt.durationMillis ?? 0,
-          staticDurationMillis: alt.staticDurationMillis ?? null,
-        }));
-
-        onRouteComputedRef.current(
-          {
-            distanceMeters: primaryRoute.distanceMeters ?? 0,
-            durationMillis: primaryRoute.durationMillis ?? 0,
-            staticDurationMillis: primaryRoute.staticDurationMillis ?? null,
-            description: primaryRoute.description ?? null,
-            alternates,
-            steps: extractedSteps,
-            path: extractedPath,
-            legs: extractedLegs,
-          },
-          null
-        );
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        lastFetchedKeyRef.current = requestKey;
-        if (isQuotaError(err)) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
-        onRouteComputedRef.current(
-          null,
-          err instanceof Error ? err.message : 'Unable to compute driving route.'
-        );
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [routesLib, map, originKey, destKey, stopsKey, targetKey]);
-
-  useEffect(() => {
-    if (fitNonce > 0 && map && lastViewportRef.current) {
-      map.fitBounds(lastViewportRef.current, 64);
-    }
-  }, [fitNonce, map]);
-
-  useEffect(() => {
-    return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-    };
-  }, []);
-
   return null;
 };
 
-interface TrafficLayerManagerProps {
-  enabled: boolean;
-}
-
-const TrafficLayerManager: React.FC<TrafficLayerManagerProps> = ({ enabled }) => {
-  const map = useMap();
-  const trafficLayerRef = useRef<google.maps.TrafficLayer | null>(null);
-
-  useEffect(() => {
-    if (!map || typeof google === 'undefined' || !google.maps?.TrafficLayer) return;
-
-    if (!trafficLayerRef.current) {
-      trafficLayerRef.current = new google.maps.TrafficLayer();
-    }
-
-    trafficLayerRef.current.setMap(enabled ? map : null);
-
-    return () => {
-      trafficLayerRef.current?.setMap(null);
-    };
-  }, [map, enabled]);
-
-  return null;
-};
-
-interface CameraFollowerProps {
+interface MapCameraControllerProps {
   followPosition: LatLngLiteral | null;
   followEnabled: boolean;
   recenterNonce: number;
-  tilt3D: boolean;
-  headingDeg: number;
+  fitNonce: number;
+  routePath: LatLngLiteral[];
 }
 
-const CameraFollower: React.FC<CameraFollowerProps> = ({
+const MapCameraController: React.FC<MapCameraControllerProps> = ({
   followPosition,
   followEnabled,
   recenterNonce,
-  tilt3D,
-  headingDeg,
+  fitNonce,
+  routePath,
 }) => {
   const map = useMap();
 
   useEffect(() => {
-    if (!map) return;
-    map.setTilt(tilt3D ? 45 : 0);
-    if (tilt3D && followPosition) {
-      map.setHeading(headingDeg);
-      if ((map.getZoom() ?? 5) < 16) {
-        map.setZoom(17);
-      }
-    } else if (!tilt3D) {
-      map.setHeading(0);
+    if (!followPosition) return;
+    if (followEnabled || recenterNonce > 0) {
+      const currentZoom = map.getZoom();
+      const targetZoom = currentZoom < 12 ? 15 : currentZoom;
+      map.setView([followPosition.lat, followPosition.lng], targetZoom, { animate: true });
     }
-  }, [map, tilt3D, headingDeg, followPosition?.lat, followPosition?.lng]);
+  }, [map, followPosition?.lat, followPosition?.lng, followEnabled, recenterNonce]);
 
   useEffect(() => {
-    if (!map || !followPosition) return;
-    if (followEnabled || recenterNonce > 0) {
-      map.panTo(followPosition);
-      if ((map.getZoom() ?? 5) < 12) {
-        map.setZoom(tilt3D ? 17 : 15);
-      }
+    if (fitNonce <= 0 || routePath.length < 2) return;
+    const bounds = L.latLngBounds(routePath.map((pt) => [pt.lat, pt.lng] as [number, number]));
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [56, 56], maxZoom: 16 });
     }
-  }, [map, followPosition?.lat, followPosition?.lng, followEnabled, recenterNonce, tilt3D]);
+  }, [map, fitNonce, routePath]);
 
   return null;
 };
 
-interface WaypointMarkerProps {
-  waypoint: TripWaypoint;
-  stopIndex: number;
-  onSelect: (wp: TripWaypoint, anchor: google.maps.marker.AdvancedMarkerElement) => void;
+interface RouteBoundsFitterProps {
+  routePath: LatLngLiteral[];
+  routeKey: string;
 }
 
-const WaypointMarker: React.FC<WaypointMarkerProps> = ({ waypoint, stopIndex, onSelect }) => {
-  const [markerRef, marker] = useAdvancedMarkerRef();
-  const isDest = waypoint.kind === 'destination';
+const RouteBoundsFitter: React.FC<RouteBoundsFitterProps> = ({ routePath, routeKey }) => {
+  const map = useMap();
+  const fittedKeyRef = useRef<string>('');
 
-  return (
-    <AdvancedMarker
-      ref={markerRef}
-      position={waypoint.location}
-      title={waypoint.name}
-      zIndex={isDest ? 90 : 80}
-      onClick={() => {
-        if (marker) onSelect(waypoint, marker);
-      }}
-    >
-      <Pin
-        background={waypoint.completed ? '#475569' : isDest ? '#10B981' : '#F59E0B'}
-        borderColor={waypoint.completed ? '#334155' : isDest ? '#047857' : '#B45309'}
-        glyphColor="#FFFFFF"
-        glyphText={isDest ? 'D' : `S${stopIndex}`}
-      />
-    </AdvancedMarker>
-  );
+  useEffect(() => {
+    if (!routeKey || routePath.length < 2 || fittedKeyRef.current === routeKey) return;
+    fittedKeyRef.current = routeKey;
+    const bounds = L.latLngBounds(routePath.map((pt) => [pt.lat, pt.lng] as [number, number]));
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [56, 56], maxZoom: 16 });
+    }
+  }, [map, routePath, routeKey]);
+
+  return null;
 };
 
-interface BuildingPinMarkerProps {
-  building: TrackedMapBuilding;
-  onSelect: (b: TrackedMapBuilding, anchor: google.maps.marker.AdvancedMarkerElement) => void;
+function createVehicleDivIcon(drivingState: DrivingState, headingDeg: number): L.DivIcon {
+  const bg =
+    drivingState === 'driving_active'
+      ? '#2563EB'
+      : drivingState === 'stop_and_wait'
+      ? '#D97706'
+      : '#1E293B';
+  const border =
+    drivingState === 'driving_active'
+      ? '#FFFFFF'
+      : drivingState === 'stop_and_wait'
+      ? '#FEF3C7'
+      : '#CBD5E1';
+
+  return L.divIcon({
+    className: 'tesla360-leaflet-marker',
+    iconSize: [36, 36],
+    iconAnchor: [18, 18],
+    html: `<div style="width:36px;height:36px;border-radius:9999px;display:flex;align-items:center;justify-content:center;background:${bg};border:2px solid ${border};color:#ffffff;box-shadow:0 6px 18px rgba(0,0,0,0.45);transform:rotate(${Math.round(
+      headingDeg
+    )}deg);"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 2L4.5 20.29l.71.71L12 18l6.79 3 .71-.71z"/></svg></div>`,
+  });
 }
 
-const BuildingPinMarker: React.FC<BuildingPinMarkerProps> = ({ building, onSelect }) => {
-  const [markerRef, marker] = useAdvancedMarkerRef();
-  const isPassing = building.status === 'passing';
-  const isPassed = building.status === 'passed';
+function createWaypointDivIcon(isDest: boolean, completed: boolean, stopIndex: number): L.DivIcon {
+  const bg = completed ? '#475569' : isDest ? '#10B981' : '#F59E0B';
+  const border = completed ? '#334155' : isDest ? '#047857' : '#B45309';
+  const text = isDest ? 'D' : `S${stopIndex}`;
 
-  return (
-    <AdvancedMarker
-      ref={markerRef}
-      position={building.location}
-      title={`${building.name} (${building.categoryLabel}) · ${building.side.toUpperCase()} · ${building.distanceMeters}m`}
-      zIndex={isPassing ? 85 : isPassed ? 30 : 50}
-      onClick={() => {
-        if (marker) onSelect(building, marker);
-      }}
-    >
-      <div
-        className={`px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap shadow border transition-colors ${
-          isPassing
-            ? 'bg-emerald-950/95 border-emerald-400 text-emerald-100'
-            : isPassed
-            ? 'bg-[#0B0F17]/88 border-slate-600/80 text-slate-300'
-            : 'bg-[#0F172A]/92 border-[#38BDF8]/65 text-sky-100'
-        }`}
-      >
-        {isPassing ? `PASSING · ${building.name}` : isPassed ? `✓ ${building.name}` : building.name}
-      </div>
-    </AdvancedMarker>
-  );
-};
-
-interface ChargerPinMarkerProps {
-  charger: EvChargingStation;
-  onSelect: (c: EvChargingStation, anchor: google.maps.marker.AdvancedMarkerElement) => void;
+  return L.divIcon({
+    className: 'tesla360-leaflet-marker',
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
+    html: `<div style="width:28px;height:28px;border-radius:9999px;display:flex;align-items:center;justify-content:center;background:${bg};border:2px solid ${border};color:#ffffff;font-family:ui-monospace,monospace;font-size:11px;font-weight:700;box-shadow:0 4px 12px rgba(0,0,0,0.45);">${escapeHtml(
+      text
+    )}</div>`,
+  });
 }
 
-const ChargerPinMarker: React.FC<ChargerPinMarkerProps> = ({ charger, onSelect }) => {
-  const [markerRef, marker] = useAdvancedMarkerRef();
-  return (
-    <AdvancedMarker
-      ref={markerRef}
-      position={charger.location}
-      title={`${charger.name} · ${(charger.distanceMeters / 1000).toFixed(1)} km`}
-      zIndex={70}
-      onClick={() => {
-        if (marker) onSelect(charger, marker);
-      }}
-    >
-      <div className="w-7 h-7 rounded-full flex items-center justify-center bg-emerald-600 border-2 border-emerald-200 text-white shadow-md hover:scale-110 transition-transform cursor-pointer">
-        <Zap className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
-      </div>
-    </AdvancedMarker>
-  );
-};
+function createBuildingDivIcon(label: string, status: TrackedMapBuilding['status'] | 'nearby'): L.DivIcon {
+  const bg =
+    status === 'passing'
+      ? 'rgba(6,78,59,0.95)'
+      : status === 'passed'
+      ? 'rgba(11,15,23,0.9)'
+      : 'rgba(15,23,42,0.92)';
+  const border =
+    status === 'passing'
+      ? '#34D399'
+      : status === 'passed'
+      ? '#475569'
+      : 'rgba(56,189,248,0.65)';
+  const textColor =
+    status === 'passing' ? '#D1FAE5' : status === 'passed' ? '#CBD5E1' : '#E0F2FE';
+  const display =
+    status === 'passing' ? `PASSING · ${label}` : status === 'passed' ? `✓ ${label}` : label;
+
+  return L.divIcon({
+    className: 'tesla360-leaflet-marker',
+    iconSize: [140, 22],
+    iconAnchor: [70, 11],
+    html: `<div style="display:inline-block;padding:2px 6px;border-radius:5px;background:${bg};border:1px solid ${border};color:${textColor};font-size:10px;font-weight:600;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.4);max-width:160px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(
+      display
+    )}</div>`,
+  });
+}
+
+function createChargerDivIcon(): L.DivIcon {
+  return L.divIcon({
+    className: 'tesla360-leaflet-marker',
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
+    html: `<div style="width:28px;height:28px;border-radius:9999px;display:flex;align-items:center;justify-content:center;background:#059669;border:2px solid #A7F3D0;color:#ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.45);"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></div>`,
+  });
+}
 
 interface RealIndiaMapProps {
   vehiclePosition: LatLngLiteral | null;
@@ -534,243 +243,332 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
 }) => {
   const [recenterNonce, setRecenterNonce] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
-  const [tilt3D, setTilt3D] = useState(false);
-  const [selectedWp, setSelectedWp] = useState<TripWaypoint | null>(null);
-  const [selectedAnchor, setSelectedAnchor] =
-    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
-  const [selectedBuilding, setSelectedBuilding] = useState<TrackedMapBuilding | null>(null);
-  const [selectedBuildingAnchor, setSelectedBuildingAnchor] =
-    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
-  const [selectedCharger, setSelectedCharger] = useState<EvChargingStation | null>(null);
-  const [selectedChargerAnchor, setSelectedChargerAnchor] =
-    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
+  const [activeRoute, setActiveRoute] = useState<RouteSummary | null>(null);
+  const [routeTargetKey, setRouteTargetKey] = useState('');
+
+  const lastFetchedKeyRef = useRef<string | null>(null);
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const lastRouteOriginRef = useRef<LatLngLiteral | null>(null);
+  const lastRoutePathRef = useRef<LatLngLiteral[]>([]);
+  const onRouteComputedRef = useRef(onRouteComputed);
+
+  useEffect(() => {
+    onRouteComputedRef.current = onRouteComputed;
+  });
 
   const activeOrigin = vehiclePosition ?? manualOrigin?.location ?? null;
   const headingDeg = gpsReading?.headingDeg ?? 0;
 
+  const pendingWaypoints = useMemo(() => waypoints.filter((w) => !w.completed), [waypoints]);
+  const destinationWaypoint = useMemo(
+    () =>
+      pendingWaypoints.find((w) => w.kind === 'destination') ??
+      pendingWaypoints[pendingWaypoints.length - 1] ??
+      null,
+    [pendingWaypoints]
+  );
+  const stopWaypoints = useMemo(
+    () =>
+      destinationWaypoint
+        ? pendingWaypoints.filter((w) => w.uid !== destinationWaypoint.uid)
+        : [],
+    [destinationWaypoint, pendingWaypoints]
+  );
+
+  const originKey = serializeLatLng(activeOrigin);
+  const destKey = serializeLatLng(destinationWaypoint?.location);
+  const stopsKey = stopWaypoints.map((s) => serializeLatLng(s.location)).join('|');
+  const targetKey = `${stopsKey}->${destKey}`;
+
+  useEffect(() => {
+    if (!activeOrigin || !destinationWaypoint) {
+      lastFetchedKeyRef.current = null;
+      lastTargetKeyRef.current = null;
+      lastRouteOriginRef.current = null;
+      lastRoutePathRef.current = [];
+      setActiveRoute(null);
+      setRouteTargetKey('');
+      onRouteComputedRef.current(null, null);
+      return;
+    }
+
+    const requestKey = `${originKey}->${targetKey}`;
+    const isNewTarget = lastTargetKeyRef.current !== targetKey;
+
+    if (!isNewTarget && lastRouteOriginRef.current) {
+      const movedFromCompute = haversineMeters(lastRouteOriginRef.current, activeOrigin);
+      let offRouteDist = 0;
+      if (lastRoutePathRef.current.length > 0) {
+        offRouteDist = lastRoutePathRef.current.reduce(
+          (minD, pt) => Math.min(minD, haversineMeters(activeOrigin, pt)),
+          Infinity
+        );
+      }
+      if (movedFromCompute < 250 && offRouteDist < 90) {
+        return;
+      }
+    }
+
+    if (lastFetchedKeyRef.current === requestKey) {
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const points = [
+      activeOrigin,
+      ...stopWaypoints.map((wp) => wp.location),
+      destinationWaypoint.location,
+    ];
+
+    fetch('/api/osm/route', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ points }),
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        const json = (await res.json()) as { route?: RouteSummary; error?: string };
+        if (!res.ok || !json.route) {
+          throw new Error(json.error || 'Unable to compute OpenStreetMap driving route.');
+        }
+        return json.route;
+      })
+      .then((route) => {
+        if (ctrl.signal.aborted) return;
+        lastFetchedKeyRef.current = requestKey;
+        lastTargetKeyRef.current = targetKey;
+        lastRouteOriginRef.current = activeOrigin;
+        lastRoutePathRef.current = route.path;
+        setActiveRoute(route);
+        setRouteTargetKey(targetKey);
+        onRouteComputedRef.current(route, null);
+      })
+      .catch((err: unknown) => {
+        if (ctrl.signal.aborted) return;
+        lastFetchedKeyRef.current = requestKey;
+        setActiveRoute(null);
+        onRouteComputedRef.current(
+          null,
+          err instanceof Error ? err.message : 'Unable to compute driving route.'
+        );
+      });
+
+    return () => {
+      ctrl.abort();
+    };
+  }, [originKey, destKey, stopsKey, targetKey, activeOrigin, destinationWaypoint, stopWaypoints]);
+
+  const chargerIcon = useMemo(() => createChargerDivIcon(), []);
+  const vehicleIcon = useMemo(
+    () => createVehicleDivIcon(drivingState, headingDeg),
+    [drivingState, headingDeg]
+  );
+
   let stopCounter = 0;
 
   return (
-    <div className="relative w-full h-full bg-[#0B0D11]" data-testid="google-map-container">
-      <GoogleMap
-        mapId="DEMO_MAP_ID"
-        colorScheme="DARK"
-        defaultCenter={INDIA_DEFAULT_CENTER}
-        defaultZoom={5}
-        gestureHandling="greedy"
-        disableDefaultUI
-        clickableIcons
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        onClick={(ev) => {
-          const latLng = ev.detail?.latLng;
-          if (latLng && onMapClickSelectLocation) {
-            onMapClickSelectLocation({ lat: latLng.lat, lng: latLng.lng });
-          }
-        }}
-        className="w-full h-full"
+    <div className="relative w-full h-full bg-[#0B0D11]" data-testid="osm-map-container">
+      <MapContainer
+        center={[INDIA_DEFAULT_CENTER.lat, INDIA_DEFAULT_CENTER.lng]}
+        zoom={5}
+        minZoom={3}
+        maxZoom={19}
+        zoomControl={false}
+        className="w-full h-full z-0 bg-[#0B0D11]"
       >
-        <TrafficLayerManager enabled={showTrafficLayer} />
-
-        <RouteOverlay
-          origin={activeOrigin}
-          waypoints={waypoints}
-          onRouteComputed={onRouteComputed}
-          fitNonce={fitNonce}
+        <TileLayer
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+          maxZoom={19}
         />
 
-        <CameraFollower
+        <MapResizeObserver />
+        <MapClickHandler onClickPos={onMapClickSelectLocation} />
+        <MapCameraController
           followPosition={activeOrigin}
           followEnabled={followVehicle}
           recenterNonce={recenterNonce}
-          tilt3D={tilt3D}
-          headingDeg={headingDeg}
+          fitNonce={fitNonce}
+          routePath={activeRoute?.path ?? []}
         />
+        <RouteBoundsFitter routePath={activeRoute?.path ?? []} routeKey={routeTargetKey} />
 
-        {/* Real Nearby Google Maps Buildings / Landmarks with live Passing / Passed state */}
-        {trackedBuildings.length > 0
-          ? trackedBuildings.slice(0, 8).map((b) => (
-              <BuildingPinMarker
-                key={b.placeId}
-                building={b}
-                onSelect={(chosen, anchor) => {
-                  setSelectedWp(null);
-                  setSelectedAnchor(null);
-                  setSelectedBuilding(chosen);
-                  setSelectedBuildingAnchor(anchor);
+        {/* Alternate OSRM Corridors */}
+        {activeRoute?.alternates?.map((alt) =>
+          alt.path && alt.path.length > 1 ? (
+            <Polyline
+              key={`alt-route-${alt.index}`}
+              positions={alt.path.map((p) => [p.lat, p.lng] as [number, number])}
+              pathOptions={{
+                color: '#64748B',
+                weight: 4,
+                opacity: 0.55,
+                dashArray: '6 8',
+              }}
+            />
+          ) : null
+        )}
+
+        {/* Primary OSRM Route Corridor */}
+        {activeRoute && activeRoute.path.length > 1 && (
+          <>
+            {showTrafficLayer && (
+              <Polyline
+                positions={activeRoute.path.map((p) => [p.lat, p.lng] as [number, number])}
+                pathOptions={{
+                  color: '#38BDF8',
+                  weight: 10,
+                  opacity: 0.25,
                 }}
               />
+            )}
+            <Polyline
+              positions={activeRoute.path.map((p) => [p.lat, p.lng] as [number, number])}
+              pathOptions={{
+                color: '#3B82F6',
+                weight: 5.5,
+                opacity: 0.94,
+              }}
+            />
+          </>
+        )}
+
+        {/* Nearby OpenStreetMap Landmarks / Buildings */}
+        {trackedBuildings.length > 0
+          ? trackedBuildings.slice(0, 8).map((b) => (
+              <Marker
+                key={b.placeId}
+                position={[b.location.lat, b.location.lng]}
+                icon={createBuildingDivIcon(b.name, b.status)}
+                zIndexOffset={b.status === 'passing' ? 200 : 80}
+              >
+                <Popup>
+                  <div className="text-slate-900 max-w-[220px]">
+                    <div className="text-xs font-semibold">{b.name}</div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">
+                      {b.categoryLabel} · {b.side.toUpperCase()} side · {b.distanceMeters}m
+                    </div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wide mt-1 text-emerald-700">
+                      {b.status === 'passing'
+                        ? 'Passing right now'
+                        : b.status === 'passed'
+                        ? 'Passed by vehicle'
+                        : 'Approaching ahead'}
+                    </div>
+                  </div>
+                </Popup>
+              </Marker>
             ))
           : nearbyBuildings.slice(0, 6).map((b) => (
-              <AdvancedMarker
+              <Marker
                 key={b.placeId}
-                position={b.location}
-                title={`${b.name} (${b.archetype.replace('_', ' ')})`}
-                zIndex={40}
+                position={[b.location.lat, b.location.lng]}
+                icon={createBuildingDivIcon(b.name, 'nearby')}
+                zIndexOffset={60}
               >
-                <div className="px-1.5 py-0.5 rounded bg-[#0F172A]/92 border border-[#38BDF8]/60 text-[10px] font-medium text-sky-100 whitespace-nowrap shadow">
-                  {b.name}
-                </div>
-              </AdvancedMarker>
+                <Popup>
+                  <div className="text-slate-900 max-w-[220px]">
+                    <div className="text-xs font-semibold">{b.name}</div>
+                    <div className="text-[11px] text-slate-600 mt-0.5 capitalize">
+                      {b.primaryType.replace(/_/g, ' ')} (OpenStreetMap)
+                    </div>
+                  </div>
+                </Popup>
+              </Marker>
             ))}
 
-        {/* Vehicle / Live GPS Marker */}
+        {/* Ego Vehicle / Manual Map Pin Marker */}
         {activeOrigin && (
-          <AdvancedMarker
-            position={activeOrigin}
-            title={
-              drivingState === 'driving_active'
-                ? 'Live Vehicle · Driving Activated'
-                : drivingState === 'stop_and_wait'
-                ? 'Vehicle · Stop & Wait'
-                : 'Vehicle Location'
-            }
-            zIndex={100}
+          <Marker
+            position={[activeOrigin.lat, activeOrigin.lng]}
+            icon={vehicleIcon}
+            zIndexOffset={500}
           >
-            <div
-              className={`w-9 h-9 rounded-full flex items-center justify-center border-2 shadow-lg transition-colors ${
-                drivingState === 'driving_active'
-                  ? 'bg-[#2563EB] border-white text-white'
-                  : drivingState === 'stop_and_wait'
-                  ? 'bg-[#D97706] border-amber-100 text-white'
-                  : 'bg-[#1E293B] border-slate-300 text-slate-100'
-              }`}
-              style={{ transform: `rotate(${headingDeg}deg)` }}
-            >
-              <svg
-                viewBox="0 0 24 24"
-                className="w-4 h-4 fill-current"
-                aria-hidden="true"
-              >
-                <path d="M12 2L4.5 20.29l.71.71L12 18l6.79 3 .71-.71z" />
-              </svg>
-            </div>
-          </AdvancedMarker>
+            <Popup>
+              <div className="text-slate-900 text-xs">
+                <div className="font-semibold">
+                  {gpsReading ? 'Live Device GPS' : 'Manual Map Fallback Pin'}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  {activeOrigin.lat.toFixed(5)}, {activeOrigin.lng.toFixed(5)}
+                </div>
+                {gpsReading && (
+                  <div className="text-[11px] text-slate-600">
+                    {gpsReading.speedKmh} km/h · Accuracy ±{gpsReading.accuracyMeters ?? '--'}m
+                  </div>
+                )}
+              </div>
+            </Popup>
+          </Marker>
         )}
 
         {/* Stop & Wait + Destination Pins */}
         {waypoints.map((wp) => {
-          if (wp.kind === 'stop_and_wait') stopCounter += 1;
+          const isDest = wp.kind === 'destination';
+          if (!isDest) stopCounter += 1;
           return (
-            <WaypointMarker
+            <Marker
               key={wp.uid}
-              waypoint={wp}
-              stopIndex={stopCounter}
-              onSelect={(chosen, anchor) => {
-                setSelectedWp(chosen);
-                setSelectedAnchor(anchor);
-              }}
-            />
+              position={[wp.location.lat, wp.location.lng]}
+              icon={createWaypointDivIcon(isDest, wp.completed, stopCounter)}
+              zIndexOffset={isDest ? 350 : 300}
+            >
+              <Popup>
+                <div className="text-slate-900 max-w-[220px]">
+                  <div className="text-xs font-semibold">
+                    {isDest ? 'Destination' : 'Stop & Wait'} · {wp.name}
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-0.5">{wp.address}</div>
+                </div>
+              </Popup>
+            </Marker>
           );
         })}
 
-        {selectedWp && selectedAnchor && (
-          <InfoWindow
-            anchor={selectedAnchor}
-            pixelOffset={[0, -4]}
-            onCloseClick={() => {
-              setSelectedWp(null);
-              setSelectedAnchor(null);
-            }}
-          >
-            <div className="text-slate-900 max-w-[220px] p-0.5">
-              <div className="text-xs font-semibold">
-                {selectedWp.kind === 'destination' ? 'Destination' : 'Stop & Wait'} ·{' '}
-                {selectedWp.name}
-              </div>
-              <div className="text-[11px] text-slate-600 mt-0.5">{selectedWp.address}</div>
-            </div>
-          </InfoWindow>
-        )}
-
-        {selectedBuilding && selectedBuildingAnchor && (
-          <InfoWindow
-            anchor={selectedBuildingAnchor}
-            pixelOffset={[0, -4]}
-            onCloseClick={() => {
-              setSelectedBuilding(null);
-              setSelectedBuildingAnchor(null);
-            }}
-          >
-            <div className="text-slate-900 max-w-[220px] p-0.5">
-              <div className="text-xs font-semibold">{selectedBuilding.name}</div>
-              <div className="text-[11px] text-slate-600 mt-0.5">
-                {selectedBuilding.categoryLabel} · {selectedBuilding.side.toUpperCase()} side ·{' '}
-                {selectedBuilding.distanceMeters}m
-              </div>
-              <div className="text-[10px] font-semibold uppercase tracking-wide mt-1 text-emerald-700">
-                {selectedBuilding.status === 'passing'
-                  ? 'Passing right now'
-                  : selectedBuilding.status === 'passed'
-                  ? 'Passed by vehicle'
-                  : 'Approaching ahead'}
-              </div>
-            </div>
-          </InfoWindow>
-        )}
-        {/* Nearby Real EV Charging Stations */}
+        {/* Nearby OpenStreetMap EV Charging Stations */}
         {showEvChargers &&
           evChargers.slice(0, 10).map((ch) => (
-            <ChargerPinMarker
+            <Marker
               key={ch.placeId}
-              charger={ch}
-              onSelect={(chosen, anchor) => {
-                setSelectedWp(null);
-                setSelectedAnchor(null);
-                setSelectedBuilding(null);
-                setSelectedBuildingAnchor(null);
-                setSelectedCharger(chosen);
-                setSelectedChargerAnchor(anchor);
-              }}
-            />
+              position={[ch.location.lat, ch.location.lng]}
+              icon={chargerIcon}
+              zIndexOffset={250}
+            >
+              <Popup>
+                <div className="text-slate-900 max-w-[230px]">
+                  <div className="text-xs font-semibold flex items-center gap-1">
+                    <Zap className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
+                    <span>{ch.name}</span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-0.5">{ch.address}</div>
+                  <div className="text-[10px] font-medium text-emerald-700 mt-1">
+                    {(ch.distanceMeters / 1000).toFixed(1)} km away · {ch.connectorSummary}
+                  </div>
+                  {onRouteToCharger && (
+                    <button
+                      type="button"
+                      onClick={() => onRouteToCharger(ch)}
+                      className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium cursor-pointer"
+                    >
+                      <Navigation className="w-3 h-3" aria-hidden="true" />
+                      <span>Route to Charger</span>
+                    </button>
+                  )}
+                </div>
+              </Popup>
+            </Marker>
           ))}
-
-        {selectedCharger && selectedChargerAnchor && (
-          <InfoWindow
-            anchor={selectedChargerAnchor}
-            pixelOffset={[0, -4]}
-            onCloseClick={() => {
-              setSelectedCharger(null);
-              setSelectedChargerAnchor(null);
-            }}
-          >
-            <div className="text-slate-900 max-w-[230px] p-0.5">
-              <div className="text-xs font-semibold flex items-center gap-1">
-                <Zap className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
-                <span>{selectedCharger.name}</span>
-              </div>
-              <div className="text-[11px] text-slate-600 mt-0.5">{selectedCharger.address}</div>
-              <div className="text-[10px] font-medium text-emerald-700 mt-1">
-                {(selectedCharger.distanceMeters / 1000).toFixed(1)} km away
-                {selectedCharger.rating ? ` · ★ ${selectedCharger.rating}` : ''}
-              </div>
-              {onRouteToCharger && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRouteToCharger(selectedCharger);
-                    setSelectedCharger(null);
-                    setSelectedChargerAnchor(null);
-                  }}
-                  className="mt-2 w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium cursor-pointer"
-                >
-                  <Navigation className="w-3 h-3" aria-hidden="true" />
-                  <span>Route to Charger</span>
-                </button>
-              )}
-            </div>
-          </InfoWindow>
-        )}
-      </GoogleMap>
+      </MapContainer>
 
       {/* Top-Right Compact Map Utility Controls */}
-      <div className="absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-end gap-1.5 pointer-events-none">
+      <div className="absolute top-3 right-3 left-3 z-[400] flex flex-wrap items-center justify-end gap-1.5 pointer-events-none">
         {onToggleEvChargers && (
           <button
             type="button"
             onClick={onToggleEvChargers}
             aria-pressed={showEvChargers}
             data-testid="toggle-ev-chargers-btn"
-            title="Show nearby real EV charging stations on map"
+            title="Show nearby OpenStreetMap EV charging stations"
             className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               showEvChargers
                 ? 'bg-emerald-950/95 border-emerald-400 text-emerald-100'
@@ -784,31 +582,17 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
 
         <button
           type="button"
-          onClick={() => setTilt3D((t) => !t)}
-          aria-pressed={tilt3D}
-          title="Toggle 3D buildings map tilt"
-          className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-            tilt3D
-              ? 'bg-[#101622]/95 border-[#38BDF8] text-white'
-              : 'bg-[#10141C]/92 border-[#252C3B] text-slate-300 hover:text-white'
-          }`}
-        >
-          <Box className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
-          <span className="hidden sm:inline">{tilt3D ? '3D Buildings' : '2D Map'}</span>
-        </button>
-
-        <button
-          type="button"
           onClick={onToggleTraffic}
           aria-pressed={showTrafficLayer}
+          title="Highlight active OSRM corridor on map"
           className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             showTrafficLayer
               ? 'bg-[#101622]/95 border-[#3B82F6] text-white'
               : 'bg-[#10141C]/92 border-[#252C3B] text-slate-300 hover:text-white'
           }`}
         >
-          <Radio className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
-          <span>Live Traffic</span>
+          <Route className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+          <span>Corridor Highlight</span>
         </button>
 
         {activeOrigin && (
@@ -819,7 +603,7 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
               setRecenterNonce((n) => n + 1);
             }}
             aria-pressed={followVehicle}
-            title="Center map on vehicle position"
+            title="Center map on active position"
             className={`pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               followVehicle
                 ? 'bg-[#1D4ED8] border-[#3B82F6] text-white'
@@ -831,11 +615,11 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
           </button>
         )}
 
-        {waypoints.length > 0 && activeOrigin && (
+        {activeRoute && activeRoute.path.length > 1 && activeOrigin && (
           <button
             type="button"
             onClick={() => setFitNonce((n) => n + 1)}
-            title="Fit full route on map"
+            title="Fit full OSRM route on map"
             className="pointer-events-auto flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg bg-[#10141C]/92 border border-[#252C3B] text-slate-200 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -844,15 +628,15 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
         )}
       </div>
 
-      {/* Bottom-Left Subtle Map Compass / Context Readout when GPS is waiting */}
+      {/* Bottom-Left Map Guidance Overlay when GPS & Manual Pin are waiting */}
       {!activeOrigin && (
-        <div className="absolute bottom-8 left-3 z-10 bg-[#10141C]/95 border border-[#252C3B] rounded-xl px-3.5 py-2.5 max-w-xs">
+        <div className="absolute bottom-8 left-3 z-[400] bg-[#10141C]/95 border border-[#252C3B] rounded-xl px-3.5 py-2.5 max-w-xs">
           <div className="flex items-center gap-2 text-xs font-medium text-white">
             <Compass className="w-4 h-4 text-[#38BDF8] shrink-0" aria-hidden="true" />
-            <span>India Real-Time Map Ready</span>
+            <span>OpenStreetMap Navigation Ready</span>
           </div>
           <p className="text-[11px] text-slate-400 mt-1">
-            Enable GPS or enter a starting location and destination to begin live route tracking.
+            Enable browser GPS, search a starting address, or click anywhere on the map to set a manual starting pin.
           </p>
         </div>
       )}

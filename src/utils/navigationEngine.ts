@@ -142,6 +142,119 @@ export function extractGeocoderRoadContext(
 }
 
 /**
+ * Parses OpenStreetMap Nominatim `/reverse?format=jsonv2&addressdetails=1` payloads
+ * into real current road, neighborhood, city, and nearby landmarks without fabrication.
+ */
+export function extractNominatimRoadContext(
+  payload: unknown,
+  timestampMs: number = Date.now()
+): LiveRoadContext {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      roadName: null,
+      neighborhood: null,
+      city: null,
+      formattedAddress: null,
+      nearbyLandmarks: [],
+      source: 'unavailable',
+      updatedAt: null,
+    };
+  }
+
+  const raw = payload as {
+    name?: string;
+    display_name?: string;
+    address?: Record<string, string | undefined>;
+  };
+
+  if (typeof raw.display_name !== 'string' && !raw.address) {
+    return {
+      roadName: null,
+      neighborhood: null,
+      city: null,
+      formattedAddress: null,
+      nearbyLandmarks: [],
+      source: 'unavailable',
+      updatedAt: null,
+    };
+  }
+
+  const addr = raw.address ?? {};
+  const roadName =
+    addr.road ||
+    addr.pedestrian ||
+    addr.highway ||
+    addr.footway ||
+    addr.residential ||
+    null;
+
+  const neighborhood =
+    addr.suburb ||
+    addr.neighbourhood ||
+    addr.quarter ||
+    addr.city_district ||
+    addr.town ||
+    null;
+
+  const city =
+    addr.city ||
+    addr.town ||
+    addr.state_district ||
+    addr.county ||
+    addr.state ||
+    null;
+
+  const landmark =
+    raw.name && raw.name.trim() && raw.name.trim() !== roadName ? raw.name.trim() : null;
+
+  return {
+    roadName: roadName ? roadName.trim() : null,
+    neighborhood: neighborhood ? neighborhood.trim() : null,
+    city: city ? city.trim() : null,
+    formattedAddress: raw.display_name ? raw.display_name.trim() : null,
+    nearbyLandmarks: landmark ? [landmark] : [],
+    source: 'nominatim_osm',
+    updatedAt: timestampMs,
+  };
+}
+
+/**
+ * Maps OpenStreetMap Overpass tags to our 3D Reality building archetype cleanly.
+ */
+export function mapOsmTagsToBuildingArchetype(
+  tags: Record<string, string | undefined>
+): BuildingArchetype {
+  const joined = [
+    tags.amenity,
+    tags.shop,
+    tags.building,
+    tags.office,
+    tags.tourism,
+    tags.historic,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  if (/hospital|clinic|university|school|college|police|townhall|civic|public/.test(joined)) {
+    return 'hospital_civic';
+  }
+  if (/mall|department_store|supermarket|marketplace|commercial/.test(joined)) {
+    return 'mall_plaza';
+  }
+  if (/office|it|tech|company|bank/.test(joined)) {
+    return 'it_tower';
+  }
+  if (/historic|museum|monument|temple|heritage|attraction/.test(joined)) {
+    return 'heritage';
+  }
+  if (/apartments|residential|house|hotel/.test(joined)) {
+    return 'apartment';
+  }
+  return 'shop_complex';
+}
+
+/**
  * Computes genuine remaining route distance, duration, current road, next intersection turn,
  * and upcoming roads with live traffic density from the active Google route polyline & steps.
  */

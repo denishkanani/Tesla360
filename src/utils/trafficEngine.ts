@@ -114,7 +114,7 @@ export function computeSmartJourneyEta(params: {
   }
 
   if (factors.length === 0) {
-    factors.push('Live Google Traffic Flow');
+    factors.push('Nominal Route Flow');
   }
 
   const adjustedMinutes = Math.max(baseMinutes, Math.round(baseMinutes * multiplier));

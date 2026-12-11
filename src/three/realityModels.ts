@@ -373,7 +373,7 @@ export function createPerceptionActorGroup(
     crossingRoad?: boolean;
     appearanceSeed?: number;
     label?: string;
-    rawCocoClass?: string;
+    rawObjectLabel?: string;
   },
   shadowTex?: THREE.CanvasTexture
 ): THREE.Group {
@@ -387,7 +387,7 @@ export function createPerceptionActorGroup(
     crossingRoad = false,
     appearanceSeed = 0,
     label,
-    rawCocoClass,
+    rawObjectLabel,
   } = params;
   const group = new THREE.Group();
   const colorHex = getBoxColorHex(className, isLeadInLane, riskLevel, wrongSide, aggressiveWeave);
@@ -420,7 +420,7 @@ export function createPerceptionActorGroup(
   }
 
   if (className === 'real_object') {
-    const objTitle = rawCocoClass || label || 'REAL OBJECT';
+    const objTitle = rawObjectLabel || label || 'REAL OBJECT';
     const baseMat = new THREE.MeshPhysicalMaterial({
       color: 0x38bdf8,
       metalness: 0.18,
@@ -1048,7 +1048,7 @@ export function createRealisticAvenueTree(
 
 /**
  * Builds 6 photorealistic multi-part Indian architectural building archetypes
- * synced to real Google Maps places (zero CAD wireframe boxes; real stone plinths, glass facades,
+ * synced to real OpenStreetMap places (zero CAD wireframe boxes; real stone plinths, glass facades,
  * canopies, balconies, rooftop mechanical units, grounded shadows, and crisp architectural signboards).
  */
 export function createIndianBuildingGroup(params: {
@@ -1323,7 +1323,7 @@ export function createIndianBuildingGroup(params: {
     group.add(bShadow);
   }
 
-  // Crisp architectural Google Maps Building Name Fascia Signboard
+  // Crisp architectural OpenStreetMap Building Name Fascia Signboard
   if (signTexture) {
     const signBoard = new THREE.Mesh(
       new THREE.PlaneGeometry(Math.min(mainD * 0.78, 7.2), 1.42),

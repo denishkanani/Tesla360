@@ -6,17 +6,14 @@ import {
   CheckCircle2,
   Clock,
   Flag,
-  FlaskConical,
   Locate,
   Map,
   MapPin,
-  Navigation,
   PauseCircle,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
-  Route,
   ShieldAlert,
   Square,
   Star,
@@ -48,7 +45,6 @@ import {
   SmartRouteRecommendation,
   SpeedAdvisory,
   TrafficDensityStatus,
-  TrafficSignalState,
   TripComputerMetrics,
   TripLogEntry,
   TripWaypoint,
@@ -98,7 +94,7 @@ interface DriveCockpitSidebarProps {
   onToggleStrictLiveness: () => void;
   onOpenNavigationScreen: () => void;
   networkOnline: boolean;
-  aiModelStatus: 'idle' | 'loading' | 'ready' | 'fastapi';
+  cvEngineStatus: 'idle' | 'ready' | 'fastapi';
   liveRoadContext: LiveRoadContext;
   nearbyBuildings?: NearbyMapBuilding[];
   passByState: PassByTrackerState;
@@ -110,16 +106,12 @@ interface DriveCockpitSidebarProps {
   smartEta: SmartEtaSummary | null;
   predictiveOutlook: PredictiveTrafficOutlook;
   smartRecommendation: SmartRouteRecommendation;
-  prototypeTestActive: boolean;
-  testSignalOverride?: TrafficSignalState;
-  onChangeTestSignalOverride?: (next: TrafficSignalState | undefined) => void;
   manualOrigin: RealPlace | null;
   waypoints: TripWaypoint[];
   routeSummary: RouteSummary | null;
   routeError: string | null;
   speedAdvisory: SpeedAdvisory;
   preferences: PersonalizedPreferences;
-  previewDriving: boolean;
   tripLogs: TripLogEntry[];
   tripComputer?: TripComputerMetrics;
   incidents?: IncidentSnapshot[];
@@ -128,7 +120,6 @@ interface DriveCockpitSidebarProps {
   onResetTripComputer?: () => void;
   onRequestGps: () => void;
   onStopGps: () => void;
-  onTogglePrototypeTest: () => void;
   onSelectOrigin: (place: RealPlace) => void;
   onClearManualOrigin: () => void;
   onAddStopAndWait: (place: RealPlace) => void;
@@ -141,8 +132,6 @@ interface DriveCockpitSidebarProps {
   onToggleAutoActivate: () => void;
   onToggleAutoResume: () => void;
   onChangeDriveProfile: (profile: DriveProfile) => void;
-  onTogglePreviewDriving: () => void;
-  onQuickDriveIndianRoad: () => void;
   onToggleFavoritePlace: (place: RealPlace) => void;
 }
 
@@ -210,16 +199,12 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   smartEta,
   predictiveOutlook,
   smartRecommendation,
-  prototypeTestActive,
-  testSignalOverride,
-  onChangeTestSignalOverride,
   manualOrigin,
   waypoints,
   routeSummary,
   routeError,
   speedAdvisory,
   preferences,
-  previewDriving,
   tripLogs,
   tripComputer,
   incidents = [],
@@ -228,7 +213,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   onResetTripComputer,
   onRequestGps,
   onStopGps,
-  onTogglePrototypeTest,
   onSelectOrigin,
   onClearManualOrigin,
   onAddStopAndWait,
@@ -241,8 +225,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
   onToggleAutoActivate,
   onToggleAutoResume,
   onChangeDriveProfile,
-  onTogglePreviewDriving,
-  onQuickDriveIndianRoad,
   onToggleFavoritePlace,
 }) => {
   const currentPos: LatLngLiteral | null = gpsReading
@@ -435,7 +417,7 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
       <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll">
         {activeTab === 'cockpit' && (
           <div className="divide-y divide-white/[0.07]">
-            {/* 1. Physical Camera & AI Controls */}
+            {/* 1. Physical Camera & Optical CV Controls */}
             <section className="px-5 py-4 space-y-3.5" data-testid="sidebar-camera-panel">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-xs font-semibold tracking-wide text-zinc-200">
@@ -774,19 +756,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 <h2 className="font-display text-xs font-semibold tracking-wide text-zinc-200">
                   Safety &amp; Alerts
                 </h2>
-                <button
-                  type="button"
-                  onClick={onTogglePrototypeTest}
-                  aria-pressed={prototypeTestActive}
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                    prototypeTestActive
-                      ? 'text-amber-300'
-                      : 'text-zinc-500 hover:text-zinc-200'
-                  }`}
-                >
-                  <FlaskConical className="w-3 h-3" aria-hidden="true" />
-                  <span>{prototypeTestActive ? 'Stop Simulation' : 'Test Overlay'}</span>
-                </button>
               </div>
 
               <div className="grid grid-cols-3 gap-3 py-2.5 border-y border-white/[0.06]">
@@ -837,39 +806,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   </div>
                 </div>
               </div>
-
-              {prototypeTestActive && onChangeTestSignalOverride && (
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="text-zinc-500">Test Signal</span>
-                  <div className="flex items-center gap-1">
-                    {(
-                      [
-                        { id: undefined, label: 'Auto' },
-                        { id: 'off', label: 'Off' },
-                        { id: 'red', label: 'Red' },
-                        { id: 'green', label: 'Green' },
-                      ] as Array<{ id: TrafficSignalState | undefined; label: string }>
-                    ).map((opt) => {
-                      const active = testSignalOverride === opt.id;
-                      return (
-                        <button
-                          key={opt.label}
-                          type="button"
-                          onClick={() => onChangeTestSignalOverride(opt.id)}
-                          aria-pressed={active}
-                          className={`px-2 py-0.5 rounded-full font-medium cursor-pointer transition-colors ${
-                            active
-                              ? 'bg-white text-black'
-                              : 'bg-white/[0.05] text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
 
               {roadSummary.alerts.length > 0 ? (
                 <ul className="space-y-2" aria-label="Active safety alerts">
@@ -990,25 +926,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                     )}
                   </div>
 
-                  {routeSummary && routeSummary.path.length > 2 && (
-                    <button
-                      type="button"
-                      onClick={onTogglePreviewDriving}
-                      aria-pressed={previewDriving}
-                      data-testid="route-preview-btn"
-                      className={`w-full flex items-center justify-center gap-2 py-1.5 px-3 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                        previewDriving
-                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
-                          : 'bg-white/[0.04] border-white/[0.08] text-zinc-200 hover:bg-white/[0.08]'
-                      }`}
-                    >
-                      <Route className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>
-                        {previewDriving ? 'Stop Route Simulation' : 'Simulate Route Preview'}
-                      </span>
-                    </button>
-                  )}
-
                   <ul className="divide-y divide-white/[0.06]">
                     {waypoints.map((wp, idx) => {
                       const distM = currentPos ? haversineMeters(currentPos, wp.location) : null;
@@ -1088,25 +1005,6 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={onQuickDriveIndianRoad}
-                data-testid="quick-drive-road-btn"
-                className={`w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                  previewDriving
-                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
-                    : 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] text-zinc-300'
-                }`}
-              >
-                <Navigation className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
-                <span>
-                  {previewDriving
-                    ? 'Stop Simulated Route Preview'
-                    : routeSummary
-                    ? 'Simulate Active Route'
-                    : 'Demo Route Preview'}
-                </span>
-              </button>
             </section>
 
             {/* Quiet Automotive Prototype Footnote */}
@@ -1126,19 +1024,17 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 </h2>
                 <span
                   className={`text-[11px] font-mono-tabular font-medium ${
-                    gpsSourceMode === 'route_preview' || visionSource === 'prototype_test'
-                      ? 'text-amber-300'
-                      : gpsSourceMode === 'live_device'
+                    gpsSourceMode === 'live_device'
                       ? 'text-emerald-400'
+                      : gpsSourceMode === 'manual_origin'
+                      ? 'text-amber-300'
                       : 'text-zinc-500'
                   }`}
                 >
-                  {gpsSourceMode === 'route_preview'
-                    ? 'Simulated'
-                    : visionSource === 'prototype_test'
-                    ? 'Test Overlay'
-                    : gpsSourceMode === 'live_device'
+                  {gpsSourceMode === 'live_device'
                     ? 'Live GPS'
+                    : gpsSourceMode === 'manual_origin'
+                    ? 'Manual Pin'
                     : 'Standby'}
                 </span>
               </div>

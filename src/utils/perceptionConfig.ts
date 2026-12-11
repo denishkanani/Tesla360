@@ -83,7 +83,7 @@ export function resolvePerceptionEndpoints(params: {
           wsUrl: null,
           mode: 'browser_only_unconfigured',
           reason:
-            'AI perception backend URL not configured (placeholder detected); running on-device TF.js COCO-SSD.',
+            'Optical CV backend URL not configured (placeholder detected); running deterministic browser pixel CV.',
         };
       }
 

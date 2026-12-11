@@ -95,11 +95,10 @@ export type GpsAccuracyTier = 'high' | 'moderate' | 'poor' | 'none';
 
 export type VisionEngineSource =
   | 'standby'
-  | 'browser_tfjs'
-  | 'fastapi_yolo'
-  | 'prototype_test';
+  | 'browser_cv'
+  | 'fastapi_cv';
 
-export type GpsSourceMode = 'waiting' | 'live_device' | 'manual_origin' | 'route_preview';
+export type GpsSourceMode = 'waiting' | 'live_device' | 'manual_origin';
 
 export type WorldRenderMode = 'auto_real' | 'live_objects_only' | 'map_corridor';
 
@@ -172,12 +171,10 @@ export interface BlindSpotZoneStatus {
 export type PersonAuthenticityStatus =
   | 'verified_real'
   | 'uncertain_static'
-  | 'simulated_not_real'
   | 'false_positive';
 
 export type FeedRealityStatus =
   | 'real_live_camera'
-  | 'simulated_test'
   | 'standby_no_feed';
 
 export interface PersonVerificationItem {
@@ -201,7 +198,6 @@ export interface RealityVerificationSummary {
   feedSubtext: string;
   realPeopleCount: number;
   uncertainStaticPeopleCount: number;
-  simulatedPeopleCount: number;
   falsePositivePeopleCount: number;
   totalPeopleDetected: number;
   peopleHeadline: string;
@@ -222,7 +218,7 @@ export interface DetectedPerceptionObject {
   aggressiveWeave: boolean;
   riskLevel: 'nominal' | 'caution' | 'critical';
   cameraSlot: CameraSlot;
-  source: 'live_ai' | 'prototype_test';
+  source: 'live_cv';
   /** Continuous lateral road coordinate in meters (-5.4..+5.4) for crossing actors */
   lateralMeters?: number;
   /** True when a pedestrian is actively crossing across the roadway/crosswalk */
@@ -241,12 +237,12 @@ export interface DetectedPerceptionObject {
   motionScore?: number;
   /** Pixel luminance variance inside ROI (0..1) for silhouette depth contrast */
   textureVariance?: number;
-  /** Computed real-person vs simulated/static/false verification verdict */
+  /** Computed real-person vs static/false verification verdict */
   authenticity?: PersonAuthenticityStatus;
   /** Plain-language explanation for the verification verdict */
   authenticityReason?: string;
-  /** Original raw COCO/YOLO class name for real-world physical objects (e.g., chair, laptop, stop sign) */
-  rawCocoClass?: string;
+  /** Original raw class/region label for detected road objects */
+  rawObjectLabel?: string;
   /** Persistent multi-frame object tracker ID (e.g., trk-1) */
   trackId?: string;
   /** 1-sigma propagated distance uncertainty in meters (±m) */
@@ -343,6 +339,7 @@ export interface AlternateRouteOption {
   distanceMeters: number;
   durationMillis: number;
   staticDurationMillis: number | null;
+  path?: LatLngLiteral[];
 }
 
 export interface RouteStepItem {
@@ -354,7 +351,7 @@ export interface RouteStepItem {
   staticDurationMillis: number | null;
   startLocation: LatLngLiteral | null;
   endLocation: LatLngLiteral | null;
-  trafficLevel: TrafficDensityLevel;
+  trafficLevel: TrafficDensityLevel | 'unknown';
 }
 
 export interface RouteSummary {
@@ -374,7 +371,7 @@ export interface LiveRoadContext {
   city: string | null;
   formattedAddress: string | null;
   nearbyLandmarks: string[];
-  source: 'google_geocoder' | 'unavailable';
+  source: 'nominatim_osm' | 'google_geocoder' | 'unavailable';
   updatedAt: number | null;
 }
 

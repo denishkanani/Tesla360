@@ -3,7 +3,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import {
   attachUser,
   createSession,
@@ -16,7 +15,7 @@ import {
   verifyAdminPasscode,
   verifyPassword,
   type AuthedRequest,
-} from './server/auth';
+} from './server/auth.ts';
 import {
   getDb,
   getPlatformSettings,
@@ -29,17 +28,35 @@ import {
   type VehicleIndiaAvailability,
   type VehiclePriceStatus,
   type VehicleRecord,
-} from './server/db';
-import { classifyRoadDamageAndPriority, type RoadDamageType, type TrafficVolumeTier } from './src/utils/roadQualityEngine';
-import { generateCarAssistantReply, type AssistantChatTurn } from './server/ai';
+} from './server/db.ts';
+import { classifyRoadDamageAndPriority, type RoadDamageType, type TrafficVolumeTier } from './src/utils/roadQualityEngine.ts';
+import {
+  generateDeterministicAdvisorReply,
+  type AdvisorChatTurn,
+} from './server/advisor.ts';
+import {
+  OsmTimeoutError,
+  fetchNearbyBuildingsOverpass,
+  fetchNearbyChargersOverpass,
+  fetchOsrmRoute,
+  reverseGeocodeNominatim,
+  searchPlacesNominatim,
+} from './server/osm.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Sliding-window in-memory rate limiter for auth & AI endpoints
+// Sliding-window in-memory rate limiter with periodic key pruning
 const rateBuckets = new Map<string, number[]>();
 function isRateLimited(bucketKey: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
+  if (rateBuckets.size > 500) {
+    for (const [k, timestamps] of rateBuckets.entries()) {
+      const active = timestamps.filter((ts) => now - ts < windowMs);
+      if (active.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, active);
+    }
+  }
   const list = (rateBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
   if (list.length >= maxRequests) {
     rateBuckets.set(bucketKey, list);
@@ -48,6 +65,55 @@ function isRateLimited(bucketKey: string, maxRequests: number, windowMs: number)
   list.push(now);
   rateBuckets.set(bucketKey, list);
   return false;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '0.0.0.0']);
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return true;
+  }
+}
+
+function resolveServerPerceptionTarget(): {
+  internalHealthUrl: string | null;
+  publicWsUrl: string | null;
+} {
+  const envInternal = (process.env.PERCEPTION_INTERNAL_URL ?? '').trim().replace(/\/+$/, '');
+  const envPublicWs = (process.env.PERCEPTION_PUBLIC_WS_URL ?? '').trim();
+
+  if (IS_PROD) {
+    if (!envInternal || !envPublicWs) {
+      return { internalHealthUrl: null, publicWsUrl: null };
+    }
+    try {
+      const parsedInternal = new URL(envInternal);
+      const parsedPublicWs = new URL(envPublicWs);
+      if (
+        (parsedInternal.protocol !== 'http:' && parsedInternal.protocol !== 'https:') ||
+        parsedPublicWs.protocol !== 'wss:' ||
+        isLoopbackUrl(envPublicWs)
+      ) {
+        return { internalHealthUrl: null, publicWsUrl: null };
+      }
+      return {
+        internalHealthUrl: `${parsedInternal.toString().replace(/\/+$/, '')}/api/health`,
+        publicWsUrl: parsedPublicWs.toString(),
+      };
+    } catch {
+      return { internalHealthUrl: null, publicWsUrl: null };
+    }
+  }
+
+  // Local development convenience fallback (never used when NODE_ENV=production)
+  const devBase = envInternal || 'http://127.0.0.1:8000';
+  const devWs = envPublicWs || 'ws://127.0.0.1:8000/ws/perception';
+  return {
+    internalHealthUrl: `${devBase.replace(/\/+$/, '')}/api/health`,
+    publicWsUrl: devWs,
+  };
 }
 
 function cleanText(raw: unknown, maxLen: number): string {
@@ -217,10 +283,15 @@ async function startServer() {
     next();
   });
 
-  // Explicit allowlisted CORS only (never wildcard on authenticated routes)
+  // Explicit allowlisted CORS only (never default to localhost in production)
+  const rawCors = (process.env.TESLA360_ALLOWED_ORIGINS ?? '').trim();
+  const appUrlOrigin = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
+  const defaultCors = IS_PROD ? '' : 'http://localhost:3000,http://127.0.0.1:3000';
   const allowedOrigins = new Set(
-    (process.env.TESLA360_ALLOWED_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000')
-      .split(',')
+    [
+      ...(rawCors || defaultCors).split(','),
+      appUrlOrigin,
+    ]
       .map((s) => s.trim())
       .filter(Boolean)
   );
@@ -252,9 +323,210 @@ async function startServer() {
       service: 'Tesla360 Automotive Platform API',
       uptimeSeconds: Math.round((Date.now() - bootedAt) / 1000),
       database: { engine: 'SQLite WAL', vehicles: vehicleCount, users: userCount },
-      aiAssistantReady: Boolean((process.env.GEMINI_API_KEY ?? '').trim()),
+      deterministicAdvisorReady: true,
+      advisorEngine: 'deterministic_rule_based_v1',
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // 1b. Optional Python Optical CV Perception Backend Probe (environment-configured in prod; never leaks 127.0.0.1)
+  app.get('/api/perception/status', async (_req, res) => {
+    const target = resolveServerPerceptionTarget();
+    if (!target.internalHealthUrl || !target.publicWsUrl) {
+      res.json({
+        available: false,
+        healthUrl: null,
+        wsUrl: null,
+        message: 'Optical CV Perception Backend Not Connected',
+      });
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 450);
+    try {
+      const probe = await fetch(target.internalHealthUrl, { signal: ctrl.signal });
+      if (probe.ok) {
+        res.json({
+          available: true,
+          healthUrl: IS_PROD ? null : target.internalHealthUrl,
+          wsUrl: target.publicWsUrl,
+          message: 'Connected to OpenCV Perception backend',
+        });
+        return;
+      }
+    } catch {
+      // Optional Python FastAPI backend is not running
+    } finally {
+      clearTimeout(timer);
+    }
+    res.json({
+      available: false,
+      healthUrl: null,
+      wsUrl: null,
+      message: 'Optical CV Perception Backend Not Connected',
+    });
+  });
+
+  // 1c. Free OpenStreetMap Nominatim, Overpass & OSRM Routes (Rate-limited & Cached)
+  app.get('/api/osm/search', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`osm-search:${ip}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Place search rate limit reached. Please pause briefly.' });
+      return;
+    }
+    const query = cleanText(req.query.q, 120);
+    if (query.length < 3) {
+      res.json({ places: [] });
+      return;
+    }
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const biasCenter =
+      Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lng) && lng >= -180 && lng <= 180
+        ? { lat, lng }
+        : null;
+    try {
+      const places = await searchPlacesNominatim({ query, biasCenter });
+      res.json({ places });
+    } catch (err) {
+      const status = err instanceof OsmTimeoutError ? 504 : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Nominatim search temporarily unavailable.',
+        places: [],
+      });
+    }
+  });
+
+  app.get('/api/osm/reverse', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`osm-reverse:${ip}`, 45, 60_000)) {
+      res.status(429).json({ error: 'Reverse geocoding rate limit reached. Please pause briefly.' });
+      return;
+    }
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+    try {
+      const context = await reverseGeocodeNominatim(lat, lng);
+      res.json({ context });
+    } catch (err) {
+      const status = err instanceof OsmTimeoutError ? 504 : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Nominatim reverse geocode unavailable.',
+      });
+    }
+  });
+
+  app.get('/api/osm/chargers', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`osm-chargers:${ip}`, 20, 60_000)) {
+      res.status(429).json({ error: 'EV charger lookup rate limit reached. Please pause briefly.', chargers: [] });
+      return;
+    }
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+    try {
+      const chargers = await fetchNearbyChargersOverpass(lat, lng);
+      res.json({ chargers });
+    } catch (err) {
+      const status = err instanceof OsmTimeoutError ? 504 : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'OpenStreetMap Overpass EV charger lookup unavailable.',
+        chargers: [],
+      });
+    }
+  });
+
+  app.get('/api/osm/buildings', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`osm-buildings:${ip}`, 20, 60_000)) {
+      res.status(429).json({ error: 'Building lookup rate limit reached. Please pause briefly.', buildings: [] });
+      return;
+    }
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+    try {
+      const buildings = await fetchNearbyBuildingsOverpass(lat, lng);
+      res.json({ buildings });
+    } catch (err) {
+      const status = err instanceof OsmTimeoutError ? 504 : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'OpenStreetMap Overpass building lookup unavailable.',
+        buildings: [],
+      });
+    }
+  });
+
+  app.post('/api/osm/route', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`osm-route:${ip}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Routing rate limit reached. Please pause briefly.' });
+      return;
+    }
+    const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+    if (rawPoints.length < 2 || rawPoints.length > 10) {
+      res.status(400).json({ error: 'Provide between 2 and 10 route coordinates.' });
+      return;
+    }
+    const points: Array<{ lat: number; lng: number }> = [];
+    for (const pt of rawPoints) {
+      const lat = Number(pt?.lat);
+      const lng = Number(pt?.lng);
+      if (
+        !Number.isFinite(lat) ||
+        lat < -90 ||
+        lat > 90 ||
+        !Number.isFinite(lng) ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        res.status(400).json({ error: 'Every route point must have valid lat and lng coordinates.' });
+        return;
+      }
+      points.push({ lat, lng });
+    }
+    try {
+      const route = await fetchOsrmRoute(points);
+      res.json({ route });
+    } catch (err) {
+      const status = err instanceof OsmTimeoutError ? 504 : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'OSRM routing service unavailable.',
+      });
+    }
   });
 
   // 2. Structured REST API Documentation
@@ -265,13 +537,13 @@ async function startServer() {
         title: 'Tesla360 Automotive Experience Platform API',
         version: '2.0.0',
         description:
-          'Full-stack EV discovery, Gemini AI Car Assistant, customer favorites & comparison history, analytics, and RBAC admin management.',
+          'Full-stack EV discovery, deterministic rule-based EV & DTC advisor, customer favorites & comparison history, analytics, and RBAC admin management.',
       },
       endpoints: [
-        { method: 'GET', path: '/api/health', auth: 'Public', summary: 'Server, SQLite, and Gemini health metrics' },
+        { method: 'GET', path: '/api/health', auth: 'Public', summary: 'Server, SQLite, and deterministic advisor health metrics' },
         { method: 'GET', path: '/api/vehicles', auth: 'Public', summary: 'List all EVs with optional search & bodyStyle filter' },
         { method: 'POST', path: '/api/vehicles/:id/view', auth: 'Public', summary: 'Record vehicle discovery view for analytics' },
-        { method: 'POST', path: '/api/ai/assistant', auth: 'Public (Rate-limited)', summary: 'Ask Gemini AI Car Assistant about EVs, range, charging, and maintenance' },
+        { method: 'POST', path: '/api/advisor/query', auth: 'Public (Rate-limited)', summary: 'Query deterministic rule-based EV range, charging, maintenance, and OBD-II DTC advisor' },
         { method: 'POST', path: '/api/auth/register', auth: 'Public', summary: 'Register customer account (scrypt hashed password)' },
         { method: 'POST', path: '/api/auth/login', auth: 'Public', summary: 'Sign in and receive Bearer session token' },
         { method: 'GET', path: '/api/auth/me', auth: 'Bearer', summary: 'Fetch active authenticated profile & role' },
@@ -509,21 +781,21 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 5. Server-Side Gemini AI Car Assistant
-  app.post('/api/ai/assistant', async (req, res) => {
+  // 5. Server-Side Deterministic Rule-Based EV & DTC Advisor
+  app.post('/api/advisor/query', (req, res) => {
     const ip = req.ip || 'unknown';
-    if (isRateLimited(`ai:${ip}`, 20, 60_000)) {
-      res.status(429).json({ error: 'AI assistant rate limit reached. Please wait a moment.' });
+    if (isRateLimited(`advisor:${ip}`, 40, 60_000)) {
+      res.status(429).json({ error: 'Advisor rate limit reached. Please wait a moment.' });
       return;
     }
     const question = cleanText(req.body?.question, 800);
     if (question.length < 2) {
-      res.status(400).json({ error: 'Please ask a question about any EV, range, or maintenance.' });
+      res.status(400).json({ error: 'Please enter a question about an EV, range, maintenance, or DTC code.' });
       return;
     }
 
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
-    const history: AssistantChatTurn[] = rawHistory
+    const history: AdvisorChatTurn[] = rawHistory
       .slice(-6)
       .map((item: unknown) => {
         const obj = item as { role?: unknown; content?: unknown };
@@ -532,32 +804,27 @@ async function startServer() {
           content: cleanText(obj?.content, 600),
         };
       })
-      .filter((h: AssistantChatTurn) => h.content.length > 0);
+      .filter((h: AdvisorChatTurn) => h.content.length > 0);
 
     const rows = db
       .prepare('SELECT * FROM vehicles ORDER BY is_featured DESC, views_count DESC')
       .all() as Array<Record<string, unknown>>;
     const vehicles = rows.map(mapVehicleRow);
+    const settings = getPlatformSettings();
 
-    try {
-      const result = await generateCarAssistantReply({
-        question,
-        history,
-        vehicles,
-        context: req.body?.context,
-      });
-      logAnalyticsEvent(
-        'ai_question',
-        req.body?.context?.selectedVehicleId ? cleanText(req.body.context.selectedVehicleId, 80) : null,
-        question.slice(0, 120)
-      );
-      res.json(result);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach Gemini AI service right now.';
-      const statusCode = message.includes('GEMINI_API_KEY') ? 503 : 502;
-      res.status(statusCode).json({ error: message });
-    }
+    const result = generateDeterministicAdvisorReply({
+      question,
+      history,
+      vehicles,
+      context: req.body?.context,
+      electricityRateInrPerKwh: settings.electricityRateInrPerKwh,
+    });
+    logAnalyticsEvent(
+      'advisor_query',
+      req.body?.context?.selectedVehicleId ? cleanText(req.body.context.selectedVehicleId, 80) : null,
+      question.slice(0, 120)
+    );
+    res.json(result);
   });
 
   // 6. Customer Dashboard Persistence (Favorites & Comparison History)
@@ -1071,9 +1338,9 @@ async function startServer() {
       db.prepare('SELECT COUNT(*) as cnt FROM favorites').get() as { cnt: number }
     ).cnt;
     const totalUsers = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt;
-    const totalAiQuestions = (
+    const totalAdvisorQueries = (
       db
-        .prepare("SELECT COUNT(*) as cnt FROM analytics_events WHERE event_type = 'ai_question'")
+        .prepare("SELECT COUNT(*) as cnt FROM analytics_events WHERE event_type IN ('advisor_query', 'ai_question')")
         .get() as { cnt: number }
     ).cnt;
 
@@ -1114,7 +1381,7 @@ async function startServer() {
         totalFavorites,
         totalComparisons,
         totalUsers,
-        totalAiQuestions,
+        totalAdvisorQueries,
       },
       vehicleInterest: vehicles.slice(0, 8).map((v) => ({
         id: v.id,
@@ -1312,8 +1579,9 @@ async function startServer() {
     res.json({ settings: getPlatformSettings() });
   });
 
-  // Mount Vite Dev Middleware or Production Static Files
+  // Mount Vite Dev Middleware dynamically ONLY in development mode
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

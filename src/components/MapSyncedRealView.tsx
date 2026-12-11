@@ -1,6 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Map as GoogleMap, useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
-import { Compass, Eye, Layers, MapPin, Navigation, Zap } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Circle,
+  MapContainer,
+  Marker,
+  TileLayer,
+  useMap,
+  useMapEvents,
+} from 'react-leaflet';
+import L from 'leaflet';
+import { Compass, Eye, Layers, MapPin, Zap } from 'lucide-react';
 import type { EvChargingStation } from '../types/platform';
 import type { LatLngLiteral, LiveRoadContext, PassByTrackerState } from '../types/trip';
 
@@ -12,31 +20,68 @@ interface MapSyncedRealViewProps {
   passByState?: PassByTrackerState;
   nearestCharger?: EvChargingStation | null;
   onSyncLocationFromStreetView?: (pos: LatLngLiteral, headingDeg: number) => void;
-  onQuickStartDemo?: () => void;
 }
 
-const DEFAULT_SYNC_SPOT: LatLngLiteral = { lat: 12.9756, lng: 77.6066 }; // MG Road, Bengaluru
+const INDIA_OVERVIEW_CENTER: LatLngLiteral = { lat: 20.5937, lng: 78.9629 };
 
-const AerialSyncCamera: React.FC<{ position: LatLngLiteral; headingDeg: number }> = ({
-  position,
-  headingDeg,
-}) => {
-  const map = useMap('main-aerial-sync');
+const SyncResizeObserver: React.FC = () => {
+  const map = useMap();
   useEffect(() => {
-    if (!map) return;
-    map.panTo(position);
-    map.setZoom(19);
-    map.setTilt(45);
-    map.setHeading(headingDeg);
-  }, [map, position.lat, position.lng, headingDeg]);
+    const container = map.getContainer();
+    const target = container.parentElement ?? container;
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ pan: false });
+    });
+    ro.observe(target);
+    const t = window.setTimeout(() => map.invalidateSize({ pan: false }), 120);
+    return () => {
+      window.clearTimeout(t);
+      ro.disconnect();
+    };
+  }, [map]);
   return null;
 };
 
+const SyncMapFollower: React.FC<{
+  center: LatLngLiteral;
+  zoom: number;
+}> = ({ center, zoom }) => {
+  const map = useMap();
+  useEffect(() => {
+    map.setView([center.lat, center.lng], zoom, { animate: true });
+  }, [map, center.lat, center.lng, zoom]);
+  return null;
+};
+
+const SyncMapClickHandler: React.FC<{
+  headingDeg: number;
+  onSync?: (pos: LatLngLiteral, headingDeg: number) => void;
+}> = ({ headingDeg, onSync }) => {
+  useMapEvents({
+    click(ev) {
+      if (onSync) {
+        onSync({ lat: ev.latlng.lat, lng: ev.latlng.lng }, headingDeg);
+      }
+    },
+  });
+  return null;
+};
+
+function createSyncHeadingIcon(headingDeg: number): L.DivIcon {
+  return L.divIcon({
+    className: 'tesla360-leaflet-marker',
+    iconSize: [38, 38],
+    iconAnchor: [19, 19],
+    html: `<div style="width:38px;height:38px;border-radius:9999px;display:flex;align-items:center;justify-content:center;background:#2563EB;border:2px solid #FFFFFF;color:#FFFFFF;box-shadow:0 6px 20px rgba(37,99,235,0.45);transform:rotate(${Math.round(
+      headingDeg
+    )}deg);"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2L4.5 20.29l.71.71L12 18l6.79 3 .71-.71z"/></svg></div>`,
+  });
+}
+
 /**
- * 1:1 Map-to-Main-Screen Real View ("Same-to-Same" sync):
- * Displays real Google Street View imagery locked 1-to-1 to the exact road,
- * coordinates, and driving heading shown on the Google Map — with instant
- * 1:1 Tilted Satellite Aerial view toggle or fallback when Street View is unavailable.
+ * 1:1 Map-Synced Tactical OpenStreetMap View:
+ * Locks Leaflet street-corridor framing directly to the active browser GPS fix or manual fallback pin,
+ * rendering Nominatim road context, nearby OSM EV chargers, and click-to-sync coordinates.
  */
 export const MapSyncedRealView: React.FC<MapSyncedRealViewProps> = ({
   position,
@@ -46,168 +91,81 @@ export const MapSyncedRealView: React.FC<MapSyncedRealViewProps> = ({
   passByState,
   nearestCharger,
   onSyncLocationFromStreetView,
-  onQuickStartDemo,
 }) => {
-  const streetViewLib = useMapsLibrary('streetView');
-  const panoContainerRef = useRef<HTMLDivElement | null>(null);
-  const panoramaRef = useRef<google.maps.StreetViewPanorama | null>(null);
-  const svServiceRef = useRef<google.maps.StreetViewService | null>(null);
-  const syncCallbackRef = useRef(onSyncLocationFromStreetView);
-  syncCallbackRef.current = onSyncLocationFromStreetView;
-  const lastQueriedKeyRef = useRef<string>('');
-  const suppressEmitRef = useRef(false);
+  const [zoomMode, setZoomMode] = useState<'street' | 'corridor'>('street');
+  const activeCenter = position ?? INDIA_OVERVIEW_CENTER;
+  const targetZoom = position ? (zoomMode === 'street' ? 18 : 16) : 5;
 
-  const [viewType, setViewType] = useState<'streetview' | 'aerial'>('streetview');
-  const [svStatus, setSvStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
-  const [panoDesc, setPanoDesc] = useState<string | null>(null);
-
-  const activePos = position ?? DEFAULT_SYNC_SPOT;
-  const posKey = `${activePos.lat.toFixed(4)},${activePos.lng.toFixed(4)}`;
-
-  useEffect(() => {
-    if (viewType !== 'streetview') return;
-    if (!streetViewLib || !panoContainerRef.current) return;
-
-    if (!svServiceRef.current) {
-      svServiceRef.current = new streetViewLib.StreetViewService();
-    }
-
-    if (!panoramaRef.current) {
-      const pano = new streetViewLib.StreetViewPanorama(panoContainerRef.current, {
-        position: activePos,
-        pov: { heading: headingDeg, pitch: 2 },
-        zoom: 1,
-        addressControl: false,
-        showRoadLabels: true,
-        linksControl: true,
-        panControl: true,
-        zoomControl: false,
-        fullscreenControl: false,
-        motionTracking: false,
-        motionTrackingControl: false,
-      });
-
-      pano.addListener('position_changed', () => {
-        if (suppressEmitRef.current) return;
-        const next = pano.getPosition();
-        if (!next) return;
-        const pov = pano.getPov();
-        syncCallbackRef.current?.(
-          { lat: next.lat(), lng: next.lng() },
-          Math.round(((pov?.heading ?? 0) + 360) % 360)
-        );
-      });
-
-      panoramaRef.current = pano;
-    }
-
-    if (lastQueriedKeyRef.current === posKey) {
-      panoramaRef.current.setPov({ heading: headingDeg, pitch: 2 });
-      return;
-    }
-
-    let cancelled = false;
-    lastQueriedKeyRef.current = posKey;
-    setSvStatus('loading');
-
-    svServiceRef.current
-      .getPanorama({
-        location: activePos,
-        radius: 120,
-        preference: streetViewLib.StreetViewPreference.NEAREST,
-      })
-      .then(({ data }) => {
-        if (cancelled) return;
-        if (data?.location?.latLng && panoramaRef.current) {
-          suppressEmitRef.current = true;
-          panoramaRef.current.setPano(data.location.pano);
-          panoramaRef.current.setPov({ heading: headingDeg, pitch: 2 });
-          setPanoDesc(data.location.description || data.location.shortDescription || null);
-          setSvStatus('ready');
-          window.setTimeout(() => {
-            suppressEmitRef.current = false;
-          }, 250);
-        } else {
-          setSvStatus('unavailable');
-        }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setSvStatus('unavailable');
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [streetViewLib, posKey, headingDeg, viewType]);
-
-  // Clean up panorama if switching away from streetview
-  useEffect(() => {
-    return () => {
-      panoramaRef.current = null;
-      lastQueriedKeyRef.current = '';
-    };
-  }, [viewType]);
+  const headingIcon = useMemo(() => createSyncHeadingIcon(headingDeg), [headingDeg]);
 
   const activeRoad =
     passByState?.currentRoadName ??
     liveRoadContext?.roadName ??
-    panoDesc ??
-    'Mahatma Gandhi Road, Bengaluru';
-
-  const showAerialFallback = viewType === 'aerial' || svStatus === 'unavailable';
+    (position ? 'OpenStreetMap Street Corridor' : 'Awaiting Live GPS or Manual Pin');
 
   return (
     <div
       className="relative w-full h-full bg-[#0B0D11] overflow-hidden"
       data-testid="map-synced-real-view"
-      data-sync-mode={showAerialFallback ? 'aerial' : 'streetview'}
+      data-sync-mode={zoomMode}
     >
-      {/* Real Google Street View Panorama (Exact 1:1 Street Sync) */}
-      <div
-        ref={panoContainerRef}
-        className={`w-full h-full ${showAerialFallback ? 'hidden' : 'block'}`}
-        aria-label="Live Google Street View synchronized 1-to-1 with the Google Map"
-      />
+      <MapContainer
+        center={[activeCenter.lat, activeCenter.lng]}
+        zoom={targetZoom}
+        minZoom={3}
+        maxZoom={19}
+        zoomControl={false}
+        className="w-full h-full z-0 bg-[#0B0D11]"
+      >
+        <TileLayer
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+          maxZoom={19}
+        />
+        <SyncResizeObserver />
+        <SyncMapFollower center={activeCenter} zoom={targetZoom} />
+        <SyncMapClickHandler headingDeg={headingDeg} onSync={onSyncLocationFromStreetView} />
 
-      {/* 1:1 Tilted Satellite Hybrid Aerial View (Explicit Toggle or Auto Fallback) */}
-      {showAerialFallback && (
-        <div className="w-full h-full">
-          <GoogleMap
-            id="main-aerial-sync"
-            mapId="DEMO_MAP_ID"
-            defaultCenter={activePos}
-            defaultZoom={19}
-            mapTypeId="hybrid"
-            disableDefaultUI
-            gestureHandling="greedy"
-            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-            className="w-full h-full"
-          >
-            <AerialSyncCamera position={activePos} headingDeg={headingDeg} />
-          </GoogleMap>
-        </div>
-      )}
+        {position && (
+          <>
+            <Circle
+              center={[position.lat, position.lng]}
+              radius={35}
+              pathOptions={{
+                color: '#38BDF8',
+                fillColor: '#38BDF8',
+                fillOpacity: 0.14,
+                weight: 1.5,
+              }}
+            />
+            <Marker position={[position.lat, position.lng]} icon={headingIcon} zIndexOffset={400} />
+          </>
+        )}
+      </MapContainer>
 
       {/* Top-Left Real-Time Map Sync Telemetry HUD */}
-      <div className="absolute top-3 left-3 z-20 max-w-[65%] sm:max-w-xs pointer-events-none flex flex-col gap-1.5">
+      <div className="absolute top-3 left-3 z-[400] max-w-[65%] sm:max-w-xs pointer-events-none flex flex-col gap-1.5">
         <div className="bg-[#0B0F18]/92 border border-[#253147] rounded-xl px-3.5 py-2.5 shadow-lg">
           <div className="flex items-center gap-2 text-[11px] font-semibold text-white">
             <Eye className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" aria-hidden="true" />
-            <span className="truncate">1:1 Map-Synced Real View</span>
+            <span className="truncate">1:1 OSM Street Sync</span>
           </div>
           <div className="flex items-center gap-1.5 text-[11px] text-slate-200 mt-1 truncate">
             <MapPin className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
             <span className="truncate font-medium">{activeRoad}</span>
           </div>
           <div className="flex items-center gap-2 text-[10px] font-mono-tabular text-slate-400 mt-1">
-            <span>{Math.round(speedKmh)} km/h</span>
+            <span>{position ? `${Math.round(speedKmh)} km/h` : '-- km/h'}</span>
             <span aria-hidden="true">·</span>
-            <span>HDG {Math.round(headingDeg)}°</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {activePos.lat.toFixed(4)}, {activePos.lng.toFixed(4)}
-            </span>
+            <span>{position ? `HDG ${Math.round(headingDeg)}°` : 'No fix'}</span>
+            {position && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {position.lat.toFixed(4)}, {position.lng.toFixed(4)}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -229,53 +187,37 @@ export const MapSyncedRealView: React.FC<MapSyncedRealViewProps> = ({
         )}
       </div>
 
-      {/* Top-Right Street View vs Satellite Aerial Sync Switcher */}
-      <div className="absolute top-3 right-3 z-20 flex items-center gap-1 bg-[#0D1119]/92 border border-[#232A38] p-1 rounded-lg">
+      {/* Top-Right Street Detail vs Corridor Zoom Switcher */}
+      <div className="absolute top-3 right-3 z-[400] flex items-center gap-1 bg-[#0D1119]/92 border border-[#232A38] p-1 rounded-lg">
         <button
           type="button"
-          onClick={() => setViewType('streetview')}
-          aria-pressed={!showAerialFallback}
+          onClick={() => setZoomMode('street')}
+          aria-pressed={zoomMode === 'street'}
           className={`inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-            !showAerialFallback
-              ? 'bg-[#2563EB] text-white'
-              : 'text-slate-300 hover:text-white'
+            zoomMode === 'street' ? 'bg-[#2563EB] text-white' : 'text-slate-300 hover:text-white'
           }`}
         >
           <Compass className="w-3 h-3" aria-hidden="true" />
-          <span>Street View</span>
+          <span>Street 18x</span>
         </button>
         <button
           type="button"
-          onClick={() => setViewType('aerial')}
-          aria-pressed={showAerialFallback}
+          onClick={() => setZoomMode('corridor')}
+          aria-pressed={zoomMode === 'corridor'}
           className={`inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-            showAerialFallback
-              ? 'bg-[#2563EB] text-white'
-              : 'text-slate-300 hover:text-white'
+            zoomMode === 'corridor' ? 'bg-[#2563EB] text-white' : 'text-slate-300 hover:text-white'
           }`}
         >
           <Layers className="w-3 h-3" aria-hidden="true" />
-          <span>Satellite 3D</span>
+          <span>Corridor 16x</span>
         </button>
       </div>
 
-      {/* Bottom Hint Bar (offset above Google attribution bar) */}
-      <div className="absolute bottom-8 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+      {/* Bottom Hint Bar */}
+      <div className="absolute bottom-8 left-3 right-3 z-[400] flex items-center justify-between gap-2 pointer-events-none">
         <div className="bg-[#0B0F18]/90 border border-[#232B3B] rounded-lg px-2.5 py-1.5 text-[10px] text-slate-300">
-          {svStatus === 'unavailable' && viewType === 'streetview'
-            ? 'Street View unavailable at this exact pin · Showing live Satellite 3D sync'
-            : 'Click any road on the Google Map to sync this real-world view 1-to-1'}
+          Click anywhere on the OpenStreetMap view to set a manual pin without simulating fake GPS
         </div>
-        {!position && onQuickStartDemo && (
-          <button
-            type="button"
-            onClick={onQuickStartDemo}
-            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-[11px] font-medium text-white whitespace-nowrap cursor-pointer shadow"
-          >
-            <Navigation className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Drive MG Road Live</span>
-          </button>
-        )}
       </div>
     </div>
   );

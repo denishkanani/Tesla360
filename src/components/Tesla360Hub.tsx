@@ -59,7 +59,7 @@ interface Tesla360HubProps {
 
 const HUB_TABS: Array<{ id: HubSectionTab; label: string; icon: React.ReactNode }> = [
   { id: 'discover', label: 'Discover & 360°', icon: <Car className="w-3.5 h-3.5" /> },
-  { id: 'assistant', label: 'AI & Voice', icon: <Bot className="w-3.5 h-3.5" /> },
+  { id: 'assistant', label: 'EV Advisor & Voice', icon: <Bot className="w-3.5 h-3.5" /> },
   { id: 'range_health', label: 'Range & Service', icon: <BatteryCharging className="w-3.5 h-3.5" /> },
   { id: 'compare', label: 'Compare EVs', icon: <GitCompare className="w-3.5 h-3.5" /> },
   { id: 'chargers', label: 'EV Charging', icon: <Zap className="w-3.5 h-3.5" /> },

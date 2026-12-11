@@ -48,9 +48,9 @@ export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
             <span>EV Charging Locator</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Nearby charging stations via Google Maps Places around{' '}
+            Nearby charging stations via OpenStreetMap Overpass around{' '}
             <span className="text-slate-200 font-medium">{activeLocationLabel}</span>. Connector power
-            & port availability are shown strictly when verified by the data provider.
+            &amp; port availability are shown strictly when tagged in OpenStreetMap.
           </p>
         </div>
 
@@ -157,7 +157,7 @@ export const EvChargingPanel: React.FC<EvChargingPanelProps> = ({
                       </div>
                     ) : (
                       <div className="text-[10px] text-slate-400">
-                        Google Places did not return live connector specs for this station; verify plug
+                        OpenStreetMap did not include connector specs for this station; verify plug
                         compatibility before arrival.
                       </div>
                     )}

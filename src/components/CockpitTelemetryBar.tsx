@@ -25,7 +25,6 @@ interface CockpitTelemetryBarProps {
   detectedObjects: DetectedPerceptionObject[];
   laneDetected: boolean;
   lastDetectionAt: number | null;
-  previewDriving: boolean;
 }
 
 export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
@@ -35,11 +34,9 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
   lastGpsUpdatedAt,
   onRequestGps,
   cameraStatus,
-  visionSource,
   detectedObjects,
   laneDetected,
   lastDetectionAt,
-  previewDriving,
 }) => {
   const vehicleCount = detectedObjects.filter((o) =>
     ['car', 'truck', 'bus', 'motorcycle', 'auto_rickshaw', 'bicycle', 'emergency_vehicle'].includes(
@@ -96,9 +93,6 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
               {gpsReading ? gpsReading.speedKmh : '--'}
             </span>
             <span className="text-xs font-medium text-zinc-500">km/h</span>
-            {previewDriving && !gpsReading && (
-              <span className="text-[10px] font-medium text-amber-300 ml-1">Sim</span>
-            )}
           </div>
         </div>
 
@@ -195,7 +189,7 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
           </div>
         </div>
 
-        {/* 5. Camera AI Detection Count & Lane Status */}
+        {/* 5. Camera CV Detection Count & Lane Status */}
         <div className="col-span-2 sm:col-span-1 min-w-0 lg:border-l lg:border-white/[0.08] lg:pl-5">
           <div className="text-[11px] font-medium text-zinc-500">Perception</div>
           <div
@@ -208,9 +202,7 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
             </span>
           </div>
           <div className="text-[11px] text-zinc-500 font-mono-tabular truncate mt-0.5">
-            {visionSource === 'prototype_test'
-              ? 'Simulated overlay'
-              : cameraStatus === 'live'
+            {cameraStatus === 'live'
               ? `${laneDetected ? 'Lane locked' : 'Scanning lanes'} · ${formatSensorClock(lastDetectionAt)}`
               : 'Camera standby'}
           </div>

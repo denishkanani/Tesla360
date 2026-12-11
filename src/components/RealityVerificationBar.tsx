@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
-  FlaskConical,
   LayoutGrid,
   RotateCcw,
   ShieldAlert,
@@ -73,15 +72,11 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
   const feedTone =
     summary.feedStatus === 'real_live_camera'
       ? 'text-emerald-400'
-      : summary.feedStatus === 'simulated_test'
-      ? 'text-amber-300'
       : 'text-slate-400';
 
   const peopleTone =
     summary.realPeopleCount > 0
       ? 'text-emerald-300'
-      : summary.simulatedPeopleCount > 0
-      ? 'text-rose-300'
       : summary.uncertainStaticPeopleCount > 0
       ? 'text-amber-300'
       : 'text-slate-400';
@@ -96,8 +91,6 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
         <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] leading-tight">
           {summary.feedStatus === 'real_live_camera' ? (
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-          ) : summary.feedStatus === 'simulated_test' ? (
-            <FlaskConical className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
           ) : (
             <Eye className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
           )}
@@ -169,7 +162,7 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
               {[
                 {
                   id: 'cam',
-                  label: 'Camera AI',
+                  label: 'Camera CV',
                   active: cameraScreenVisible,
                   onClick: onToggleCameraScreen,
                 },
@@ -211,7 +204,7 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Adjustable Screen Proportions, 3D Camera Angle & AI Verification Thresholds */}
+          {/* Row 2: Adjustable Screen Proportions, 3D Camera Angle & CV Verification Thresholds */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {showDualSplitControl && (
               <div className="space-y-1">
@@ -389,15 +382,14 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
                 <span>People Real-vs-Not Verification ({summary.totalPeopleDetected})</span>
               </span>
               <span className="text-[10px] font-mono-tabular text-slate-400">
-                Real: {summary.realPeopleCount} · Static: {summary.uncertainStaticPeopleCount} · Sim:{' '}
-                {summary.simulatedPeopleCount}
+                Real: {summary.realPeopleCount} · Static: {summary.uncertainStaticPeopleCount} · Check:{' '}
+                {summary.falsePositivePeopleCount}
               </span>
             </div>
 
             {summary.peopleChecks.length === 0 ? (
               <p className="text-[10px] text-slate-500 py-1">
-                No people currently detected. Start your device camera to check real people live, or run
-                Prototype Test to inspect how simulated people are flagged as Not Real.
+                No people currently detected. Start your device camera to inspect live surroundings.
               </p>
             ) : (
               <div className="space-y-1 max-h-24 overflow-y-auto pr-1" data-testid="people-verification-list">
@@ -405,8 +397,6 @@ export const RealityVerificationBar: React.FC<RealityVerificationBarProps> = ({
                   const statusColor =
                     person.status === 'verified_real'
                       ? 'text-emerald-400'
-                      : person.status === 'simulated_not_real'
-                      ? 'text-rose-300'
                       : person.status === 'uncertain_static'
                       ? 'text-amber-300'
                       : 'text-slate-400';

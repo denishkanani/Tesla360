@@ -74,10 +74,10 @@ export const AnalyticsAdminDashboard: React.FC<AnalyticsAdminDashboardProps> = (
     }>
   >([]);
   const [settings, setSettings] = useState<PlatformSettings>({
-    heroHeadline: 'Tesla360 AI Automotive Experience Platform',
+    heroHeadline: 'Tesla360 Automotive Experience Platform',
     electricityRateInrPerKwh: 9.5,
     featuredVehicleId: 'tesla-model-3-highland-lr',
-    announcement: 'Live 1:1 Map-Synced Real View, 360° EV Showroom & Gemini Car Advisor',
+    announcement: 'Live 1:1 Map-Synced Real View, 360° EV Showroom & Rule-Based Advisor',
   });
   const [settingsSaved, setSettingsSaved] = useState(false);
 
@@ -289,8 +289,8 @@ export const AnalyticsAdminDashboard: React.FC<AnalyticsAdminDashboardProps> = (
                 tone: 'text-emerald-300',
               },
               {
-                label: 'AI Advisor Queries',
-                value: analytics.kpis.totalAiQuestions,
+                label: 'Advisor Queries',
+                value: analytics.kpis.totalAdvisorQueries,
                 tone: 'text-amber-300',
               },
             ].map((kpi) => (

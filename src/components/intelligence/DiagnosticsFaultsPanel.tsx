@@ -26,9 +26,9 @@ export const DiagnosticsFaultsPanel: React.FC<DiagnosticsFaultsPanelProps> = ({
   onInspectSubsystemOnTwin,
 }) => {
   const [query, setQuery] = useState('');
-  const [aiExplainingCode, setAiExplainingCode] = useState<string | null>(null);
-  const [aiExplanation, setAiExplanation] = useState<{ code: string; text: string } | null>(null);
-  const [aiError, setAiError] = useState<string | null>(null);
+  const [explainingCode, setExplainingCode] = useState<string | null>(null);
+  const [ruleExplanation, setRuleExplanation] = useState<{ code: string; text: string } | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
 
   const filteredDtcs = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -38,28 +38,37 @@ export const DiagnosticsFaultsPanel: React.FC<DiagnosticsFaultsPanelProps> = ({
     );
   }, [query]);
 
-  const handleAskAiDiagnosis = async (dtc: DtcFaultDefinition) => {
-    setAiExplainingCode(dtc.code);
-    setAiError(null);
+  const handleExplainDtc = async (dtc: DtcFaultDefinition) => {
+    setExplainingCode(dtc.code);
+    setDiagError(null);
     try {
-      const res = await platformApi.askAiAssistant({
-        question: `Diagnose EV OBD-II fault code ${dtc.code} (${dtc.title}) on a ${
-          vehicle ? `${vehicle.make} ${vehicle.model}` : 'modern EV'
-        } with battery temp ${telemetry.batteryTempC}°C, motor temp ${telemetry.motorRearTempC}°C, and ${
-          telemetry.batteryPct
-        }% SoC. Give concise root-cause verification steps and safe driving advice.`,
+      const res = await platformApi.queryAdvisor({
+        question: `Diagnose EV OBD-II fault code ${dtc.code} (${dtc.title})`,
         history: [],
         context: {
           selectedVehicleId: vehicle?.id,
           currentBatteryPct: Math.round(telemetry.batteryPct),
           currentSpeedKmh: Math.round(telemetry.speedKmh),
+          dtcCode: dtc.code,
+          batteryTempC: telemetry.batteryTempC,
+          motorTempC: telemetry.motorRearTempC,
         },
       });
-      setAiExplanation({ code: dtc.code, text: res.reply });
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Unable to reach AI diagnostic assistant.');
+      setRuleExplanation({ code: dtc.code, text: res.reply });
+    } catch {
+      // Deterministic local static fallback if API server is unreachable
+      setRuleExplanation({
+        code: dtc.code,
+        text: [
+          `DTC ${dtc.code} — ${dtc.title} [${dtc.severity.toUpperCase()} · ${dtc.drivability}]`,
+          `• Description: ${dtc.description}`,
+          `• Causes: ${dtc.possibleCauses.join('; ')}.`,
+          `• Action: ${dtc.recommendedAction}`,
+          `• Est. Service Cost: ${dtc.estimatedRepairInr}`,
+        ].join('\n'),
+      });
     } finally {
-      setAiExplainingCode(null);
+      setExplainingCode(null);
     }
   };
 
@@ -154,7 +163,7 @@ export const DiagnosticsFaultsPanel: React.FC<DiagnosticsFaultsPanelProps> = ({
               Vehicle Fault Diagnosis (OBD-II / EV DTC Analyzer)
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Search EV diagnostic trouble codes, simulate fault injection onto the 3D Digital Twin, or request AI troubleshooting steps.
+              Search EV diagnostic trouble codes, simulate fault injection onto the 3D Digital Twin, or run rule-based telemetry troubleshooting.
             </p>
           </div>
           <div className="relative w-full sm:w-64">
@@ -170,30 +179,30 @@ export const DiagnosticsFaultsPanel: React.FC<DiagnosticsFaultsPanelProps> = ({
           </div>
         </div>
 
-        {aiExplanation && (
+        {ruleExplanation && (
           <div className="bg-[#0C1422] border border-cyan-500/40 rounded-lg p-3.5 space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-xs font-semibold text-cyan-300">
               <span className="inline-flex items-center gap-1.5">
                 <Bot className="w-3.5 h-3.5" aria-hidden="true" />
-                AI Diagnostic Brief · {aiExplanation.code}
+                Rule-Based Diagnostic Brief · {ruleExplanation.code}
               </span>
               <button
                 type="button"
-                onClick={() => setAiExplanation(null)}
+                onClick={() => setRuleExplanation(null)}
                 className="text-slate-400 hover:text-white text-[11px] cursor-pointer"
               >
                 Dismiss
               </button>
             </div>
             <p className="text-xs text-slate-200 whitespace-pre-line leading-relaxed">
-              {aiExplanation.text}
+              {ruleExplanation.text}
             </p>
           </div>
         )}
 
-        {aiError && (
+        {diagError && (
           <div className="text-xs text-amber-300 bg-amber-950/35 border border-amber-500/30 rounded-lg px-3 py-2">
-            {aiError}
+            {diagError}
           </div>
         )}
 
@@ -271,12 +280,12 @@ export const DiagnosticsFaultsPanel: React.FC<DiagnosticsFaultsPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleAskAiDiagnosis(dtc)}
-                      disabled={aiExplainingCode === dtc.code}
+                      onClick={() => void handleExplainDtc(dtc)}
+                      disabled={explainingCode === dtc.code}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#142033] border border-[#243B5E] text-sky-300 hover:text-white cursor-pointer disabled:opacity-50"
                     >
                       <ShieldAlert className="w-3 h-3" aria-hidden="true" />
-                      <span>{aiExplainingCode === dtc.code ? 'Analyzing...' : 'AI Explain'}</span>
+                      <span>{explainingCode === dtc.code ? 'Evaluating...' : 'Explain Fault'}</span>
                     </button>
                   </div>
                 </div>

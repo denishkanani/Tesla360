@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { getDb } from './db';
+import { getDb } from './db.ts';
 
 export interface AuthUser {
   id: string;

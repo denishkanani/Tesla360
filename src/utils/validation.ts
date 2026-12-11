@@ -46,7 +46,7 @@ export function isValidLatLng(loc: unknown): loc is LatLngLiteral {
 }
 
 /**
- * Clamps AI detection confidence floor to safe operational bounds (0.25 .. 0.95).
+ * Clamps CV detection confidence floor to safe operational bounds (0.25 .. 0.95).
  */
 export function validateConfidenceFloor(val: number): number {
   if (!Number.isFinite(val)) return 0.45;
@@ -145,9 +145,7 @@ export function sanitizeIncidentSnapshot(raw: unknown): IncidentSnapshot | null 
         ? Math.max(0, Math.min(260, Math.round(obj.speedKmh)))
         : 0,
     visionSource:
-      obj.visionSource === 'browser_tfjs' ||
-      obj.visionSource === 'fastapi_yolo' ||
-      obj.visionSource === 'prototype_test'
+      obj.visionSource === 'browser_cv' || obj.visionSource === 'fastapi_cv'
         ? obj.visionSource
         : 'standby',
     summary: typeof obj.summary === 'string' ? sanitizePlaceQuery(obj.summary, 200) : 'Snapshot captured',

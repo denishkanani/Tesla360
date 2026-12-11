@@ -53,7 +53,7 @@ const QUICK_PROMPTS = [
   'Compare Tesla Model 3 Long Range vs Hyundai Ioniq 5 for Indian highways',
   'How much range will I get at 100 km/h with AC on in 38°C summer?',
   'What EV maintenance checks are required at 40,000 km?',
-  'Which EV under ₹40L has the best fast-charging speed and efficiency?',
+  'Diagnose DTC P0A80 fault and safe driving guidance',
 ];
 
 export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
@@ -69,7 +69,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
       id: 'welcome',
       role: 'assistant',
       content:
-        'Hello! I am the Tesla360 AI Automotive Advisor. Ask me about EV specifications, Indian highway range, vehicle comparisons, charging times, or predictive maintenance — by typing or using the Voice Assistant microphone.',
+        'Hello! I am the Tesla360 Deterministic EV & DTC Engineering Advisor. Ask about vehicle specifications, physics-based range & fast-charging math, side-by-side EV comparisons, service intervals, or OBD-II fault codes (e.g. P0A80, P0AA6) — by typing or Voice.',
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -132,7 +132,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await platformApi.askAiAssistant({
+      const res = await platformApi.queryAdvisor({
         question: text,
         history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
         context: {
@@ -154,7 +154,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
       setMessages((prev) => [...prev, botMsg]);
       speakText(res.reply);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to reach AI Car Assistant.';
+      const msg = err instanceof Error ? err.message : 'Unable to reach EV Engineering Advisor.';
       setErrorMsg(msg);
     } finally {
       setLoading(false);
@@ -214,12 +214,12 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="font-display text-sm font-semibold text-white truncate">
-                AI Car Assistant & Voice Advisor
+                EV &amp; DTC Engineering Advisor (Rule-Based)
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
                 {selectedVehicle
                   ? `Active focus: ${selectedVehicle.make} ${selectedVehicle.model} (${selectedVehicle.trim})`
-                  : 'Grounded on live Tesla360 EV catalog & cockpit telemetry'}
+                  : 'Deterministic SQLite vehicle catalog, physics range & OBD-II rules'}
               </p>
             </div>
           </div>
@@ -299,7 +299,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
           {loading && (
             <div className="flex items-center gap-2 text-xs text-[#38BDF8]">
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              <span>Analyzing vehicle specifications and telemetry…</span>
+              <span>Evaluating deterministic vehicle rules and telemetry…</span>
             </div>
           )}
 
@@ -365,7 +365,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
           >
             <Send className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Ask AI</span>
+            <span>Ask Advisor</span>
           </button>
         </form>
       </div>
@@ -374,7 +374,7 @@ export const AiCarAssistant: React.FC<AiCarAssistantProps> = ({
         <div className="bg-[#111622] border border-[#222B3B] rounded-2xl p-5">
           <h3 className="font-display text-sm font-semibold text-white">Suggested Questions</h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Click any prompt to query the AI advisor immediately.
+            Click any prompt to run the deterministic rule engine immediately.
           </p>
           <div className="mt-3 space-y-2">
             {QUICK_PROMPTS.map((prompt) => (

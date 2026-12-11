@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
 import { Camera, Map, Navigation2, X } from 'lucide-react';
 import { CockpitTelemetryBar } from './components/CockpitTelemetryBar';
 import { CockpitTopBar } from './components/CockpitTopBar';
@@ -38,7 +37,6 @@ import {
   DriveProfile,
   DrivingState,
   FloatingMiniMode,
-  GpsReading,
   GpsSourceMode,
   IncidentSnapshot,
   LaneChangeDirection,
@@ -49,7 +47,6 @@ import {
   PersonalizedPreferences,
   RealPlace,
   RouteSummary,
-  TrafficSignalState,
   TripComputerMetrics,
   TripLogEntry,
   TripWaypoint,
@@ -60,11 +57,9 @@ import {
 import {
   computeLiveNavigationProgress,
   createInitialPassByState,
-  sampleRoutePointAtDistance,
   updateRoadAndBuildingPassTracker,
 } from './utils/navigationEngine';
 import {
-  buildPrototypeTestScenario,
   classifyLiveSceneContext,
   evaluateLaneChangeAssist,
   evaluatePerceptionSafety,
@@ -81,7 +76,6 @@ import {
   calculateAdvisorySpeed,
   checkWaypointArrival,
   computeAccelerationTelemetry,
-  computeBearingDegrees,
   createDefaultPreferences,
   deriveGearState,
   evaluateDrivingTransition,
@@ -100,35 +94,11 @@ import { announceSafetyAlert, cancelVoiceAlerts } from './utils/voiceAlerts';
 const PREFS_STORAGE_KEY = 'indiadrive_ai_prefs_v1';
 const INCIDENTS_STORAGE_KEY = 'tesla360_incidents_v1';
 
-// Authentic real-world Bengaluru city corridor for 1-click live road & building pass-by review
-const DEMO_INDIAN_ORIGIN: RealPlace = {
-  placeId: 'demo-mg-road-blr',
-  name: 'MG Road Metro Station',
-  address: 'Mahatma Gandhi Road, Ashok Nagar, Bengaluru, Karnataka',
-  location: { lat: 12.9756, lng: 77.6066 },
-};
-const DEMO_INDIAN_DEST: RealPlace = {
-  placeId: 'demo-indiranagar-100ft-blr',
-  name: 'Indiranagar 100 Feet Road',
-  address: '100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru, Karnataka',
-  location: { lat: 12.9784, lng: 77.6408 },
-};
-
 function formatClock(): string {
   return new Date().toTimeString().slice(0, 8);
 }
 
 export default function App() {
-  const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '';
-
-  // Tier 2 Top-Level Quota Banner State
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
-
-  useEffect(() => {
-    const onQuota = () => setQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
-  }, []);
 
   const [preferences, setPreferences] = useState<PersonalizedPreferences>(() => {
     try {
@@ -160,7 +130,7 @@ export default function App() {
     stopGps,
   } = useLiveGps();
 
-  // Default main driving screen is the real physical camera; Google Maps lives in the separate Navigation Map screen
+  // Default main driving screen is the real physical camera; OpenStreetMap lives in the separate Navigation Map screen
   const [layoutMode, setLayoutMode] = useState<CockpitLayoutMode>('camera');
   const [navigationViewMode, setNavigationViewMode] = useState<'map' | 'streetview'>('map');
   const [activeTab, setActiveTab] = useState<CockpitViewTab>('cockpit');
@@ -355,11 +325,6 @@ export default function App() {
   const [waitElapsedSec, setWaitElapsedSec] = useState(0);
   const [stationaryDurationSec, setStationaryDurationSec] = useState(0);
 
-  // Stationary desktop route-preview stepper (strictly badged SIMULATED ROUTE PREVIEW)
-  const [previewDriving, setPreviewDriving] = useState(false);
-  const [previewReading, setPreviewReading] = useState<GpsReading | null>(null);
-  const previewIndexRef = useRef(0);
-
   // Live Vision & Physical Camera state (defaults to rear/environment-facing camera on mobile)
   const [cameraSlot, setCameraSlot] = useState<CameraSlot>('front');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('environment');
@@ -372,11 +337,11 @@ export default function App() {
     selectedDeviceId: '',
     activeDeviceLabel: null,
     devices: [],
-    backendNote: 'Ready · FastAPI YOLOv8 with TF.js COCO-SSD fallback',
+    backendNote: 'Optical CV Perception Backend Not Connected · Browser Optical CV Ready',
     lastDetectionAt: null,
   });
   const [centralRealityMode, setCentralRealityMode] = useState<'map_real' | 'dual' | '3d' | 'camera'>('3d');
-  const [aiModelStatus, setAiModelStatus] = useState<'idle' | 'loading' | 'ready' | 'fastapi'>('idle');
+  const [cvEngineStatus, setCvEngineStatus] = useState<'idle' | 'ready' | 'fastapi'>('idle');
   const [networkOnline, setNetworkOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -402,8 +367,6 @@ export default function App() {
     };
   }, []);
 
-  const [prototypeTestActive, setPrototypeTestActive] = useState(false);
-  const [testSignalOverride, setTestSignalOverride] = useState<TrafficSignalState | undefined>(undefined);
   const [showCamPip, setShowCamPip] = useState(false);
   const [laneChangeRequest, setLaneChangeRequest] = useState<LaneChangeDirection>(null);
   const [visionSource, setVisionSource] = useState<VisionEngineSource>('standby');
@@ -572,33 +535,13 @@ export default function App() {
     setLayoutMode((prev) => (prev === 'split' ? 'reality' : 'split'));
   }, []);
 
-  // Explicitly tagged PROTOTYPE TEST loop (works across all cockpit layouts even when PIP is collapsed)
-  useEffect(() => {
-    if (!prototypeTestActive) {
-      setDetectedObjects((prev) => (prev.some((o) => o.source === 'prototype_test') ? [] : prev));
-      setVisionSource((prev) => (prev === 'prototype_test' ? 'standby' : prev));
-      return;
-    }
-
-    const start = Date.now();
-    const runStep = () => {
-      const phase = (Date.now() - start) / 1000;
-      setDetectedObjects(buildPrototypeTestScenario(phase, testSignalOverride));
-      setVisionSource('prototype_test');
-      setLaneMeta({ laneDetected: true, leftOffset: 1.65, rightOffset: 1.65 });
-    };
-    runStep();
-    const timer = window.setInterval(runStep, 400);
-    return () => window.clearInterval(timer);
-  }, [prototypeTestActive, testSignalOverride]);
-
   const [tripLogs, setTripLogs] = useState<TripLogEntry[]>([
     {
       id: 'init-log',
       timestamp: formatClock(),
       category: 'gps',
       severity: 'info',
-      message: 'Tesla360 initialized · Real-time perception & live India navigation ready',
+      message: 'Tesla360 initialized · OpenStreetMap navigation & on-device camera perception ready',
     },
   ]);
 
@@ -618,14 +561,12 @@ export default function App() {
     []
   );
 
-  const activeReading = previewDriving && previewReading ? previewReading : gpsReading;
+  const activeReading = gpsReading;
   const activeVehiclePos: LatLngLiteral | null = activeReading
     ? { lat: activeReading.lat, lng: activeReading.lng }
     : manualOrigin?.location ?? null;
 
-  const gpsSourceMode: GpsSourceMode = previewDriving
-    ? 'route_preview'
-    : gpsReading
+  const gpsSourceMode: GpsSourceMode = gpsReading
     ? 'live_device'
     : manualOrigin
     ? 'manual_origin'
@@ -663,72 +604,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [drivingState, activeReading?.speedKmh]);
 
-  const previewSpeedRef = useRef(18);
-  const previewDistanceRef = useRef(0);
-  const autoStartDemoDriveRef = useRef(false);
   const hazardYieldRef = useRef(false);
   const [passByState, setPassByState] = useState<PassByTrackerState>(() =>
     createInitialPassByState()
   );
   const lastLoggedRoadRef = useRef<string | null>(null);
   const lastLoggedBuildingRef = useRef<string | null>(null);
-
-  // Smooth constant-velocity driving along real Google Routes API polyline (passes real roads & buildings smoothly)
-  useEffect(() => {
-    if (
-      !previewDriving ||
-      drivingState === 'stop_and_wait' ||
-      !routeSummary ||
-      routeSummary.path.length < 2
-    ) {
-      return;
-    }
-    const tickMs = 300;
-    const timer = window.setInterval(() => {
-      const path = routeSummary.path;
-      const dist = previewDistanceRef.current;
-
-      // Realistic Indian urban road dynamics: accelerate smoothly, cruise ~42 km/h, yield-brake for hazards
-      const cycleSec = (dist / 12) % 24;
-      let targetSpeed = 44;
-      if (hazardYieldRef.current) {
-        targetSpeed = 12;
-      } else if (cycleSec < 4) {
-        targetSpeed = 24 + cycleSec * 5;
-      } else if (cycleSec < 16) {
-        targetSpeed = 44;
-      } else if (cycleSec < 20) {
-        targetSpeed = 30;
-      } else {
-        targetSpeed = 38;
-      }
-      const curSpd = previewSpeedRef.current;
-      const delta = Math.max(-5, Math.min(5, targetSpeed - curSpd));
-      const nextSpeed = Math.max(10, Math.round(curSpd + delta));
-      previewSpeedRef.current = nextSpeed;
-
-      const stepMeters = (nextSpeed / 3.6) * (tickMs / 1000) * 1.45;
-      const nextDist = dist + stepMeters;
-      previewDistanceRef.current = nextDist;
-
-      const sampled = sampleRoutePointAtDistance(path, nextDist);
-      if (sampled.reachedEnd) {
-        setPreviewDriving(false);
-      }
-
-      setPreviewReading({
-        lat: sampled.position.lat,
-        lng: sampled.position.lng,
-        speedKmh: sampled.reachedEnd ? 0 : nextSpeed,
-        headingDeg: sampled.headingDeg,
-        accuracyMeters: 5,
-        timestamp: Date.now(),
-        source: 'preview',
-      });
-    }, tickMs);
-
-    return () => window.clearInterval(timer);
-  }, [previewDriving, drivingState, routeSummary]);
 
   // Auto-activate Driving on motion, switch to Standby when stopped, and detect arrivals
   useEffect(() => {
@@ -769,7 +650,6 @@ export default function App() {
         setDrivingState('stop_and_wait');
         setHoldLocked(true);
         setWaitElapsedSec(0);
-        setPreviewDriving(false);
         playFsdChime('parked', soundEnabled);
         pushLog('wait', 'warning', `Reached Stop & Wait: ${arrival.reachedWaypoint.name}`);
       } else if (arrival.event === 'arrived_destination' && arrival.reachedWaypoint) {
@@ -779,7 +659,6 @@ export default function App() {
         );
         setDrivingState('arrived');
         setHoldLocked(true);
-        setPreviewDriving(false);
         playFsdChime('parked', soundEnabled);
         pushLog('route', 'active', `Arrived at destination: ${arrival.reachedWaypoint.name}`);
       }
@@ -1120,7 +999,6 @@ export default function App() {
     setDrivingState('stop_and_wait');
     setHoldLocked(true);
     setWaitElapsedSec(0);
-    setPreviewDriving(false);
     playFsdChime('alert', soundEnabled);
     pushLog('wait', 'warning', 'Entered Stop & Wait hold · Timer started');
   }, [pushLog, soundEnabled]);
@@ -1128,23 +1006,20 @@ export default function App() {
   const handleResumeDriving = useCallback(() => {
     setHoldLocked(false);
     setWaitElapsedSec(0);
-    if ((activeReading?.speedKmh ?? 0) >= 5 || previewDriving) {
+    if ((activeReading?.speedKmh ?? 0) >= 5) {
       setDrivingState('driving_active');
     } else {
       setDrivingState('standby');
     }
     playFsdChime('engage', soundEnabled);
     pushLog('driving', 'active', 'Wait hold released · Ready to resume');
-  }, [activeReading?.speedKmh, previewDriving, pushLog, soundEnabled]);
+  }, [activeReading?.speedKmh, pushLog, soundEnabled]);
 
   const handleSelectOrigin = useCallback(
     (place: RealPlace) => {
       setManualOrigin(place);
-      setPreviewDriving(false);
-      setPreviewReading(null);
-      previewIndexRef.current = 0;
       setPreferences((prev) => recordPlaceVisit(prev, place));
-      pushLog('route', 'info', `Origin set: ${place.name}`);
+      pushLog('route', 'info', `Manual fallback origin set: ${place.name}`);
     },
     [pushLog]
   );
@@ -1163,7 +1038,6 @@ export default function App() {
         setDrivingState('standby');
         setHoldLocked(false);
       }
-      previewIndexRef.current = 0;
       setPreferences((prev) => recordPlaceVisit(prev, place));
       playFsdChime('engage', soundEnabled);
       pushLog('route', 'info', `Destination set: ${place.name}`);
@@ -1185,7 +1059,6 @@ export default function App() {
         const others = prev.filter((w) => w.kind !== 'destination');
         return dest ? [...others, stopWp, dest] : [...others, stopWp];
       });
-      previewIndexRef.current = 0;
       setPreferences((prev) => recordPlaceVisit(prev, place));
       pushLog('wait', 'info', `Added Stop & Wait waypoint: ${place.name}`);
     },
@@ -1210,11 +1083,6 @@ export default function App() {
     setWaypoints([]);
     setRouteSummary(null);
     setRouteError(null);
-    setPreviewDriving(false);
-    setPreviewReading(null);
-    previewIndexRef.current = 0;
-    previewDistanceRef.current = 0;
-    autoStartDemoDriveRef.current = false;
     setPassByState(createInitialPassByState());
     if (drivingState === 'arrived') {
       setDrivingState('standby');
@@ -1223,103 +1091,23 @@ export default function App() {
     pushLog('route', 'info', 'Route cleared');
   }, [drivingState, pushLog]);
 
-  const startDriveOnSummary = useCallback(
-    (summary: RouteSummary) => {
-      if (summary.path.length < 2) return;
-      previewIndexRef.current = 0;
-      previewDistanceRef.current = 0;
-      previewSpeedRef.current = 20;
-      const first = summary.path[0];
-      const second = summary.path[1];
-      setHoldLocked(false);
-      setWaitElapsedSec(0);
-      setPreviewReading({
-        lat: first.lat,
-        lng: first.lng,
-        speedKmh: 20,
-        headingDeg: computeBearingDegrees(first, second),
-        accuracyMeters: 5,
-        timestamp: Date.now(),
-        source: 'preview',
-      });
-      setPreviewDriving(true);
-      setFollowVehicle(true);
-      pushLog('driving', 'active', 'Started simulated road drive preview along Google route');
-    },
-    [pushLog]
-  );
-
   const handleRouteComputed = useCallback(
     (summary: RouteSummary | null, errorMsg: string | null) => {
       setRouteSummary(summary);
       setRouteError(errorMsg);
-      previewIndexRef.current = 0;
-      previewDistanceRef.current = 0;
       if (summary) {
         pushLog(
           'route',
           'info',
-          `Route ready: ${(summary.distanceMeters / 1000).toFixed(1)} km · ${Math.max(
+          `OSRM Route ready: ${(summary.distanceMeters / 1000).toFixed(1)} km · ${Math.max(
             1,
             Math.round(summary.durationMillis / 60000)
           )} min`
         );
-        if (autoStartDemoDriveRef.current && summary.path.length >= 2) {
-          autoStartDemoDriveRef.current = false;
-          startDriveOnSummary(summary);
-        }
-      } else {
-        autoStartDemoDriveRef.current = false;
       }
     },
-    [pushLog, startDriveOnSummary]
+    [pushLog]
   );
-
-  const handleTogglePreviewDriving = useCallback(() => {
-    if (previewDriving) {
-      setPreviewDriving(false);
-      setPreviewReading(null);
-      setDrivingState('standby');
-      pushLog('gps', 'info', 'Simulated route preview stopped');
-      return;
-    }
-    if (!routeSummary || routeSummary.path.length < 2) return;
-    startDriveOnSummary(routeSummary);
-  }, [previewDriving, routeSummary, pushLog, startDriveOnSummary]);
-
-  const handleQuickDriveIndianRoad = useCallback(() => {
-    if (previewDriving) {
-      setPreviewDriving(false);
-      setPreviewReading(null);
-      setDrivingState('standby');
-      autoStartDemoDriveRef.current = false;
-      pushLog('gps', 'info', 'Road drive preview stopped');
-      return;
-    }
-    if (routeSummary && routeSummary.path.length >= 2) {
-      startDriveOnSummary(routeSummary);
-      return;
-    }
-    // Load genuine MG Road -> Indiranagar 100 Feet Road Bengaluru corridor and auto-drive once Google Routes computes
-    autoStartDemoDriveRef.current = true;
-    setPassByState(createInitialPassByState());
-    setManualOrigin(DEMO_INDIAN_ORIGIN);
-    setWaypoints([
-      {
-        ...DEMO_INDIAN_DEST,
-        uid: `dest-demo-${Date.now()}`,
-        kind: 'destination',
-        completed: false,
-        waitDurationSec: 0,
-      },
-    ]);
-    setFollowVehicle(true);
-    pushLog(
-      'route',
-      'active',
-      'Loading real Indian road corridor: MG Road → Indiranagar 100 Feet Road, Bengaluru'
-    );
-  }, [previewDriving, routeSummary, startDriveOnSummary, pushLog]);
 
   const handleCaptureSnapshot = useCallback(() => {
     const imgData = cameraSnapshotterRef.current?.() ?? null;
@@ -1388,27 +1176,6 @@ export default function App() {
       data-speed={activeReading?.speedKmh ?? 0}
       data-vision-source={visionSource}
     >
-      {/* Tier 2 Top-Level Quota Warning Banner */}
-      {quotaExceeded && (
-        <div
-          role="alert"
-          className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm shrink-0"
-        >
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       <CockpitTopBar
         workspaceMode={workspaceMode}
         onChangeWorkspaceMode={setWorkspaceMode}
@@ -1459,22 +1226,16 @@ export default function App() {
         onToggleSound={() => setSoundEnabled((s) => !s)}
       />
 
-      <APIProvider
-        apiKey={apiKey}
-        language="en"
-        region="IN"
-        libraries={['places', 'routes', 'marker', 'geocoding', 'streetView']}
-      >
-          <GeocodeSync
-            position={activeVehiclePos}
-            online={networkOnline}
-            skipGeocode={previewDriving && Boolean(routeSummary?.steps?.length)}
-            evChargersEnabled={showEvChargers || workspaceMode === 'hub'}
-            chargerScanNonce={chargerScanNonce}
-            onChange={setLiveRoadContext}
-            onNearbyBuildingsChange={setNearbyBuildings}
-            onNearbyChargersChange={setChargerState}
-          />
+      <GeocodeSync
+        position={activeVehiclePos}
+        online={networkOnline}
+        skipGeocode={false}
+        evChargersEnabled={showEvChargers || workspaceMode === 'hub'}
+        chargerScanNonce={chargerScanNonce}
+        onChange={setLiveRoadContext}
+        onNearbyBuildingsChange={setNearbyBuildings}
+        onNearbyChargersChange={setChargerState}
+      />
           {workspaceMode === 'hub' ? (
             <Tesla360Hub
               activeTab={hubTab}
@@ -1580,7 +1341,7 @@ export default function App() {
                         ? 'Dual Camera + 3D Perception'
                         : centralRealityMode === '3d'
                         ? '3D Spatial Perception'
-                        : 'Live Optical Camera AI'}
+                        : 'Live Optical Camera CV'}
                     </span>
                     <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full shrink-0 w-full sm:w-auto justify-between sm:justify-start">
                       {(
@@ -1588,7 +1349,7 @@ export default function App() {
                           { id: 'map_real', label: 'Map 1:1' },
                           { id: 'dual', label: 'Dual 3D' },
                           { id: '3d', label: '3D Only' },
-                          { id: 'camera', label: 'Cam AI' },
+                          { id: 'camera', label: 'Cam CV' },
                         ] as const
                       ).map((m) => (
                         <button
@@ -1645,7 +1406,7 @@ export default function App() {
                   />
                 )}
 
-                {/* Top Live Camera AI Footage + Detection Bounding Boxes (hidden here if floated into MovableMiniScreen) */}
+                {/* Top Live Camera CV Footage + Detection Bounding Boxes (hidden here if floated into MovableMiniScreen) */}
                 {!showCameraFull &&
                   mobilePane !== 'camera' &&
                   layoutMode !== 'parking' &&
@@ -1665,19 +1426,17 @@ export default function App() {
                         embedded={centralRealityMode === 'dual'}
                         activeSlot={cameraSlot}
                         autoStartSignal={drivingState === 'driving_active'}
-                        prototypeTestActive={prototypeTestActive}
                         minConfidence={minConfidence}
                         strictLiveness={strictLiveness}
                         onSelectSlot={setCameraSlot}
-                        onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                        onModelStatusChange={setAiModelStatus}
+                        onEngineStatusChange={setCvEngineStatus}
                         onRegisterSnapshotter={handleRegisterSnapshotter}
                         onDetectionsUpdate={handleDetectionsUpdate}
                       />
                     </div>
                   )}
 
-                {/* Draggable Vertical Resize Divider between Camera AI and 3D Reality */}
+                {/* Draggable Vertical Resize Divider between Camera CV and 3D Reality */}
                 {!showCameraFull &&
                   mobilePane !== 'camera' &&
                   layoutMode !== 'parking' &&
@@ -1686,7 +1445,7 @@ export default function App() {
                     <div
                       role="separator"
                       aria-orientation="horizontal"
-                      aria-label="Resize Camera AI and 3D Reality heights"
+                      aria-label="Resize Camera CV and 3D Reality heights"
                       aria-valuemin={24}
                       aria-valuemax={62}
                       aria-valuenow={cameraSplitPct}
@@ -1703,27 +1462,24 @@ export default function App() {
                     </div>
                   )}
 
-                {/* 1:1 Map-Synced Real Street View & Tilted Satellite Aerial View */}
+                {/* 1:1 OpenStreetMap Synchronized Corridor View */}
                 {!layoutMode.includes('parking') && centralRealityMode === 'map_real' && (
                   <div className="relative flex-1 min-h-0">
                     <MapSyncedRealView
                       position={activeVehiclePos}
-                      headingDeg={activeReading?.headingDeg ?? 78}
+                      headingDeg={activeReading?.headingDeg ?? 0}
                       speedKmh={activeReading?.speedKmh ?? 0}
                       liveRoadContext={liveRoadContext}
                       passByState={passByState}
                       nearestCharger={chargerState.chargers[0] ?? null}
                       onSyncLocationFromStreetView={(pos) => {
-                        if (!previewDriving) {
-                          setManualOrigin({
-                            placeId: `sv-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
-                            name: 'Street View Synced Location',
-                            address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
-                            location: pos,
-                          });
-                        }
+                        setManualOrigin({
+                          placeId: `osm-sync-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
+                          name: 'Manual Fallback Pin',
+                          address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
+                          location: pos,
+                        });
                       }}
-                      onQuickStartDemo={handleQuickDriveIndianRoad}
                     />
                   </div>
                 )}
@@ -1776,7 +1532,7 @@ export default function App() {
                       }}
                     />
 
-                    {/* Collapsible Camera AI PIP when 3D-Only is selected */}
+                    {/* Collapsible Camera CV PIP when 3D-Only is selected */}
                     {!showCameraFull && mobilePane !== 'camera' && centralRealityMode === '3d' && (
                       <div className="hidden md:block absolute bottom-3 right-3 z-20">
                         {showCamPip ? (
@@ -1793,12 +1549,10 @@ export default function App() {
                               compact
                               activeSlot={cameraSlot}
                               autoStartSignal={drivingState === 'driving_active'}
-                              prototypeTestActive={prototypeTestActive}
                               minConfidence={minConfidence}
                               strictLiveness={strictLiveness}
                               onSelectSlot={setCameraSlot}
-                              onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                              onModelStatusChange={setAiModelStatus}
+                              onEngineStatusChange={setCvEngineStatus}
                               onDetectionsUpdate={handleDetectionsUpdate}
                             />
                           </div>
@@ -1810,9 +1564,7 @@ export default function App() {
                           >
                             <Camera className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
                             <span>
-                              {visionSource === 'prototype_test'
-                                ? 'Camera PIP · Test'
-                                : visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo'
+                              {visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
                                 ? 'Camera PIP · Live'
                                 : 'Open Camera PIP'}
                             </span>
@@ -1829,7 +1581,7 @@ export default function App() {
                 <div
                   role="separator"
                   aria-orientation="vertical"
-                  aria-label="Resize Reality View and Google Map widths"
+                  aria-label="Resize Reality View and OpenStreetMap widths"
                   aria-valuemin={26}
                   aria-valuemax={74}
                   aria-valuenow={leftPaneSplitPct}
@@ -1863,7 +1615,6 @@ export default function App() {
                       <LiveCameraFeed
                         activeSlot={cameraSlot}
                         autoStartSignal={false}
-                        prototypeTestActive={prototypeTestActive}
                         minConfidence={minConfidence}
                         strictLiveness={strictLiveness}
                         facingMode={cameraFacingMode}
@@ -1873,8 +1624,7 @@ export default function App() {
                         cameraControlRef={cameraControlRef}
                         onCameraMetaChange={setCameraMeta}
                         onSelectSlot={setCameraSlot}
-                        onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                        onModelStatusChange={setAiModelStatus}
+                        onEngineStatusChange={setCvEngineStatus}
                         onRegisterSnapshotter={handleRegisterSnapshotter}
                         onDetectionsUpdate={handleDetectionsUpdate}
                       />
@@ -1890,15 +1640,14 @@ export default function App() {
                       detectedObjects={visibleObjects}
                       laneDetected={laneMeta.laneDetected}
                       lastDetectionAt={cameraMeta.lastDetectionAt}
-                      previewDriving={previewDriving}
                     />
                   </>
                 )}
               </section>
 
-              {/* Separate Navigation Screen: Google Maps, Satellite, Street View, Routes & EV Chargers */}
+              {/* Separate Navigation Screen: OpenStreetMap, Tactical View, Routes & EV Chargers */}
               <section
-                aria-label="Google Maps Navigation Screen"
+                aria-label="OpenStreetMap Navigation Screen"
                 data-testid="navigation-map-screen"
                 className={`${
                   mobilePane === 'map' ? 'flex w-full' : 'hidden'
@@ -1935,7 +1684,7 @@ export default function App() {
                       }`}
                     >
                       <Navigation2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Street View &amp; Satellite</span>
+                      <span>Tactical Street Map</span>
                     </button>
                   </div>
 
@@ -1953,18 +1702,7 @@ export default function App() {
                   </button>
                 </div>
 
-                {!apiKey ? (
-                  <div className="flex-1 flex items-center justify-center p-6 text-center">
-                    <div className="max-w-md border border-[#232834] bg-[#10141C] rounded-xl p-6">
-                      <h2 className="font-display text-base font-semibold text-white">
-                        Google Maps API Key Required for Navigation
-                      </h2>
-                      <p className="text-xs text-slate-400 mt-2">
-                        Configure VITE_GOOGLE_MAPS_API_KEY to load interactive Google Maps, EV charging stations, and Street View. Your physical camera and GPS remain fully operational in the Live Camera screen.
-                      </p>
-                    </div>
-                  </div>
-                ) : navigationViewMode === 'streetview' ? (
+                {navigationViewMode === 'streetview' ? (
                   <div className="relative flex-1 min-h-0">
                     <MapSyncedRealView
                       position={activeVehiclePos}
@@ -1974,16 +1712,13 @@ export default function App() {
                       passByState={passByState}
                       nearestCharger={chargerState.chargers[0] ?? null}
                       onSyncLocationFromStreetView={(pos) => {
-                        if (!previewDriving) {
-                          setManualOrigin({
-                            placeId: `sv-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
-                            name: 'Manual Fallback (Street View Pin)',
-                            address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
-                            location: pos,
-                          });
-                        }
+                        setManualOrigin({
+                          placeId: `sv-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
+                          name: 'Manual Pin (Street Map)',
+                          address: `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
+                          location: pos,
+                        });
                       }}
-                      onQuickStartDemo={handleQuickDriveIndianRoad}
                     />
                   </div>
                 ) : (
@@ -2006,8 +1741,6 @@ export default function App() {
                       onToggleEvChargers={() => setShowEvChargers((s) => !s)}
                       onToggleFollowVehicle={() => setFollowVehicle((f) => !f)}
                       onMapClickSelectLocation={(pos) => {
-                        if (previewDriving) setPreviewDriving(false);
-                        setPreviewReading(null);
                         setManualOrigin({
                           placeId: `map-click-${pos.lat.toFixed(5)}-${pos.lng.toFixed(5)}`,
                           name: 'Manual Fallback Pin',
@@ -2018,7 +1751,7 @@ export default function App() {
                         pushLog(
                           'gps',
                           'active',
-                          `Manual fallback pin set on Navigation Map (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`
+                          `Manual fallback pin set on OpenStreetMap (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)})`
                         );
                       }}
                       onRouteToCharger={(charger) => {
@@ -2116,7 +1849,7 @@ export default function App() {
                   setMobilePane('map');
                 }}
                 networkOnline={networkOnline}
-                aiModelStatus={aiModelStatus}
+                cvEngineStatus={cvEngineStatus}
                 liveRoadContext={liveRoadContext}
                 nearbyBuildings={nearbyBuildings}
                 passByState={passByState}
@@ -2128,16 +1861,12 @@ export default function App() {
                 smartEta={smartEta}
                 predictiveOutlook={predictiveOutlook}
                 smartRecommendation={smartRecommendation}
-                prototypeTestActive={prototypeTestActive}
-                testSignalOverride={testSignalOverride}
-                onChangeTestSignalOverride={setTestSignalOverride}
                 manualOrigin={manualOrigin}
                 waypoints={waypoints}
                 routeSummary={routeSummary}
                 routeError={routeError}
                 speedAdvisory={speedAdvisory}
                 preferences={preferences}
-                previewDriving={previewDriving}
                 tripLogs={tripLogs}
                 tripComputer={tripComputer}
                 incidents={incidents}
@@ -2146,7 +1875,6 @@ export default function App() {
                 onResetTripComputer={handleResetTripComputer}
                 onRequestGps={requestGps}
                 onStopGps={stopGps}
-                onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
                 onSelectOrigin={handleSelectOrigin}
                 onClearManualOrigin={() => setManualOrigin(null)}
                 onAddStopAndWait={handleAddStopAndWait}
@@ -2172,21 +1900,19 @@ export default function App() {
                   setPreferences((p) => ({ ...p, driveProfile }));
                   pushLog('speed', 'info', `Drive profile set to ${driveProfile}`);
                 }}
-                onTogglePreviewDriving={handleTogglePreviewDriving}
-                onQuickDriveIndianRoad={handleQuickDriveIndianRoad}
                 onToggleFavoritePlace={(place) =>
                   setPreferences((p) => toggleFavoritePlace(p, place))
                 }
               />
             </div>
 
-            {/* Freely Movable & Resizable Floating Mini-Screen (Live Camera AI or 3D Reality) */}
+            {/* Freely Movable & Resizable Floating Mini-Screen (Live Camera CV or 3D Reality) */}
             {floatingMiniMode !== 'none' && (
               <MovableMiniScreen
                 mode={floatingMiniMode}
                 title={
                   floatingMiniMode === 'camera'
-                    ? 'Live Camera AI · Movable'
+                    ? 'Live Camera CV · Movable'
                     : '3D Spatial View · Movable'
                 }
                 onSwitchMode={setFloatingMiniMode}
@@ -2197,12 +1923,10 @@ export default function App() {
                     embedded
                     activeSlot={cameraSlot}
                     autoStartSignal={drivingState === 'driving_active'}
-                    prototypeTestActive={prototypeTestActive}
                     minConfidence={minConfidence}
                     strictLiveness={strictLiveness}
                     onSelectSlot={setCameraSlot}
-                    onTogglePrototypeTest={() => setPrototypeTestActive((p) => !p)}
-                    onModelStatusChange={setAiModelStatus}
+                    onEngineStatusChange={setCvEngineStatus}
                     onRegisterSnapshotter={handleRegisterSnapshotter}
                     onDetectionsUpdate={handleDetectionsUpdate}
                   />
@@ -2237,7 +1961,6 @@ export default function App() {
             )}
           </main>
           )}
-        </APIProvider>
     </div>
   );
 }

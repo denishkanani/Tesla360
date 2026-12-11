@@ -48,7 +48,7 @@ test('classifyTrafficDensity maps Google traffic ratio and live crowd count to L
     aggressiveWeave: false,
     riskLevel: 'caution',
     cameraSlot: 'front',
-    source: 'live_ai',
+    source: 'live_cv',
   }));
 
   const heavy = classifyTrafficDensity({

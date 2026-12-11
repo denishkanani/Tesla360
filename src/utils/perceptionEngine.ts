@@ -36,49 +36,6 @@ const CLASS_REAL_HEIGHT_M: Record<DetectedObjectClass, number> = {
   debris: 0.55,
 };
 
-const COCO_TO_DOMAIN_CLASS: Record<string, DetectedObjectClass> = {
-  car: 'car',
-  motorcycle: 'motorcycle',
-  motorbike: 'motorcycle',
-  bicycle: 'bicycle',
-  bus: 'bus',
-  truck: 'truck',
-  train: 'truck',
-  boat: 'car',
-  person: 'pedestrian',
-  cow: 'animal',
-  dog: 'animal',
-  cat: 'animal',
-  horse: 'animal',
-  sheep: 'animal',
-  bird: 'animal',
-  'traffic light': 'traffic_light',
-  'stop sign': 'stop_sign',
-  'fire hydrant': 'real_object',
-  'parking meter': 'real_object',
-  bench: 'real_object',
-  chair: 'real_object',
-  couch: 'real_object',
-  'potted plant': 'real_object',
-  bed: 'real_object',
-  'dining table': 'real_object',
-  tv: 'real_object',
-  laptop: 'real_object',
-  keyboard: 'real_object',
-  'cell phone': 'real_object',
-  backpack: 'real_object',
-  umbrella: 'real_object',
-  handbag: 'real_object',
-  suitcase: 'real_object',
-  bottle: 'real_object',
-  cup: 'real_object',
-  book: 'real_object',
-};
-
-export function mapCocoClass(rawClass: string): DetectedObjectClass | null {
-  return COCO_TO_DOMAIN_CLASS[rawClass.toLowerCase().trim()] ?? null;
-}
-
 export function formatRealObjectLabel(rawClass: string): string {
   const cleaned = rawClass.trim();
   if (!cleaned) return 'Object';
@@ -95,10 +52,10 @@ export function classifyLiveSceneContext(params: {
   speedKmh: number;
 }): SceneContextSummary {
   const { visionSource, objects, nearbyBuildingsCount, speedKmh } = params;
-  const liveObjs = objects.filter((o) => o.source === 'live_ai');
+  const liveObjs = objects.filter((o) => o.source === 'live_cv');
   const realObjectsCount = liveObjs.length;
 
-  if (visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo') {
+  if (visionSource === 'browser_cv' || visionSource === 'fastapi_cv') {
     if (realObjectsCount > 0) {
       return {
         environmentType: 'live_objects',
@@ -127,7 +84,7 @@ export function classifyLiveSceneContext(params: {
     return {
       environmentType: 'urban_corridor',
       label: `Real Map Corridor · ${nearbyBuildingsCount} Bldgs`,
-      detail: 'Only real Google Maps buildings along your active corridor are shown',
+      detail: 'Only real OpenStreetMap buildings along your active corridor are shown',
       realObjectsCount,
       realBuildingsCount: nearbyBuildingsCount,
     };
@@ -456,7 +413,7 @@ export function analyzeRoadSurfacePixels(params: {
           aggressiveWeave: false,
           riskLevel: distM < 14 ? 'critical' : 'caution',
           cameraSlot,
-          source: 'live_ai',
+          source: 'live_cv',
         });
       }
     }
@@ -480,7 +437,7 @@ export function analyzeRoadSurfacePixels(params: {
         aggressiveWeave: false,
         riskLevel: distM < 16 ? 'caution' : 'nominal',
         cameraSlot,
-        source: 'live_ai',
+        source: 'live_cv',
       });
     }
   }
@@ -501,7 +458,7 @@ export function analyzeRoadSurfacePixels(params: {
       aggressiveWeave: false,
       riskLevel: 'caution',
       cameraSlot,
-      source: 'live_ai',
+      source: 'live_cv',
     });
   }
 
@@ -860,217 +817,6 @@ export function evaluateLaneChangeAssist(params: {
 }
 
 /**
- * Generates an explicitly marked PROTOTYPE TEST dataset when no live physical camera
- * is connected, strictly separated from real sensor data (`source: 'prototype_test'`).
- * Includes a Signal-Off uncontrolled crossing test with distinct animated pedestrians
- * crossing smoothly across the zebra crosswalk so the crossing hazard is unmistakable.
- */
-export function buildPrototypeTestScenario(
-  phaseSec: number,
-  overrideSignalState?: TrafficSignalState
-): DetectedPerceptionObject[] {
-  const pulse = Math.sin(phaseSec * 0.9);
-  const leadDist = Number((25 + Math.sin(phaseSec * 0.45) * 4).toFixed(1));
-  const bikeDist = Number((12.5 + Math.cos(phaseSec * 0.7) * 3).toFixed(1));
-  const wrongSideDist = Number(Math.max(27, 46 - ((phaseSec * 3.5) % 19)).toFixed(1));
-
-  // Cycle signal aspect (starting with 'off' for 12s so Signal-Off crossing protection is immediately testable)
-  const cyclePos = phaseSec % 24;
-  const activeSignal: TrafficSignalState =
-    overrideSignalState ?? (cyclePos < 12 ? 'off' : cyclePos < 18 ? 'red' : 'green');
-
-  // Pedestrian 1 crosses left -> right smoothly across the zebra crosswalk in full view
-  const crossProgress1 = (phaseSec * 0.16) % 1;
-  const ped1Lateral = Number((-4.4 + crossProgress1 * 8.8).toFixed(2));
-  const ped1Lane: -1 | 0 | 1 = ped1Lateral < -1.8 ? -1 : ped1Lateral > 1.8 ? 1 : 0;
-  const ped1NormX = Math.max(0.08, Math.min(0.84, 0.5 + ped1Lateral / 11.2));
-
-  // Pedestrian 2 (distinct appearance) enters from right curb -> left across crosswalk
-  const crossProgress2 = ((phaseSec * 0.12) + 0.35) % 1;
-  const ped2Lateral = Number((4.6 - crossProgress2 * 9.2).toFixed(2));
-  const ped2Lane: -1 | 0 | 1 = ped2Lateral < -1.8 ? -1 : ped2Lateral > 1.8 ? 1 : 0;
-  const ped2NormX = Math.max(0.08, Math.min(0.84, 0.5 + ped2Lateral / 11.2));
-
-  const signalLabel =
-    activeSignal === 'off'
-      ? 'Traffic Signal (OFF)'
-      : activeSignal === 'red'
-      ? 'Traffic Signal (Red)'
-      : activeSignal === 'amber'
-      ? 'Traffic Signal (Amber)'
-      : 'Traffic Signal (Green)';
-
-  return [
-    {
-      id: 'proto-lead-car',
-      className: 'car',
-      label: 'Sedan (Lead)',
-      confidence: 0.94,
-      bboxNorm: [0.41, 0.44, 0.18, 0.17],
-      laneIndex: 0,
-      distanceMeters: leadDist,
-      relativeSpeedKmh: -4,
-      ttcSeconds: 4.5,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: leadDist < 12 ? 'caution' : 'nominal',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 1,
-    },
-    {
-      id: 'proto-moto-left',
-      className: 'motorcycle',
-      label: 'Motorcycle',
-      confidence: 0.91,
-      bboxNorm: [0.22, 0.47, 0.1, 0.19],
-      laneIndex: -1,
-      distanceMeters: bikeDist,
-      relativeSpeedKmh: 5,
-      ttcSeconds: null,
-      wrongSide: false,
-      aggressiveWeave: Math.abs(pulse) > 0.78,
-      riskLevel: Math.abs(pulse) > 0.78 ? 'critical' : 'caution',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 2,
-    },
-    {
-      id: 'proto-oncoming-right',
-      className: 'car',
-      label: 'Oncoming Car (Wrong-Side)',
-      confidence: 0.89,
-      bboxNorm: [0.64, 0.41, 0.15, 0.15],
-      laneIndex: 1,
-      distanceMeters: wrongSideDist,
-      relativeSpeedKmh: -48,
-      ttcSeconds: Number((wrongSideDist / 13.5).toFixed(1)),
-      wrongSide: true,
-      aggressiveWeave: false,
-      riskLevel: 'critical',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 3,
-    },
-    {
-      id: 'proto-truck-right',
-      className: 'truck',
-      label: 'Cargo Truck',
-      confidence: 0.92,
-      bboxNorm: [0.76, 0.34, 0.2, 0.28],
-      laneIndex: 1,
-      distanceMeters: 34.0,
-      relativeSpeedKmh: -10,
-      ttcSeconds: null,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: 'nominal',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 4,
-    },
-    {
-      id: 'proto-ped-cross-1',
-      className: 'pedestrian',
-      label: 'Crossing Pedestrian (Crosswalk)',
-      confidence: 0.93,
-      bboxNorm: [ped1NormX, 0.46, 0.08, 0.24],
-      laneIndex: ped1Lane,
-      lateralMeters: ped1Lateral,
-      crossingRoad: true,
-      crossingDirection: 1,
-      distanceMeters: 15.2,
-      relativeSpeedKmh: -4,
-      ttcSeconds: 2.1,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: activeSignal === 'off' || ped1Lane === 0 ? 'critical' : 'caution',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 1,
-      trackedFrames: 0,
-      motionScore: 0.35,
-      authenticity: 'simulated_not_real',
-      authenticityReason: 'Simulated test pedestrian (not a physical live camera person)',
-    },
-    {
-      id: 'proto-ped-cross-2',
-      className: 'pedestrian',
-      label: 'Pedestrian Entering Crosswalk',
-      confidence: 0.89,
-      bboxNorm: [ped2NormX, 0.48, 0.07, 0.21],
-      laneIndex: ped2Lane,
-      lateralMeters: ped2Lateral,
-      crossingRoad: true,
-      crossingDirection: -1,
-      distanceMeters: 17.6,
-      relativeSpeedKmh: -3,
-      ttcSeconds: 2.8,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: ped2Lane === 0 ? 'critical' : 'caution',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-      appearanceSeed: 3,
-      trackedFrames: 0,
-      motionScore: 0.28,
-      authenticity: 'simulated_not_real',
-      authenticityReason: 'Simulated test pedestrian (not a physical live camera person)',
-    },
-    {
-      id: 'proto-pothole',
-      className: 'pothole',
-      label: 'Pothole',
-      confidence: 0.83,
-      bboxNorm: [0.43, 0.76, 0.15, 0.08],
-      laneIndex: 0,
-      distanceMeters: 9.2,
-      relativeSpeedKmh: 0,
-      ttcSeconds: null,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: 'critical',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-    },
-    {
-      id: 'proto-signal',
-      className: 'traffic_light',
-      label: signalLabel,
-      signalState: activeSignal,
-      confidence: 0.96,
-      bboxNorm: [0.48, 0.14, 0.04, 0.09],
-      laneIndex: 0,
-      distanceMeters: 21.5,
-      relativeSpeedKmh: 0,
-      ttcSeconds: null,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: activeSignal === 'off' || activeSignal === 'red' ? 'critical' : 'nominal',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-    },
-    {
-      id: 'proto-speed-limit-60',
-      className: 'speed_limit_sign',
-      label: 'Speed Limit 60 km/h',
-      speedLimitKmh: 60,
-      confidence: 0.91,
-      bboxNorm: [0.82, 0.21, 0.075, 0.115],
-      laneIndex: 1,
-      distanceMeters: 24.5,
-      relativeSpeedKmh: 0,
-      ttcSeconds: null,
-      wrongSide: false,
-      aggressiveWeave: false,
-      riskLevel: 'nominal',
-      cameraSlot: 'front',
-      source: 'prototype_test',
-    },
-  ];
-}
-
-/**
  * Computes normalized luminance texture variance (0..1) inside a normalized bounding box
  * on a real RGBA video frame. Real 3D human clothing/skin/depth exhibits rich natural contrast,
  * whereas flat shadows or uniform poster glare show very low variance.
@@ -1118,7 +864,7 @@ export function computeRoiTextureVariance(params: {
  * a Simulated Test Actor (not real), or a False Positive below user threshold.
  */
 export function evaluatePersonAuthenticity(params: {
-  source: 'live_ai' | 'prototype_test';
+  source: 'live_cv';
   confidence: number;
   bboxNorm: [number, number, number, number];
   trackedFrames: number;
@@ -1133,7 +879,6 @@ export function evaluatePersonAuthenticity(params: {
   reason: string;
 } {
   const {
-    source,
     confidence,
     bboxNorm,
     trackedFrames,
@@ -1143,17 +888,7 @@ export function evaluatePersonAuthenticity(params: {
     strictLiveness,
   } = params;
 
-  // Rule 1: Never misrepresent a simulated prototype test actor as a real person
-  if (source === 'prototype_test') {
-    return {
-      status: 'simulated_not_real',
-      isReal: false,
-      shortBadge: 'NOT REAL · SIM',
-      reason: 'Simulated test pedestrian — start live camera to verify real people',
-    };
-  }
-
-  // Rule 2: User-adjustable confidence floor
+  // Rule 1: User-adjustable confidence floor
   if (confidence < minConfidence) {
     return {
       status: 'false_positive',
@@ -1228,32 +963,26 @@ export function summarizeRealityVerification(params: {
   const { visionSource, objects, minConfidence, strictLiveness } = params;
 
   const feedStatus: FeedRealityStatus =
-    visionSource === 'browser_tfjs' || visionSource === 'fastapi_yolo'
+    visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
       ? 'real_live_camera'
-      : visionSource === 'prototype_test'
-      ? 'simulated_test'
       : 'standby_no_feed';
 
   const feedIsReal = feedStatus === 'real_live_camera';
   const feedHeadline =
     feedStatus === 'real_live_camera'
       ? 'REAL LIVE CAMERA'
-      : feedStatus === 'simulated_test'
-      ? 'NOT REAL · SIMULATED FEED'
       : 'NO LIVE CAMERA · STANDBY';
 
   const feedSubtext =
     feedStatus === 'real_live_camera'
-      ? visionSource === 'fastapi_yolo'
-        ? 'Physical webcam analyzed live by FastAPI YOLOv8'
-        : 'Physical webcam analyzed live by on-device AI'
-      : feedStatus === 'simulated_test'
-      ? 'Reference photo + simulated test actors (click Start Cam for real world)'
-      : 'Click Start Cam to verify real surroundings & real people live';
+      ? visionSource === 'fastapi_cv'
+        ? 'Physical camera analyzed live by FastAPI OpenCV + RoadScenePipeline'
+        : 'Physical camera analyzed live by deterministic optical CV'
+      : 'Click Start Cam to verify real surroundings & road conditions live';
 
   const peopleObjs = objects.filter((o) => o.className === 'pedestrian');
   const peopleChecks: PersonVerificationItem[] = peopleObjs.map((obj) => {
-    const trackedFrames = obj.trackedFrames ?? (obj.source === 'live_ai' ? 3 : 0);
+    const trackedFrames = obj.trackedFrames ?? (obj.source === 'live_cv' ? 3 : 0);
     const motionScore = obj.motionScore ?? (obj.crossingRoad ? 0.25 : 0);
     const verdict = evaluatePersonAuthenticity({
       source: obj.source,
@@ -1282,14 +1011,11 @@ export function summarizeRealityVerification(params: {
 
   const realPeopleCount = peopleChecks.filter((p) => p.status === 'verified_real').length;
   const uncertainStaticPeopleCount = peopleChecks.filter((p) => p.status === 'uncertain_static').length;
-  const simulatedPeopleCount = peopleChecks.filter((p) => p.status === 'simulated_not_real').length;
   const falsePositivePeopleCount = peopleChecks.filter((p) => p.status === 'false_positive').length;
 
   let peopleHeadline = 'No people in view';
   if (feedStatus === 'standby_no_feed') {
     peopleHeadline = 'Start Cam to verify real people';
-  } else if (simulatedPeopleCount > 0) {
-    peopleHeadline = `${simulatedPeopleCount} Sim ${simulatedPeopleCount === 1 ? 'Person' : 'People'} (NOT REAL)`;
   } else if (realPeopleCount > 0 && uncertainStaticPeopleCount > 0) {
     peopleHeadline = `${realPeopleCount} Real · ${uncertainStaticPeopleCount} Static Check`;
   } else if (realPeopleCount > 0) {
@@ -1307,7 +1033,6 @@ export function summarizeRealityVerification(params: {
     feedSubtext,
     realPeopleCount,
     uncertainStaticPeopleCount,
-    simulatedPeopleCount,
     falsePositivePeopleCount,
     totalPeopleDetected: peopleChecks.length,
     peopleHeadline,

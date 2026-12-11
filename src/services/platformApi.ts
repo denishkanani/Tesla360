@@ -46,7 +46,7 @@ export const platformApi = {
     });
   },
 
-  askAiAssistant(payload: {
+  queryAdvisor(payload: {
     question: string;
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
     context?: {
@@ -56,9 +56,19 @@ export const platformApi = {
       weather?: string;
       currentRoadName?: string | null;
       nearbyChargersCount?: number;
+      dtcCode?: string;
+      batteryTempC?: number;
+      motorTempC?: number;
+      odometerKm?: number;
     };
   }) {
-    return apiFetch<{ reply: string; model: string }>('/api/ai/assistant', {
+    return apiFetch<{
+      reply: string;
+      engine: string;
+      ruleCategory: string;
+      matchedVehicleIds: string[];
+      dtcCode?: string;
+    }>('/api/advisor/query', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -270,7 +280,8 @@ export const platformApi = {
       service: string;
       uptimeSeconds: number;
       database: { engine: string; vehicles: number; users: number };
-      aiAssistantReady: boolean;
+      deterministicAdvisorReady: boolean;
+      advisorEngine: string;
       timestamp: string;
     }>('/api/health');
   },

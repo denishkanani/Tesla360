@@ -1,16 +1,16 @@
 Tesla360
-AI-Powered Automotive Platform, Smart Driving Cockpit & Vehicle Intelligence System
+Deterministic Automotive Perception Platform, Smart Driving Cockpit & Vehicle Intelligence System
 1. Project Overview
-Tesla360 is an AI-powered automotive platform designed to combine vehicle discovery, intelligent driving assistance, real-time camera monitoring, GPS tracking, navigation, EV information, and vehicle analytics in one application.
+Tesla360 is a deterministic automotive perception, navigation, and vehicle intelligence platform combining real-time camera monitoring, GPS tracking, OpenStreetMap navigation, 3D visualization, EV range & maintenance telemetry, and rule-based vehicle/DTC diagnostics in one application.
 
-The project aims to create a unified automotive experience inspired by modern intelligent vehicle technology.
+The project operates without any cloud AI APIs, LLMs, or neural-network inference models — relying strictly on classical computer vision, signal processing, calibrated pinhole geometry, geospatial algorithms, and deterministic engineering rules.
 
 The platform combines:
-- AI-powered vehicle assistance.
-- Real-time camera access.
+- Deterministic rule-based EV & OBD-II/DTC vehicle advisor (`server/advisor.ts`).
+- Real-time physical camera access (`getUserMedia`).
 - GPS-based location tracking.
-- Map-based navigation.
-- Computer vision and object detection.
+- OpenStreetMap-based navigation, geocoding, and route calculation.
+- Classical OpenCV and browser pixel-contrast road-surface perception.
 - 3D vehicle visualization.
 - EV charging station discovery.
 - Vehicle comparison.
@@ -19,14 +19,14 @@ The platform combines:
 Important: Tesla360 is an independent research and development project. It is not an official Tesla product and is not a certified autonomous-driving or safety system.
 2. Main Objectives
 No.	Objective	Description
-1	AI Automotive Platform	Build an intelligent automotive application.
+1	Automotive Platform	Build a deterministic automotive cockpit and telemetry application.
 2	Live Camera	Access the physical device camera.
 3	GPS Tracking	Track current geographical location.
 4	Smart Navigation	Display maps, routes and location information.
-5	Computer Vision	Detect objects using AI models.
-6	Vehicle Intelligence	Provide vehicle specifications and comparisons.
-7	EV Intelligence	Display charging stations and EV information.
-8	AI Assistant	Answer automotive-related questions.
+5	Classical Computer Vision	Detect road lanes, glare, visibility, and potholes using deterministic CV.
+6	Vehicle Intelligence	Provide vehicle specifications, comparisons, and DTC fault lookups.
+7	EV Intelligence	Display charging stations and physics-based EV range estimates.
+8	Rule-Based Advisor	Answer EV comparison, range, maintenance, and DTC queries deterministically.
 9	Analytics	Display vehicle and platform statistics.
 10	3D Visualization	Display interactive vehicle models and scenes.
 
@@ -40,27 +40,26 @@ Styling	Tailwind CSS
 Backend	Node.js
 Backend Framework	Express.js
 Database	SQLite
-AI Integration	Google Gemini API
-Computer Vision	TensorFlow.js, COCO-SSD
-Python Backend	FastAPI
-Object Detection	Ultralytics YOLO
-Image Processing	OpenCV
-Numerical Computing	NumPy
+Vehicle & DTC Advisor	Deterministic Rule Engine (SQLite + Automotive/Diagnostic Engines)
+Browser Computer Vision	Deterministic Pixel & Contrast Road-Surface Analysis (`perceptionEngine.ts`)
+Python Backend	FastAPI (Optional)
+Image Processing	OpenCV (IPM Lanes & Shadow-Rejected Potholes)
+Numerical Computing	NumPy, Pinhole + Ground-Plane Fusion, IoU Tracker
 3D Graphics	Three.js
-Maps	Google Maps Platform
+Maps	OpenStreetMap, Leaflet, React Leaflet, Nominatim, Overpass API, OSRM
 Charts	Recharts
 Animation	Motion
 Icons	Lucide React
-Testing	Pytest and existing TypeScript test files
+Testing	Node test runner (`tsx --test`) and Python `unittest`
 Version Control	Git and GitHub
 
 
 4. Project Architecture
 Tesla360 contains three main application areas.
 Component	Responsibility
-React Frontend	User interface, cockpit, camera, maps and dashboards.
-Express Backend	Authentication, vehicle data, AI assistant and application APIs.
-Python FastAPI Backend	Camera-frame processing, perception, trips, incidents and telemetry.
+React Frontend	User interface, cockpit, physical camera CV, maps and dashboards.
+Express Backend	Authentication, vehicle data, deterministic advisor API (`/api/advisor/query`), OSM proxy, and application APIs.
+Python FastAPI Backend	Optional camera-frame OpenCV processing, calibration, tracking, and road-scene pipelines.
 
 
 Architecture Flow
@@ -77,24 +76,22 @@ Architecture Flow
   Cockpit      Dashboard       Authentication  SQLite
      |           |                |            |
   Camera       Analytics       Vehicle APIs   Data
-  GPS          AI Assistant    Gemini API
+  GPS          EV Advisor      Rule Engine + DTC Lookup
   Maps         EV Charging
   3D View      Comparison
           |
           |
-    PYTHON AI BACKEND
+   PYTHON CV BACKEND (Optional)
           |
        FastAPI
           |
      +----+-----+
      |          |
-  OpenCV       YOLO
+  OpenCV    Calibration
      |          |
-  Frames     Detection
+  IPM/Pothole  IoU Tracker
      |
-  Perception
-     |
-  WebSocket
+  WebSocket / REST
 
 5. Complete Project Folder Structure
 The following structure reflects the source project snapshot previously inspected.
@@ -104,7 +101,6 @@ Tesla360/
 ├── .gitignore
 ├── README.md
 ├── package.json
-├── bun.lock
 ├── tsconfig.json
 ├── vite.config.ts
 ├── index.html
@@ -112,14 +108,22 @@ Tesla360/
 ├── server.ts
 │
 ├── server/
-│   ├── ai.ts
+│   ├── advisor.ts
+│   ├── advisor.test.ts
 │   ├── auth.ts
-│   └── db.ts
+│   ├── db.ts
+│   └── osm.ts
 │
 ├── backend/
 │   ├── README.md
 │   ├── main.py
-│   └── requirements.txt
+│   ├── requirements.txt
+│   ├── perception/
+│   │   ├── calibration.py
+│   │   ├── road_scene.py
+│   │   └── tracker.py
+│   └── tests/
+│       └── test_perception.py
 │
 ├── visiondrive-ai/
 │   ├── README.md
@@ -223,13 +227,13 @@ Module	File	Responsibility
 Main Application	App.tsx	Main application state and screen composition.
 Cockpit Header	CockpitTopBar.tsx	Top navigation and cockpit information.
 Cockpit Sidebar	DriveCockpitSidebar.tsx	Driving controls and navigation.
-Live Camera	LiveCameraFeed.tsx	Physical camera access and browser-side object detection.
+Live Camera	LiveCameraFeed.tsx	Physical camera access and browser-side classical pixel/contrast road CV.
 GPS	useLiveGps.ts	Browser GPS location and tracking.
-India Map	RealIndiaMap.tsx	Google Maps integration.
-Map Reality	MapSyncedRealView.tsx	Synchronizes map and reality views.
+India Map	RealIndiaMap.tsx	OpenStreetMap & React Leaflet map, EV chargers, and OSRM route display.
+Map Reality	MapSyncedRealView.tsx	Tactical street-level OpenStreetMap synced with live GPS telemetry.
 3D Reality	RealityView3D.tsx	Three.js-based 3D environment.
 Vehicle Viewer	VehicleViewer360.tsx	Interactive vehicle visualization.
-AI Assistant	AiCarAssistant.tsx	Automotive AI assistant interface.
+EV & DTC Advisor	AiCarAssistant.tsx	Deterministic automotive & DTC engineering advisor interface.
 Vehicle Discovery	VehicleDiscovery360.tsx	Vehicle discovery interface.
 Comparison	VehicleComparison.tsx	Vehicle comparison interface.
 EV Charging	EvChargingPanel.tsx	EV charging information.
@@ -246,8 +250,7 @@ Main technology:
 - getUserMedia().
 - MediaStream.
 - HTML video element.
-- TensorFlow.js.
-- COCO-SSD.
+- Deterministic RGBA road-surface & visibility analyzer (`analyzeRoadSurfacePixels`, `estimateCameraVisibility`).
 Camera Workflow
 Physical Camera
       |
@@ -264,10 +267,10 @@ MediaStream
 Video Element
       |
       v
-AI Object Detection
+Classical Optical CV Analysis
       |
       v
-Detection Results
+Road & Visibility Results
       |
       v
 Cockpit Display
@@ -314,49 +317,43 @@ Location Processing
 Map and Cockpit
 
 Important: Browser GPS accuracy depends on the device hardware and available location services. A laptop may provide approximate location rather than precise GPS coordinates.
-9. Google Maps Integration
-Google Maps is used for geographical visualization and navigation-related information.
+9. OpenStreetMap & Leaflet Integration
+OpenStreetMap, React Leaflet, Nominatim, Overpass API, and OSRM provide free, API-key-free geographical visualization and navigation-related information.
 
 Features include:
-- Map display.
-- Location visualization.
-- Place search.
-- Geocoding.
-- Reverse geocoding.
-- Nearby EV charger discovery.
-- Map-based building information.
-Google Maps is separate from the physical camera system.
+- OpenStreetMap tile display (`© OpenStreetMap contributors`).
+- Browser Geolocation API vehicle tracking.
+- Nominatim place search, geocoding, and reverse geocoding (rate-limited via Express `/api/osm/*` proxy).
+- OSRM driving route computation.
+- Overpass API nearby EV charging station and building discovery.
+OpenStreetMap and map services are strictly separate from the physical camera system.
 
-Design requirement: The main driving display should use the actual physical camera when the user selects camera mode. Google Maps should remain a separate navigation view.
-10. AI and Computer Vision
-Tesla360 contains two computer-vision approaches.
-A. Browser-Based Detection
+Design requirement: The main driving display uses the actual physical camera when the user selects camera mode. OpenStreetMap navigation remains a separate view, and no fake LIVE telemetry or simulated camera footage is displayed.
+10. Classical Computer Vision
+Tesla360 contains two deterministic computer-vision pipelines without any neural-network models.
+A. Browser-Based Optical Analysis
 Technology:
-- TensorFlow.js.
-- COCO-SSD.
+- HTML5 Canvas 2D RGBA frame sampling.
+- `analyzeRoadSurfacePixels` & `estimateCameraVisibility`.
 Purpose:
-- Object detection from browser camera frames.
-- Display detected objects.
-- Support visual perception experiments.
-B. Python-Based Detection
+- Real-time road-surface luminance, glare/waterlogging, pothole contrast clusters, speed-breaker strips, and visibility estimation from live browser camera frames.
+B. Python-Based OpenCV Pipeline (Optional)
 Technology:
 - FastAPI.
 - OpenCV.
-- Ultralytics YOLO.
 - NumPy.
 - WebSockets.
 Purpose:
-- Receive camera frames.
-- Process images.
-- Run configured object detection.
-- Return perception information.
-Important: Detection capabilities depend on the model being installed and configured. The presence of a YOLO integration does not mean Tesla360 includes a custom-trained autonomous-driving model.
+- Receive camera frames via `WS /ws/perception`.
+- Run Inverse Perspective Mapping (IPM) lane polynomial fitting & geometric width gating.
+- Run shadow-rejected pothole verification with temporal persistence.
+- Propagate calibrated pinhole + ground-plane distance uncertainty and multi-frame IoU tracking TTC bounds.
 11. Navigation and Driving Intelligence
 Tesla360 includes several utility engines.
 File	Purpose
 automotiveEngine.ts	EV range and maintenance calculations.
 navigationEngine.ts	Distance, bearing and navigation state logic.
-perceptionEngine.ts	Perception-related helper logic.
+perceptionEngine.ts	Classical pixel CV, calibrated distance, blind-spot, and safety evaluation logic.
 trafficEngine.ts	Traffic density and ETA calculations.
 tripEngine.ts	Trip and GPS calculations.
 validation.ts	Input validation.
@@ -364,17 +361,17 @@ voiceAlerts.ts	Voice alert functionality.
 soundFx.ts	Sound effects.
 
 
-These utilities provide application logic and calculations. They should not be described as a complete autonomous-driving system.
+These utilities provide application logic and deterministic calculations. They should not be described as a certified autonomous-driving system.
 12. Vehicle Intelligence
 Vehicle-related features include:
 - Vehicle discovery.
 - Vehicle specifications.
 - Vehicle comparison.
 - Vehicle viewing.
-- Vehicle-related AI assistance.
+- Rule-based vehicle & OBD-II/DTC engineering advisor.
 - EV range estimation.
 - Maintenance information.
-Some calculations are formula-based rather than produced by trained machine-learning models.
+All calculations are deterministic and formula-based rather than produced by trained machine-learning models.
 13. EV Charging System
 The EV charging module is designed to display charging-related information.
 
@@ -385,21 +382,19 @@ Potential information includes:
 - Distance from current location.
 - EV range information.
 Real-time charger availability requires an appropriate live data provider. It should not be assumed from a map marker alone.
-14. AI Assistant
-The AI assistant uses Google's Gemini API through the server-side AI service.
+14. Deterministic EV & DTC Advisor
+The vehicle advisor uses deterministic TypeScript engineering rules backed by the SQLite vehicle catalog and static OBD-II/EV diagnostic lookup tables.
 
 Main file:
 
-server/ai.ts
+server/advisor.ts
 
-The assistant is designed to support automotive-related questions and vehicle information.
-
-Requirements:
-- Valid Gemini API key.
-- Supported model access.
-- Server-side API configuration.
-- Proper error handling.
-The Gemini API key must never be exposed in frontend code.
+The advisor supports:
+- OBD-II / EV DTC fault lookup (`P0A80`, `P0A1F`, `U0100`, etc.) + thermal threshold diagnostics.
+- Side-by-side EV comparison using physics and spec scoring.
+- Physics-based EV range and DC fast-charging estimation (`predictEvRange`).
+- Monsoon/high-mileage wear and service forecasting (`predictVehicleMaintenance`).
+- Budget and ranking queries against SQLite vehicles without any external AI API key.
 15. Backend Architecture
 Tesla360 has two backend implementations.
 A. Express Backend
@@ -410,7 +405,7 @@ Responsibilities:
 - Authentication.
 - Vehicle management.
 - Customer operations.
-- AI assistant integration.
+- Deterministic EV & DTC advisor (`POST /api/advisor/query`).
 - Admin operations.
 - Database communication.
 - Vite development middleware.
@@ -418,17 +413,20 @@ B. Python FastAPI Backend
 Main file: backend/main.py
 
 Responsibilities:
-- Health endpoint.
-- Trip management.
-- Incident management.
-- Telemetry processing.
-- Camera-frame WebSocket processing.
-- Optional YOLO-based detection.
-The Python backend is separate from the main Express server.
+- Health endpoint (`/api/health`).
+- Camera calibration endpoints (`/api/calibration`, `/api/calibration/evaluate`).
+- Classical OpenCV camera-frame WebSocket processing (`WS /ws/perception`).
+The Python backend is separate from the main Express server and is optional during local development.
 16. API Endpoints
 Express API
 Method	Endpoint	Purpose
-GET	/api/health	Application health.
+GET	/api/health	Application health and advisor readiness.
+GET	/api/perception/status	Checks optional local Python OpenCV perception backend availability.
+GET	/api/osm/search	Rate-limited Nominatim place search proxy.
+GET	/api/osm/reverse	Rate-limited Nominatim reverse-geocoding proxy.
+GET	/api/osm/chargers	Overpass API nearby EV charger lookup.
+GET	/api/osm/buildings	Overpass API nearby building lookup.
+POST	/api/osm/route	OSRM driving route calculation.
 GET	/api/docs	API documentation route.
 GET	/api/auth/admin-status	Admin status.
 GET	/api/auth/me	Current user information.
@@ -439,7 +437,7 @@ POST	/api/auth/admin-login	Admin login.
 POST	/api/auth/logout	Logout.
 GET	/api/vehicles	Retrieve vehicles.
 POST	/api/vehicles/:id/view	Record vehicle view.
-POST	/api/ai/assistant	AI assistant request.
+POST	/api/advisor/query	Deterministic rule-based EV & DTC advisor query.
 GET	/api/customer/favorites	Retrieve favorites.
 POST	/api/customer/favorites	Add favorite.
 DELETE	/api/customer/favorites/:vehicleId	Remove favorite.
@@ -456,14 +454,11 @@ PUT	/api/admin/settings	Update settings.
 
 Python FastAPI
 Method	Endpoint	Purpose
-GET	/api/health	Health check.
-GET	/api/trips	Retrieve trips.
-POST	/api/trips	Create trip.
-GET	/api/incidents	Retrieve incidents.
-POST	/api/incidents	Create incident.
-DELETE	/api/incidents/{id}	Delete incident.
-POST	/api/telemetry	Submit telemetry.
-WebSocket	/ws/perception	Receive and process camera frames.
+GET	/api/health	Health check and RoadScenePipeline status.
+GET	/api/calibration	Inspect active pinhole camera intrinsics.
+POST	/api/calibration	Update camera calibration parameters.
+POST	/api/calibration/evaluate	Evaluate distance RMSE on ground-truth samples.
+WebSocket	/ws/perception	Receive and process camera frames with classical OpenCV CV.
 
 
 17. Database Architecture
@@ -481,41 +476,26 @@ The database supports application records such as:
 - Comparisons.
 - Platform settings.
 - Application events.
-The Python backend has its own SQLite persistence for:
-- Trips.
-- Incidents.
-- Telemetry events.
-The two backends should not be assumed to share the same database automatically.
+The Express server stores users, sessions, vehicles, favorites, comparisons, platform settings, and application events in local SQLite (`server/db.ts`).
 18. Environment Variables
-Create a .env file in the project root.
+The application runs out of the box with zero AI API keys, paid map keys, or external perception environment variables required. Optional server variables can be placed in a .env file in the project root.
 Variable	Purpose	Required?
-VITE_GOOGLE_MAPS_API_KEY	Google Maps frontend integration.	If Maps are used
-GEMINI_API_KEY	Gemini AI assistant access.	If AI assistant is used
 TESLA360_ADMIN_PASSCODE	Initial admin setup passcode.	Optional
-TESLA360_ALLOWED_ORIGINS	Python backend CORS allowlist.	Optional
-TESLA360_API_KEY	Optional Python backend API authentication.	Optional
-TESLA360_DB_PATH	Python backend database path configuration.	Optional
+TESLA360_CORS_ORIGINS	Python backend CORS allowlist.	Optional
+PERCEPTION_API_URL	Optional local Python OpenCV perception URL.	Optional
 
 
 Example
-VITE_GOOGLE_MAPS_API_KEY=your_google_maps_key
-
-GEMINI_API_KEY=your_gemini_api_key
-
 TESLA360_ADMIN_PASSCODE=your_secure_passcode
 
-TESLA360_ALLOWED_ORIGINS=http://localhost:3000
+TESLA360_CORS_ORIGINS=http://localhost:3000
 
-TESLA360_API_KEY=your_secure_api_key
-
-TESLA360_DB_PATH=./tesla360.db
-
-Security:
+Security & Optional Backends:
 - Never commit .env to GitHub.
 - Never expose private API keys using VITE_ variables.
-- Restrict Google Maps API keys by website referrer and enabled APIs.
+- Maps, geocoding, EV chargers, and routing use free OpenStreetMap services (Leaflet, Nominatim, Overpass API, OSRM) with no API key required.
+- The Python perception REST/WebSocket backend is completely optional during local development. When unavailable, the UI clearly displays "Optical CV Perception Backend Not Connected" and falls back cleanly to browser-local classical road-surface CV without fake telemetry.
 - Use strong secrets in production.
-The variables VITE_PERCEPTION_API_URL, VITE_PERCEPTION_WS_URL, TESLA360_CORS_ORIGINS, TESLA360_YOLO_WEIGHTS, TESLA360_LANE_MODEL_PATH and TESLA360_HAZARD_MODEL_PATH were not referenced in the inspected source snapshot. Do not add them as supported settings unless the code is updated to read them.
 19. Installation
 Requirements
 Install:
@@ -596,40 +576,23 @@ Express backend	Implemented
 SQLite database	Implemented
 User authentication	Implemented
 Vehicle APIs	Implemented
-AI assistant integration	Implemented, requires API configuration
+Deterministic EV & DTC Advisor	Implemented (rule-based, zero external APIs)
 Browser camera integration	Implemented
-Browser object detection	Integrated
+Browser classical optical CV	Implemented
 Browser GPS	Implemented
-Google Maps integration	Integrated
+OpenStreetMap & Leaflet integration	Implemented
 3D visualization	Implemented
 Vehicle comparison	Implemented
 EV range calculations	Implemented
-Python FastAPI backend	Implemented
-Python WebSocket perception endpoint	Implemented
-YOLO integration	Present, requires model configuration
-Custom autonomous-driving model	Not established
+Python FastAPI backend	Optional (shows clear status when disconnected)
+Python WebSocket perception endpoint	Optional (classical OpenCV IPM & pothole CV)
+Custom autonomous-driving model	Not applicable (deterministic system)
 Complete autonomous driving	Not implemented
 Certified safety system	Not implemented
-VisionDrive AI full pipeline	Not implemented; Stage 1 scaffold
+VisionDrive AI full pipeline	Legacy unused directory; not part of Tesla360 runtime
 
 
-24. Future Development Roadmap
-Phase	Planned Development
-Phase 1	Improve application architecture and code quality.
-Phase 2	Improve physical camera integration.
-Phase 3	Improve GPS accuracy reporting and tracking.
-Phase 4	Integrate reliable object detection models.
-Phase 5	Add vehicle, pedestrian and traffic-sign detection.
-Phase 6	Add lane detection and road understanding.
-Phase 7	Improve tracking across video frames.
-Phase 8	Add distance estimation with calibrated sensors or suitable depth methods.
-Phase 9	Develop risk assessment and warning systems.
-Phase 10	Add trip recording and incident reporting.
-Phase 11	Improve AI assistant and automotive knowledge.
-Phase 12	Add monitoring, evaluation and deployment infrastructure.
-
-
-25. Important Limitations
+24. Important Limitations
 Tesla360 is a research prototype.
 
 It must not be used as a replacement for:
@@ -638,16 +601,14 @@ It must not be used as a replacement for:
 - A professional navigation device.
 - A validated collision-warning system.
 - A certified autonomous-driving platform.
-Object detection can be inaccurate. GPS can be unreliable. Camera visibility can be limited. Network services can fail.
+Computer vision and sensor heuristics can be inaccurate. GPS can be unreliable. Camera visibility can be limited. Network services can fail.
 
 All driving decisions must remain under the control of a qualified human driver.
-26. GitHub Repository
+25. GitHub Repository
 Repository:
 https://github.com/denishkanani/Tesla360
 
 Owner:
 denishkanani
-27. Project Vision
-Tesla360 aims to explore how artificial intelligence, computer vision, GPS, real-time camera processing, automotive software and intelligent vehicle interfaces can work together in a unified platform.
-
-The long-term goal is to develop a modular automotive intelligence platform with reliable perception, transparent system status, measurable performance and responsible AI integration.
+26. Project Vision
+Tesla360 explores how deterministic classical computer vision, GPS, real-time camera processing, automotive engineering formulas, and intelligent vehicle interfaces can work together transparently without black-box neural dependencies.

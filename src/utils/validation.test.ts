@@ -10,7 +10,6 @@ import {
 import {
   classifyLiveSceneContext,
   formatRealObjectLabel,
-  mapCocoClass,
 } from './perceptionEngine';
 
 test('sanitizePlaceQuery strips control characters and HTML brackets while preserving place names', () => {
@@ -56,7 +55,7 @@ test('sanitizeIncidentSnapshot accepts valid JPEG data URLs and drops invalid im
     capturedAt: '10:30:00',
     roadName: 'MG Road',
     speedKmh: 42,
-    visionSource: 'browser_tfjs',
+    visionSource: 'browser_cv',
     summary: 'Pedestrian detected',
     objectsCount: 3,
     imageDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
@@ -79,12 +78,10 @@ test('sanitizeIncidentSnapshot accepts valid JPEG data URLs and drops invalid im
   assert.equal(blocked.speedKmh, 260);
 });
 
-test('mapCocoClass and formatRealObjectLabel recognize real-world objects beyond vehicles', () => {
-  assert.equal(mapCocoClass('chair'), 'real_object');
-  assert.equal(mapCocoClass('laptop'), 'real_object');
-  assert.equal(mapCocoClass('stop sign'), 'stop_sign');
-  assert.equal(mapCocoClass('person'), 'pedestrian');
+test('formatRealObjectLabel normalizes detected object labels cleanly', () => {
   assert.equal(formatRealObjectLabel('dining table'), 'Dining Table');
+  assert.equal(formatRealObjectLabel('  speed breaker  '), 'Speed Breaker');
+  assert.equal(formatRealObjectLabel(''), 'Object');
 });
 
 test('classifyLiveSceneContext never reports fake buildings when nearbyBuildingsCount is zero', () => {
@@ -98,24 +95,24 @@ test('classifyLiveSceneContext never reports fake buildings when nearbyBuildings
   assert.equal(standbyCtx.realBuildingsCount, 0);
 
   const liveObjCtx = classifyLiveSceneContext({
-    visionSource: 'browser_tfjs',
+    visionSource: 'browser_cv',
     objects: [
       {
-        id: 'tf-0-real_object',
-        className: 'real_object',
-        label: 'Chair',
-        rawCocoClass: 'chair',
+        id: 'cv-0-pothole',
+        className: 'pothole',
+        label: 'Pothole',
+        rawObjectLabel: 'pothole',
         confidence: 0.88,
-        bboxNorm: [0.3, 0.4, 0.2, 0.3],
+        bboxNorm: [0.3, 0.7, 0.2, 0.15],
         laneIndex: 0,
-        distanceMeters: 2.8,
+        distanceMeters: 9.8,
         relativeSpeedKmh: 0,
         ttcSeconds: null,
         wrongSide: false,
         aggressiveWeave: false,
-        riskLevel: 'nominal',
+        riskLevel: 'caution',
         cameraSlot: 'front',
-        source: 'live_ai',
+        source: 'live_cv',
       },
     ],
     nearbyBuildingsCount: 0,
