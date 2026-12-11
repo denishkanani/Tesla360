@@ -69,8 +69,8 @@ def classify_contour_geometry(
         approx_z = (intrinsics.fy * 1.5) / (height_norm * intrinsics.height)
         est_width_m = (width_norm * intrinsics.width * approx_z) / max(1.0, intrinsics.fx)
 
-    # Narrow upright contour -> pedestrian / bicycle / motorcycle
-    if 0.22 <= aspect <= 0.62 and 0.075 <= height_norm <= 0.65:
+    # Narrow upright contour -> pedestrian / bicycle / scooter / motorcycle
+    if 0.22 <= aspect <= 0.65 and 0.075 <= height_norm <= 0.65:
         if est_width_m is not None and est_width_m > 1.35:
             return (
                 "unknown_object",
@@ -80,6 +80,8 @@ def classify_contour_geometry(
             )
         if aspect <= 0.45:
             return ("pedestrian", "vulnerable_user", 0.72, "Tall upright narrow silhouette")
+        if aspect <= 0.54 and area_fill_ratio >= 0.68:
+            return ("scooter", "vehicle", 0.69, "Compact step-through scooter two-wheeler contour")
         return ("motorcycle", "vehicle", 0.68, "Semi-upright two-wheeler contour")
 
     # Tall & large commercial chassis -> bus or truck

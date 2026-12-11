@@ -10,6 +10,7 @@ export interface NmeaFix {
   sentenceType: string;
   lat: number | null;
   lng: number | null;
+  altitudeMeters: number | null;
   speedKmh: number | null;
   headingDeg: number | null;
   satellites: number | null;
@@ -56,6 +57,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
       sentenceType: 'UNKNOWN',
       lat: null,
       lng: null,
+      altitudeMeters: null,
       speedKmh: null,
       headingDeg: null,
       satellites: null,
@@ -74,6 +76,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
     const fixQ = Number(fields[6] || '0');
     const sats = Number(fields[7] || '0');
     const hdop = Number(fields[8] || '0');
+    const alt = fields[9] !== undefined && fields[9] !== '' ? Number(fields[9]) : NaN;
     const lat = parseNmeaCoord(fields[2] ?? '', fields[3] ?? '', true);
     const lng = parseNmeaCoord(fields[4] ?? '', fields[5] ?? '', false);
     const valid = fixQ > 0 && lat !== null && lng !== null;
@@ -82,6 +85,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
       sentenceType,
       lat: valid ? lat : null,
       lng: valid ? lng : null,
+      altitudeMeters: valid && Number.isFinite(alt) ? Number(alt.toFixed(1)) : null,
       speedKmh: null,
       headingDeg: null,
       satellites: Number.isFinite(sats) ? sats : null,
@@ -104,6 +108,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
       sentenceType,
       lat: valid ? lat : null,
       lng: valid ? lng : null,
+      altitudeMeters: null,
       speedKmh: valid && Number.isFinite(knots) ? Number((knots * 1.852).toFixed(1)) : null,
       headingDeg:
         valid && trackDeg !== null && Number.isFinite(trackDeg)
@@ -126,6 +131,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
       sentenceType,
       lat: null,
       lng: null,
+      altitudeMeters: null,
       speedKmh: valid ? Number(kmh.toFixed(1)) : null,
       headingDeg:
         trackDeg !== null && Number.isFinite(trackDeg) ? Number(trackDeg.toFixed(1)) : null,
@@ -142,6 +148,7 @@ export function parseNmeaSentence(sentence: string): NmeaFix {
     sentenceType,
     lat: null,
     lng: null,
+    altitudeMeters: null,
     speedKmh: null,
     headingDeg: null,
     satellites: null,

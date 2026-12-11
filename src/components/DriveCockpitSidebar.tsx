@@ -690,8 +690,11 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                   </div>
                 </div>
                 <div className="border-l border-white/[0.06] pl-4">
-                  <div className="text-[11px] font-sans text-zinc-500">Last Fix</div>
+                  <div className="text-[11px] font-sans text-zinc-500">Altitude &amp; Fix</div>
                   <div className="text-zinc-200 font-medium mt-0.5" data-testid="gps-last-updated">
+                    {typeof realGpsReading?.altitudeMeters === 'number'
+                      ? `${Math.round(realGpsReading.altitudeMeters)}m · `
+                      : ''}
                     {formatSensorClock(lastGpsUpdatedAt)}
                   </div>
                 </div>
@@ -1188,18 +1191,25 @@ export const DriveCockpitSidebar: React.FC<DriveCockpitSidebarProps> = ({
                 <h2 className="font-display text-xs font-semibold tracking-wide text-zinc-200">
                   Traffic &amp; Forecast
                 </h2>
-                <span
-                  className={`text-[11px] font-medium ${
-                    trafficDensity.level === 'heavy'
-                      ? 'text-rose-400'
-                      : trafficDensity.level === 'medium'
-                      ? 'text-amber-300'
-                      : 'text-emerald-400'
-                  }`}
-                  data-testid="traffic-density-badge"
-                >
-                  {trafficDensity.label}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {trafficDensity.provenance && (
+                    <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-zinc-300">
+                      {trafficDensity.provenance}
+                    </span>
+                  )}
+                  <span
+                    className={`text-[11px] font-medium ${
+                      trafficDensity.level === 'heavy'
+                        ? 'text-rose-400'
+                        : trafficDensity.level === 'medium'
+                        ? 'text-amber-300'
+                        : 'text-emerald-400'
+                    }`}
+                    data-testid="traffic-density-badge"
+                  >
+                    {trafficDensity.label}
+                  </span>
+                </div>
               </div>
 
               <div className="flex items-center justify-between text-xs text-zinc-400">

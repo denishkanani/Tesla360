@@ -3,7 +3,15 @@ import type {
   CameraFacingMode,
   CameraSlot,
   CanonicalCameraPosition,
+  ResolutionPreset,
+  TargetFpsOption,
 } from '../types/trip';
+
+export function parseResolutionPreset(preset: ResolutionPreset): { width: number; height: number } {
+  if (preset === '640x480') return { width: 640, height: 480 };
+  if (preset === '1920x1080') return { width: 1920, height: 1080 };
+  return { width: 1280, height: 720 };
+}
 
 export interface CameraCalibrationProfile {
   fxNorm: number;
@@ -375,6 +383,8 @@ export interface CameraSlotBinding {
   shortLabel: string;
   deviceId: string | null;
   deviceLabel: string | null;
+  resolution: ResolutionPreset;
+  targetFps: TargetFpsOption;
   connectionStatus: CameraConnectionStatus;
   lastError: string | null;
   fps: number;
@@ -403,6 +413,8 @@ export class MultiCameraManager {
         shortLabel: spec.shortLabel,
         deviceId: null,
         deviceLabel: null,
+        resolution: '1280x720',
+        targetFps: 24,
         connectionStatus: 'standby',
         lastError: null,
         fps: 0,
@@ -466,6 +478,21 @@ export class MultiCameraManager {
         ...current.calibration,
         ...patch,
       },
+    };
+    this.bindings.set(pos, updated);
+    return updated;
+  }
+
+  updateStreamConfig(
+    slot: CameraSlot,
+    config: { resolution?: ResolutionPreset; targetFps?: TargetFpsOption }
+  ): CameraSlotBinding {
+    const pos = normalizeCameraPosition(slot);
+    const current = this.bindings.get(pos)!;
+    const updated: CameraSlotBinding = {
+      ...current,
+      resolution: config.resolution ?? current.resolution,
+      targetFps: config.targetFps ?? current.targetFps,
     };
     this.bindings.set(pos, updated);
     return updated;

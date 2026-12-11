@@ -187,6 +187,7 @@ export interface AnprCandidateResult {
   privacyToken: string | null;
   confidence: number;
   bboxNorm: [number, number, number, number] | null;
+  attachedTrackId?: string | null;
   reason: string;
   rawCropStored: false;
 }
@@ -532,3 +533,190 @@ export function runClassicalAnprOnRgba(params: {
     rawCropStored: false,
   };
 }
+
+/**
+ * Applies horizontal shear/deskew normalization across an RGBA plate crop to straighten angled plates.
+ */
+export function deskewPlateRgba(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  skewSlope: number;
+}): Uint8ClampedArray {
+  const { rgba, width, height, skewSlope } = params;
+  const out = new Uint8ClampedArray(rgba.length);
+  const clampedSlope = Math.max(-0.35, Math.min(0.35, skewSlope));
+  const halfX = width * 0.5;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const sy = Math.max(0, Math.min(height - 1, Math.round(y + (x - halfX) * clampedSlope)));
+      const srcIdx = (sy * width + x) * 4;
+      const dstIdx = (y * width + x) * 4;
+      out[dstIdx] = rgba[srcIdx];
+      out[dstIdx + 1] = rgba[srcIdx + 1];
+      out[dstIdx + 2] = rgba[srcIdx + 2];
+      out[dstIdx + 3] = rgba[srcIdx + 3];
+    }
+  }
+  return out;
+}
+
+/**
+ * Links an ANPR candidate bounding box to its closest enclosing tracked vehicle.
+ */
+export function associatePlateWithVehicleTrack<
+  T extends { id: string; trackId?: string; className: string; bboxNorm: [number, number, number, number] }
+>(
+  plateBboxNorm: [number, number, number, number] | null,
+  vehicles: T[]
+): string | null {
+  if (!plateBboxNorm) return null;
+  const px = plateBboxNorm[0] + plateBboxNorm[2] * 0.5;
+  const py = plateBboxNorm[1] + plateBboxNorm[3] * 0.5;
+
+  let bestId: string | null = null;
+  let bestDist = 0.25;
+  for (const v of vehicles) {
+    if (!['car', 'motorcycle', 'scooter', 'bus', 'truck'].includes(v.className)) continue;
+    const [vx, vy, vw, vh] = v.bboxNorm;
+    if (px >= vx && px <= vx + vw && py >= vy && py <= vy + vh) {
+      return v.trackId ?? v.id;
+    }
+    const d = Math.hypot(px - (vx + vw * 0.5), py - (vy + vh * 0.65));
+    if (d < bestDist) {
+      bestDist = d;
+      bestId = v.trackId ?? v.id;
+    }
+  }
+  return bestId;
+}
+
+/**
+ * Multi-frame ANPR consensus accumulator keyed by vehicle trackId or camera slot.
+ */
+export class MultiFrameAnprConsensus {
+  private readonly votes = new Map<string, Array<{ plate: string; confidence: number; ts: number }>>();
+
+  recordObservation(
+    trackKey: string,
+    rawPlate: string,
+    confidence: number,
+    timestampMs = Date.now()
+  ): {
+    consensusReached: boolean;
+    agreedPlate: string | null;
+    maskedPlate: string;
+    votes: number;
+    avgConfidence: number;
+  } {
+    const validation = validateIndianPlateFormat(rawPlate);
+    if (!validation.valid) {
+      return {
+        consensusReached: false,
+        agreedPlate: null,
+        maskedPlate: 'Number plate not readable.',
+        votes: 0,
+        avgConfidence: 0,
+      };
+    }
+
+    const bucket = (this.votes.get(trackKey) ?? []).filter((e) => timestampMs - e.ts <= 8000);
+    bucket.push({ plate: validation.normalized, confidence, ts: timestampMs });
+    if (bucket.length > 8) bucket.shift();
+    this.votes.set(trackKey, bucket);
+
+    const counts = new Map<string, { count: number; sumConf: number }>();
+    for (const item of bucket) {
+      const prev = counts.get(item.plate) ?? { count: 0, sumConf: 0 };
+      counts.set(item.plate, { count: prev.count + 1, sumConf: prev.sumConf + item.confidence });
+    }
+    let winner = validation.normalized;
+    let winnerCount = 0;
+    let winnerSum = 0;
+    for (const [plate, stat] of counts.entries()) {
+      if (stat.count > winnerCount || (stat.count === winnerCount && stat.sumConf > winnerSum)) {
+        winner = plate;
+        winnerCount = stat.count;
+        winnerSum = stat.sumConf;
+      }
+    }
+
+    const avgConf = Number((winnerSum / Math.max(1, winnerCount)).toFixed(2));
+    return {
+      consensusReached: winnerCount >= 2,
+      agreedPlate: winnerCount >= 2 ? winner : null,
+      maskedPlate: maskIndianPlate(winner),
+      votes: winnerCount,
+      avgConfidence: avgConf,
+    };
+  }
+
+  clear(): void {
+    this.votes.clear();
+  }
+}
+
+let tesseractWorkerPromise: Promise<{ recognize: (img: HTMLCanvasElement) => Promise<{ data?: { text?: string; confidence?: number } }>; terminate: () => Promise<unknown> } | null> | null = null;
+
+/**
+ * Local WASM Tesseract OCR runner using local `/wasm/tesseract/` runtime assets (zero paid cloud OCR API).
+ */
+export async function recognizePlateWithLocalTesseract(
+  canvas: HTMLCanvasElement
+): Promise<AnprCandidateResult | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (!tesseractWorkerPromise) {
+      tesseractWorkerPromise = (async () => {
+        const { createWorker } = await import('tesseract.js');
+        const worker = await createWorker('eng', 1, {
+          workerPath: '/wasm/tesseract/worker.min.js',
+          corePath: '/wasm/tesseract/tesseract-core-simd-lstm.wasm.js',
+          logger: () => undefined,
+        });
+        await worker.setParameters({
+          tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+        });
+        return worker as unknown as {
+          recognize: (img: HTMLCanvasElement) => Promise<{ data?: { text?: string; confidence?: number } }>;
+          terminate: () => Promise<unknown>;
+        };
+      })().catch(() => null);
+    }
+    const worker = await tesseractWorkerPromise;
+    if (!worker) return null;
+
+    const out = await worker.recognize(canvas);
+    const text = String(out?.data?.text ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const conf = Number(((out?.data?.confidence ?? 0) / 100).toFixed(2));
+    const validation = validateIndianPlateFormat(text);
+    if (!validation.valid || conf < 0.45) {
+      return {
+        readable: false,
+        displayText: 'Number plate not readable.',
+        maskedPlate: 'Number plate not readable.',
+        rawPlate: null,
+        privacyToken: null,
+        confidence: conf,
+        bboxNorm: null,
+        reason: `Local Tesseract OCR did not validate Indian format (${validation.reason})`,
+        rawCropStored: false,
+      };
+    }
+    const masked = maskIndianPlate(validation.normalized);
+    return {
+      readable: true,
+      displayText: masked,
+      maskedPlate: masked,
+      rawPlate: validation.normalized,
+      privacyToken: ephemeralLocalPlateToken(),
+      confidence: conf,
+      bboxNorm: [0.22, 0.48, 0.56, 0.24],
+      reason: `Local Tesseract LSTM OCR · ${validation.reason}`,
+      rawCropStored: false,
+    };
+  } catch {
+    return null;
+  }
+}
+

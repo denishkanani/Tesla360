@@ -3,18 +3,24 @@ import {
   AlertTriangle,
   Camera,
   CameraOff,
+  Cpu,
+  Grid3X3,
   RefreshCw,
   SlidersHorizontal,
   SwitchCamera,
   X,
 } from 'lucide-react';
 import {
+  CanonicalCameraPosition,
   DetectedObjectClass,
   CameraConnectionStatus,
   CameraFacingMode,
   CameraSlot,
   CameraVisibilityEstimate,
   DetectedPerceptionObject,
+  LocalAiBackendType,
+  ResolutionPreset,
+  TargetFpsOption,
   VisionEngineSource,
 } from '../types/trip';
 import {
@@ -37,10 +43,25 @@ import {
   MultiCameraManager,
   NINE_CAMERA_SPECS,
   normalizeCameraPosition,
+  parseResolutionPreset,
   type CameraSlotBinding,
 } from '../utils/multiCameraManager';
-import { ClassicalBrowserDetector } from '../utils/classicalVisionEngine';
-import { runClassicalAnprOnRgba, type AnprCandidateResult } from '../utils/anprEngine';
+import {
+  ClassicalBrowserDetector,
+  associateTracksAcrossCameras,
+} from '../utils/classicalVisionEngine';
+import {
+  MultiFrameAnprConsensus,
+  associatePlateWithVehicleTrack,
+  recognizePlateWithLocalTesseract,
+  runClassicalAnprOnRgba,
+  type AnprCandidateResult,
+} from '../utils/anprEngine';
+import {
+  LocalNeuralInferenceManager,
+  TemporalConfidenceSmoother,
+  detectHardwareAcceleratorSupport,
+} from '../utils/localAiEngine';
 import {
   computeCameraTrafficIntelligence,
   type CameraTrafficIntelligence,
@@ -71,6 +92,7 @@ interface LiveCameraFeedProps {
   autoStartSignal: boolean;
   minConfidence?: number;
   strictLiveness?: boolean;
+  egoSpeedKmh?: number | null;
   compact?: boolean;
   embedded?: boolean;
   facingMode?: CameraFacingMode;
@@ -93,6 +115,9 @@ const DOMAIN_CLASS_BY_LABEL: Record<string, DetectedObjectClass> = {
   car: 'car',
   motorcycle: 'motorcycle',
   motorbike: 'motorcycle',
+  scooter: 'scooter',
+  moped: 'scooter',
+  'two-wheeler': 'scooter',
   bicycle: 'bicycle',
   bus: 'bus',
   truck: 'truck',
@@ -103,7 +128,9 @@ const DOMAIN_CLASS_BY_LABEL: Record<string, DetectedObjectClass> = {
   waterlogging: 'waterlogging',
   debris: 'debris',
   'traffic light': 'traffic_light',
+  traffic_light: 'traffic_light',
   'stop sign': 'stop_sign',
+  stop_sign: 'stop_sign',
   unknown_object: 'unknown_object',
   'unknown object': 'unknown_object',
 };
@@ -124,6 +151,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   autoStartSignal,
   minConfidence = 0.45,
   strictLiveness = true,
+  egoSpeedKmh = null,
   compact = false,
   embedded = false,
   facingMode: controlledFacingMode,
@@ -141,6 +169,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const workCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const streamsBySlotRef = useRef<Map<CanonicalCameraPosition, MediaStream>>(new Map());
+  const surroundVideoRefs = useRef<Map<CanonicalCameraPosition, HTMLVideoElement | null>>(new Map());
+  const tracksBySlotRef = useRef<Map<CanonicalCameraPosition, DetectedPerceptionObject[]>>(new Map());
   const wsRef = useRef<WebSocket | null>(null);
   const startSeqRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
@@ -152,6 +183,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   minConfRef.current = minConfidence;
   const strictLivenessRef = useRef(strictLiveness);
   strictLivenessRef.current = strictLiveness;
+  const egoSpeedRef = useRef<number | null>(egoSpeedKmh);
+  egoSpeedRef.current = egoSpeedKmh;
 
   const [internalFacingMode, setInternalFacingMode] = useState<CameraFacingMode>('environment');
   const [internalDeviceId, setInternalDeviceId] = useState<string>('');
@@ -189,29 +222,55 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     label: 'Standby · Awaiting Camera',
     contrastScore: 0.62,
     meanLuminance: 124,
-    disclaimer: 'Prototype image-contrast heuristic — not weather-sensor certified.',
+    disclaimer: 'Image-contrast heuristic — not weather-sensor certified.',
   });
   const [pythonBackendConnected, setPythonBackendConnected] = useState<boolean>(false);
   const [backendConnectionNote, setBackendConnectionNote] = useState<string>(
-    'Optical CV Perception Backend Not Connected · Browser Optical CV Ready'
+    'Python CV Server Offline · Local On-Device Hybrid AI Ready'
   );
   const [sensorDrawerOpen, setSensorDrawerOpen] = useState<boolean>(false);
+  const [surroundGridOpen, setSurroundGridOpen] = useState<boolean>(false);
+  const [aiMode, setAiMode] = useState<'hybrid_coco_ssd' | 'classical_cv'>('hybrid_coco_ssd');
+  const [preferredBackend, setPreferredBackend] = useState<LocalAiBackendType>('auto');
+  const [aiStats, setAiStats] = useState<{
+    activeBackend: string;
+    modelId: string;
+    latencyMs: number;
+    fps: number;
+    loaded: boolean;
+  }>({
+    activeBackend: 'browser-classical-cv',
+    modelId: 'tfjs-coco-ssd-mobilenet-v2',
+    latencyMs: 0,
+    fps: 0,
+    loaded: false,
+  });
+  const [crossCamMatchesCount, setCrossCamMatchesCount] = useState<number>(0);
   const [anprResult, setAnprResult] = useState<AnprCandidateResult | null>(null);
+  const [anprConsensusCount, setAnprConsensusCount] = useState<number>(0);
   const [revealPlateRaw, setRevealPlateRaw] = useState<boolean>(false);
   const [cameraTraffic, setCameraTraffic] = useState<CameraTrafficIntelligence | null>(null);
   const multiCamRef = useRef<MultiCameraManager>(new MultiCameraManager(120));
   const classicalDetectorRef = useRef<ClassicalBrowserDetector>(new ClassicalBrowserDetector());
+  const localAiRef = useRef<LocalNeuralInferenceManager>(new LocalNeuralInferenceManager());
+  const temporalSmootherRef = useRef<TemporalConfidenceSmoother>(new TemporalConfidenceSmoother());
+  const anprConsensusRef = useRef<MultiFrameAnprConsensus>(new MultiFrameAnprConsensus());
+  const neuralBusyRef = useRef<boolean>(false);
+  const ocrBusyRef = useRef<boolean>(false);
   const frameSeqRef = useRef<number>(0);
   const lastTokenizedPlateRef = useRef<string>('');
   const [cameraBindings, setCameraBindings] = useState<CameraSlotBinding[]>(() =>
     multiCamRef.current.getAllSlots()
   );
+  const [activeResolution, setActiveResolution] = useState<ResolutionPreset>('1280x720');
+  const [activeTargetFps, setActiveTargetFps] = useState<TargetFpsOption>(24);
   const calibrationPresetRef = useRef(CAMERA_INTRINSICS_PRESETS.uncalibrated_default);
   calibrationPresetRef.current =
     CAMERA_INTRINSICS_PRESETS[calibrationPresetId] ?? CAMERA_INTRINSICS_PRESETS.uncalibrated_default;
 
   const cameraActive = cameraStatus === 'live';
   const activeCanonicalPosition = normalizeCameraPosition(activeSlot);
+  const hardwareCaps = detectHardwareAcceleratorSupport();
 
   // Probe optional Python perception backend cleanly via Express /api/perception/status (no console connection errors when offline)
   const checkOptionalPythonBackend = useCallback(async (): Promise<{
@@ -354,7 +413,36 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     return () => onRegisterSnapshotter(null);
   }, [cameraActive, onRegisterSnapshotter]);
 
+  const stopSlotStream = useCallback((slot: CameraSlot) => {
+    const canonical = normalizeCameraPosition(slot);
+    const existing = streamsBySlotRef.current.get(canonical);
+    if (existing) {
+      existing.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      streamsBySlotRef.current.delete(canonical);
+    }
+    if (streamRef.current === existing) {
+      streamRef.current = null;
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    }
+    const vid = surroundVideoRefs.current.get(canonical);
+    if (vid) vid.srcObject = null;
+    multiCamRef.current.updateStatus(canonical, 'standby', null);
+    setCameraBindings(multiCamRef.current.getAllSlots());
+  }, []);
+
   const stopTracksAndSocket = useCallback(() => {
+    streamsBySlotRef.current.forEach((s) => {
+      s.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+    });
+    streamsBySlotRef.current.clear();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => {
         t.onended = null;
@@ -365,6 +453,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    surroundVideoRefs.current.forEach((vid) => {
+      if (vid) vid.srcObject = null;
+    });
     if (wsRef.current) {
       wsRef.current.onclose = null;
       wsRef.current.onerror = null;
@@ -377,13 +468,20 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   const stopCamera = useCallback(() => {
     startSeqRef.current += 1;
     stopTracksAndSocket();
-    multiCamRef.current.updateStatus(activeSlot, 'standby', null);
+    NINE_CAMERA_SPECS.forEach((spec) => {
+      multiCamRef.current.updateStatus(spec.position, 'standby', null);
+    });
     classicalDetectorRef.current.reset();
+    temporalSmootherRef.current.reset();
+    anprConsensusRef.current.clear();
+    tracksBySlotRef.current.clear();
+    setCrossCamMatchesCount(0);
     setCameraBindings(multiCamRef.current.getAllSlots());
     setCameraStatus('standby');
     setActiveDeviceLabel(null);
     setLiveObjects([]);
     setAnprResult(null);
+    setAnprConsensusCount(0);
     setCameraTraffic(null);
     setLastDetectionAt(null);
     const canvas = overlayCanvasRef.current;
@@ -396,7 +494,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       leftOffset: 1.75,
       rightOffset: 1.75,
     });
-  }, [activeSlot, stopTracksAndSocket]);
+  }, [stopTracksAndSocket]);
 
   const refreshDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
@@ -423,7 +521,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           wsRef.current = null;
           setPythonBackendConnected(false);
           setBackendConnectionNote(
-            'Optical CV Perception Backend Not Connected · Running browser optical CV'
+            'Python CV Server Offline · Running Local On-Device Hybrid AI'
           );
           setCvEngineStatus('ready');
         };
@@ -433,7 +531,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             wsRef.current = null;
             setPythonBackendConnected(false);
             setBackendConnectionNote(
-              'Optical CV Perception Backend Not Connected · Running browser optical CV'
+              'Python CV Server Offline · Running Local On-Device Hybrid AI'
             );
             setCvEngineStatus('ready');
           }
@@ -444,7 +542,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       } catch {
         setPythonBackendConnected(false);
         setBackendConnectionNote(
-          'Optical CV Perception Backend Not Connected · Running browser optical CV'
+          'Python CV Server Offline · Running Local On-Device Hybrid AI'
         );
       }
     }
@@ -453,9 +551,25 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
   }, [checkOptionalPythonBackend]);
 
   const startCameraWithOpts = useCallback(
-    async (opts?: { facing?: CameraFacingMode; deviceId?: string }) => {
+    async (opts?: {
+      facing?: CameraFacingMode;
+      deviceId?: string;
+      slot?: CameraSlot;
+      resolution?: ResolutionPreset;
+      targetFps?: TargetFpsOption;
+    }) => {
+      const targetSlot = normalizeCameraPosition(opts?.slot ?? activeSlot);
+      const slotBinding = multiCamRef.current.getSlot(targetSlot);
       const targetFacing = opts?.facing ?? facingMode;
-      const targetDeviceId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
+      const targetDeviceId =
+        opts?.deviceId !== undefined
+          ? opts.deviceId
+          : targetSlot === activeCanonicalPosition
+          ? selectedDeviceId
+          : slotBinding.deviceId ?? '';
+      const targetResolution = opts?.resolution ?? slotBinding.resolution ?? activeResolution;
+      const targetFps = opts?.targetFps ?? slotBinding.targetFps ?? activeTargetFps;
+      const dims = parseResolutionPreset(targetResolution);
 
       if (!isSecureOriginForDeviceSensors()) {
         stopTracksAndSocket();
@@ -473,18 +587,34 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         return;
       }
 
+      // Never duplicate one physical device stream onto two different slots
+      if (targetDeviceId) {
+        NINE_CAMERA_SPECS.forEach((spec) => {
+          if (spec.position !== targetSlot) {
+            const b = multiCamRef.current.getSlot(spec.position);
+            if (b.deviceId === targetDeviceId && streamsBySlotRef.current.has(spec.position)) {
+              stopSlotStream(spec.position);
+              multiCamRef.current.bindHardwareDevice(spec.position, null, null);
+            }
+          }
+        });
+      }
+
       const seq = ++startSeqRef.current;
-      setCameraError(null);
-      setCameraStatus('requesting');
-      stopTracksAndSocket();
+      if (targetSlot === activeCanonicalPosition) {
+        setCameraError(null);
+        setCameraStatus('requesting');
+      }
+      stopSlotStream(targetSlot);
 
       const buildConstraints = (fallbackLoose: boolean): MediaStreamConstraints => {
         if (targetDeviceId && !fallbackLoose) {
           return {
             video: {
               deviceId: { exact: targetDeviceId },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
+              width: { ideal: dims.width },
+              height: { ideal: dims.height },
+              frameRate: { ideal: targetFps },
             },
             audio: false,
           };
@@ -495,8 +625,9 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         return {
           video: {
             facingMode: { ideal: targetFacing },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: { ideal: dims.width },
+            height: { ideal: dims.height },
+            frameRate: { ideal: targetFps },
           },
           audio: false,
         };
@@ -511,7 +642,6 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             typeof firstErr === 'object' && firstErr !== null && 'name' in firstErr
               ? String((firstErr as { name?: unknown }).name)
               : '';
-          // Retry with unconstrained video ONLY when facingMode/resolution is overconstrained (never bypass denial)
           if (errName === 'OverconstrainedError') {
             stream = await navigator.mediaDevices.getUserMedia(buildConstraints(true));
           } else {
@@ -519,8 +649,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           }
         }
 
-        // Guard against race conditions if component unmounted or stopCamera() was called while awaiting permission
-        if (!mountedRef.current || seq !== startSeqRef.current) {
+        if (!mountedRef.current || (targetSlot === activeCanonicalPosition && seq !== startSeqRef.current)) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
@@ -528,58 +657,95 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         const videoTrack = stream.getVideoTracks()[0];
         if (!videoTrack || videoTrack.readyState !== 'live') {
           stream.getTracks().forEach((t) => t.stop());
-          setCameraStatus('unavailable');
-          setCameraError('Physical camera stream ended before playback started.');
+          if (targetSlot === activeCanonicalPosition) {
+            setCameraStatus('unavailable');
+            setCameraError('Physical camera stream ended before playback started.');
+          }
+          multiCamRef.current.updateStatus(targetSlot, 'unavailable', 'Stream ended early');
+          setCameraBindings(multiCamRef.current.getAllSlots());
           return;
         }
 
+        const resolvedDeviceId =
+          targetDeviceId || videoTrack.getSettings?.().deviceId || `hw-${targetSlot}`;
+
+        // Ensure another slot is not silently sharing this exact physical device ID
+        NINE_CAMERA_SPECS.forEach((spec) => {
+          if (spec.position !== targetSlot) {
+            const b = multiCamRef.current.getSlot(spec.position);
+            if (b.deviceId === resolvedDeviceId && streamsBySlotRef.current.has(spec.position)) {
+              stopSlotStream(spec.position);
+              multiCamRef.current.bindHardwareDevice(spec.position, null, null);
+            }
+          }
+        });
+
         videoTrack.onended = () => {
           if (!mountedRef.current) return;
+          streamsBySlotRef.current.delete(targetSlot);
           multiCamRef.current.markDisconnected(
-            activeSlot,
+            targetSlot,
             'Physical camera disconnected. Reconnect and click Start Camera.'
           );
           setCameraBindings(multiCamRef.current.getAllSlots());
-          setCameraStatus('disconnected');
-          setActiveDeviceLabel(null);
-          setCameraError('Physical camera disconnected. Reconnect and click Start Camera.');
+          if (targetSlot === activeCanonicalPosition) {
+            streamRef.current = null;
+            setCameraStatus('disconnected');
+            setActiveDeviceLabel(null);
+            setCameraError('Physical camera disconnected. Reconnect and click Start Camera.');
+          }
         };
 
-        streamRef.current = stream;
+        streamsBySlotRef.current.set(targetSlot, stream);
         const resolvedLabel =
           videoTrack.label ||
           (targetFacing === 'environment' ? 'Rear Road Camera' : 'Front Cabin Camera');
-        setActiveDeviceLabel(resolvedLabel);
-        multiCamRef.current.bindHardwareDevice(
-          activeSlot,
-          targetDeviceId || videoTrack.getSettings?.().deviceId || 'default',
-          resolvedLabel
-        );
-        multiCamRef.current.updateStatus(activeSlot, 'live', null);
+        multiCamRef.current.bindHardwareDevice(targetSlot, resolvedDeviceId, resolvedLabel);
+        multiCamRef.current.updateStreamConfig(targetSlot, {
+          resolution: targetResolution,
+          targetFps,
+        });
+        multiCamRef.current.updateStatus(targetSlot, 'live', null);
         setCameraBindings(multiCamRef.current.getAllSlots());
 
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play().catch(() => {});
+        const gridVideo = surroundVideoRefs.current.get(targetSlot);
+        if (gridVideo) {
+          gridVideo.srcObject = stream;
+          void gridVideo.play().catch(() => {});
         }
 
-        setCameraStatus('live');
+        if (targetSlot === activeCanonicalPosition) {
+          streamRef.current = stream;
+          setActiveDeviceLabel(resolvedLabel);
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+            void videoRef.current.play().catch(() => {});
+          }
+          setCameraStatus('live');
+        }
+
         void refreshDevices();
         void connectOptionalCvBackend();
       } catch (err) {
-        if (!mountedRef.current || seq !== startSeqRef.current) return;
+        if (!mountedRef.current) return;
         const mapped = mapCameraErrorToState(err);
-        multiCamRef.current.updateStatus(activeSlot, mapped.status, mapped.message);
+        multiCamRef.current.updateStatus(targetSlot, mapped.status, mapped.message);
         setCameraBindings(multiCamRef.current.getAllSlots());
-        setCameraStatus(mapped.status);
-        setCameraError(mapped.message);
-        setActiveDeviceLabel(null);
+        if (targetSlot === activeCanonicalPosition) {
+          setCameraStatus(mapped.status);
+          setCameraError(mapped.message);
+          setActiveDeviceLabel(null);
+        }
       }
     },
     [
       activeSlot,
+      activeCanonicalPosition,
       facingMode,
       selectedDeviceId,
+      activeResolution,
+      activeTargetFps,
+      stopSlotStream,
       stopTracksAndSocket,
       refreshDevices,
       connectOptionalCvBackend,
@@ -598,27 +764,58 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       setSelectedDeviceIdValue('');
       onSelectSlot(resolved === 'environment' ? 'front_main' : 'cabin_interior');
       if (cameraActive) {
-        void startCameraWithOpts({ facing: resolved, deviceId: '' });
+        void startCameraWithOpts({
+          facing: resolved,
+          deviceId: '',
+          slot: resolved === 'environment' ? 'front_main' : 'cabin_interior',
+        });
       }
     },
     [facingMode, setFacingModeValue, setSelectedDeviceIdValue, onSelectSlot, cameraActive, startCameraWithOpts]
   );
 
   const handleSelectDevice = useCallback(
-    (deviceId: string) => {
-      setSelectedDeviceIdValue(deviceId);
+    (deviceId: string, targetSlot: CameraSlot = activeSlot) => {
+      const canonical = normalizeCameraPosition(targetSlot);
+      if (canonical === activeCanonicalPosition) {
+        setSelectedDeviceIdValue(deviceId);
+      }
       const matched = devices.find((d) => d.deviceId === deviceId);
       multiCamRef.current.bindHardwareDevice(
-        activeSlot,
+        canonical,
         deviceId || null,
         matched?.label || null
       );
       setCameraBindings(multiCamRef.current.getAllSlots());
-      if (cameraActive) {
-        void startCameraWithOpts({ deviceId });
+      if (cameraActive && canonical === activeCanonicalPosition) {
+        void startCameraWithOpts({ deviceId, slot: canonical });
       }
     },
-    [activeSlot, devices, setSelectedDeviceIdValue, cameraActive, startCameraWithOpts]
+    [activeSlot, activeCanonicalPosition, devices, setSelectedDeviceIdValue, cameraActive, startCameraWithOpts]
+  );
+
+  const handleResolutionChange = useCallback(
+    (nextRes: ResolutionPreset) => {
+      setActiveResolution(nextRes);
+      multiCamRef.current.updateStreamConfig(activeCanonicalPosition, { resolution: nextRes });
+      setCameraBindings(multiCamRef.current.getAllSlots());
+      if (cameraActive) {
+        void startCameraWithOpts({ resolution: nextRes, slot: activeCanonicalPosition });
+      }
+    },
+    [activeCanonicalPosition, cameraActive, startCameraWithOpts]
+  );
+
+  const handleFpsChange = useCallback(
+    (nextFps: TargetFpsOption) => {
+      setActiveTargetFps(nextFps);
+      multiCamRef.current.updateStreamConfig(activeCanonicalPosition, { targetFps: nextFps });
+      setCameraBindings(multiCamRef.current.getAllSlots());
+      if (cameraActive) {
+        void startCameraWithOpts({ targetFps: nextFps, slot: activeCanonicalPosition });
+      }
+    },
+    [activeCanonicalPosition, cameraActive, startCameraWithOpts]
   );
 
   useEffect(() => {
@@ -726,6 +923,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           truck: 'TRUCK',
           bus: 'BUS',
           motorcycle: 'MOTO',
+          scooter: 'SCOOTER',
           bicycle: 'CYCLE',
           pothole: 'POTHOLE',
           animal: 'ANIMAL',
@@ -734,6 +932,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           debris: 'DEBRIS',
           stop_sign: 'STOP SIGN',
           speed_limit_sign: 'SPEED SIGN',
+          unknown_object: 'UNKNOWN',
         };
         const name =
           obj.className === 'real_object'
@@ -743,6 +942,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
           typeof obj.distanceUncertaintyMeters === 'number'
             ? `±${obj.distanceUncertaintyMeters.toFixed(1)}m`
             : 'm';
+        const trackPrefix = obj.trackId ? `#${obj.trackId} ` : '';
         const ttcSuffix =
           typeof obj.ttcSeconds === 'number' && obj.ttcSeconds < 6
             ? ` · TTC ${obj.ttcSeconds}s${
@@ -751,7 +951,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                   : ''
               }`
             : '';
-        return `${name} · ${confPct}% · ${obj.distanceMeters}${uncSuffix}${ttcSuffix}`;
+        return `${trackPrefix}${name} · ${confPct}% · ${obj.distanceMeters}${uncSuffix}${ttcSuffix}`;
       };
 
       objects.forEach((obj) => {
@@ -1005,16 +1205,99 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               height: work.height,
               cameraSlot: activeSlot,
             });
+            const nowMs = Date.now();
             const classicalObjs = classicalDetectorRef.current.analyzeFrame({
               rgba: imgData.data,
               width: work.width,
               height: work.height,
               cameraSlot: activeSlot,
               intrinsics: calibrationPresetRef.current,
-              timestampMs: Date.now(),
+              timestampMs: nowMs,
             });
 
-            // Non-neural ANPR scan every 4 frames when vehicles are present in road ROI
+            // Optional local on-device COCO-SSD neural pass fused with classical CV & temporal smoothing
+            let neuralObjs: DetectedPerceptionObject[] = [];
+            if (aiMode === 'hybrid_coco_ssd' && !neuralBusyRef.current) {
+              neuralBusyRef.current = true;
+              try {
+                const preSnap = localAiRef.current.getSnapshot();
+                if (!preSnap.modelLoaded && !preSnap.modelLoading) {
+                  await localAiRef.current.initialize(preferredBackend);
+                }
+                const det = await localAiRef.current.detectFrame({
+                  sourceElement: video,
+                  frameWidth: video.videoWidth || work.width,
+                  frameHeight: video.videoHeight || work.height,
+                  cameraSlot: activeSlot,
+                  intrinsics: calibrationPresetRef.current,
+                  minConfidence: Math.min(0.32, minConfRef.current),
+                });
+                if (det) {
+                  neuralObjs = det;
+                }
+                const nStats = localAiRef.current.getSnapshot();
+                if (mountedRef.current) {
+                  setAiStats({
+                    activeBackend: nStats.activeBackend,
+                    modelId: nStats.modelVersion,
+                    latencyMs: Math.round(nStats.lastInferenceMs),
+                    fps: Number(nStats.estimatedFps.toFixed(1)),
+                    loaded: nStats.modelLoaded,
+                  });
+                }
+              } catch {
+                // Gracefully retain deterministic classical CV detections when TFJS backend is unavailable
+              } finally {
+                neuralBusyRef.current = false;
+              }
+            }
+
+            // Fuse neural + classical detections via IoU suppression + temporal confidence smoothing
+            const combinedCandidates = [...neuralObjs, ...classicalObjs].sort(
+              (a, b) => b.confidence - a.confidence
+            );
+            const deduped: DetectedPerceptionObject[] = [];
+            for (const cand of combinedCandidates) {
+              const [ax, ay, aw, ah] = cand.bboxNorm;
+              const overlaps = deduped.some((kept) => {
+                if (kept.className !== cand.className) return false;
+                const [bx, by, bw, bh] = kept.bboxNorm;
+                const ix1 = Math.max(ax, bx);
+                const iy1 = Math.max(ay, by);
+                const ix2 = Math.min(ax + aw, bx + bw);
+                const iy2 = Math.min(ay + ah, by + bh);
+                if (ix2 <= ix1 || iy2 <= iy1) return false;
+                const inter = (ix2 - ix1) * (iy2 - iy1);
+                const union = aw * ah + bw * bh - inter;
+                return union > 0 && inter / union > 0.48;
+              });
+              if (!overlaps) {
+                deduped.push(cand);
+              }
+            }
+
+            const smoothedObjects: DetectedPerceptionObject[] = deduped.map((obj) => {
+              const s = temporalSmootherRef.current.smooth(
+                obj.className,
+                obj.bboxNorm,
+                obj.confidence,
+                nowMs
+              );
+              return {
+                ...obj,
+                confidence: s.confidence,
+                trackedFrames: Math.max(obj.trackedFrames ?? 1, s.streakFrames),
+              };
+            });
+            temporalSmootherRef.current.prune(nowMs);
+
+            tracksBySlotRef.current.set(activeCanonicalPosition, smoothedObjects);
+            const crossCamMatches = associateTracksAcrossCameras(
+              Array.from(tracksBySlotRef.current.values()).flat()
+            );
+            setCrossCamMatchesCount(crossCamMatches.length);
+
+            // Privacy-first Local ANPR: 5x7 classical + Tesseract WASM multi-frame consensus every 4 frames
             frameSeqRef.current += 1;
             if (frameSeqRef.current % 4 === 0) {
               const anpr = runClassicalAnprOnRgba({
@@ -1022,23 +1305,86 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 width: work.width,
                 height: work.height,
               });
-              setAnprResult(anpr);
+              const attachedTrackId = anpr.bboxNorm
+                ? associatePlateWithVehicleTrack(anpr.bboxNorm, smoothedObjects)
+                : null;
+              const consensus =
+                anpr.readable && anpr.rawPlate
+                  ? anprConsensusRef.current.recordObservation(
+                      attachedTrackId ?? activeCanonicalPosition,
+                      anpr.rawPlate,
+                      anpr.confidence,
+                      nowMs
+                    )
+                  : null;
+              setAnprConsensusCount(consensus?.votes ?? 0);
+              const finalAnpr: AnprCandidateResult = consensus?.agreedPlate
+                ? {
+                    ...anpr,
+                    readable: true,
+                    rawPlate: consensus.agreedPlate,
+                    maskedPlate: consensus.maskedPlate,
+                    confidence: Math.max(anpr.confidence, consensus.avgConfidence),
+                    displayText: consensus.maskedPlate,
+                    attachedTrackId,
+                  }
+                : { ...anpr, attachedTrackId };
+              setAnprResult(finalAnpr);
+
+              // Background local WASM OCR enhancement on cropped high-contrast region
+              if (!ocrBusyRef.current && frameSeqRef.current % 8 === 0 && anpr.bboxNorm) {
+                ocrBusyRef.current = true;
+                const [pbx, pby, pbw, pbh] = anpr.bboxNorm;
+                const cropCanvas = document.createElement('canvas');
+                cropCanvas.width = Math.max(96, Math.round(pbw * work.width));
+                cropCanvas.height = Math.max(32, Math.round(pbh * work.height));
+                const cropCtx = cropCanvas.getContext('2d');
+                if (cropCtx) {
+                  cropCtx.drawImage(
+                    work,
+                    Math.max(0, Math.floor(pbx * work.width)),
+                    Math.max(0, Math.floor(pby * work.height)),
+                    Math.max(24, Math.floor(pbw * work.width)),
+                    Math.max(10, Math.floor(pbh * work.height)),
+                    0,
+                    0,
+                    cropCanvas.width,
+                    cropCanvas.height
+                  );
+                }
+                void recognizePlateWithLocalTesseract(cropCanvas)
+                  .then((tess) => {
+                    if (!mountedRef.current || !tess || !tess.readable || !tess.rawPlate) return;
+                    const cons = anprConsensusRef.current.recordObservation(
+                      attachedTrackId ?? activeCanonicalPosition,
+                      tess.rawPlate,
+                      tess.confidence
+                    );
+                    setAnprConsensusCount(cons.votes);
+                    setAnprResult({ ...tess, attachedTrackId });
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    ocrBusyRef.current = false;
+                  });
+              }
+
               if (
-                anpr.readable &&
-                anpr.rawPlate &&
-                anpr.rawPlate !== lastTokenizedPlateRef.current
+                finalAnpr.readable &&
+                finalAnpr.rawPlate &&
+                finalAnpr.rawPlate !== lastTokenizedPlateRef.current
               ) {
-                lastTokenizedPlateRef.current = anpr.rawPlate;
+                lastTokenizedPlateRef.current = finalAnpr.rawPlate;
                 void platformApi
                   .tokenizeAnprPlate({
-                    plate: anpr.rawPlate,
-                    confidence: anpr.confidence,
+                    plate: finalAnpr.rawPlate,
+                    confidence: finalAnpr.confidence,
                     cameraSlot: activeSlot,
                   })
                   .then((tok) => {
                     if (!mountedRef.current) return;
                     setAnprResult((prev) =>
-                      prev && prev.rawPlate === anpr.rawPlate
+                      prev && prev.rawPlate === finalAnpr.rawPlate
                         ? {
                             ...prev,
                             privacyToken: tok.privacyToken,
@@ -1061,7 +1407,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               })
             );
 
-            const merged = [...classicalObjs, ...road.hazards].filter(
+            const merged = [...smoothedObjects, ...road.hazards].filter(
               (o) => o.confidence >= minConfRef.current || o.className === 'unknown_object'
             );
             const latencyMs = Math.max(0.5, performance.now() - t0);
@@ -1077,25 +1423,32 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             setCameraTraffic(
               computeCameraTrafficIntelligence({
                 objects: merged,
-                egoSpeedKmh: null,
+                egoSpeedKmh: egoSpeedRef.current,
               })
             );
 
             setLiveObjects(merged);
             setLastDetectionAt(Date.now());
             drawDetectionsOverlay(merged);
-            onUpdateRef.current(merged, 'browser_cv', {
-              laneDetected: road.laneDetected,
-              leftOffset: road.leftLaneOffsetMeters,
-              rightOffset: road.rightLaneOffsetMeters,
-            });
+            onUpdateRef.current(
+              merged,
+              aiMode === 'hybrid_coco_ssd' && localAiRef.current.getSnapshot().modelLoaded
+                ? 'local_ai_hybrid'
+                : 'browser_cv',
+              {
+                laneDetected: road.laneDetected,
+                leftOffset: road.leftLaneOffsetMeters,
+                rightOffset: road.rightLaneOffsetMeters,
+              }
+            );
           }
         }
       }
       if (active) {
+        const intervalMs = Math.max(120, Math.round(1000 / Math.max(4, Math.min(8, activeTargetFps))));
         timer = window.setTimeout(() => {
           void processFrame();
-        }, 260);
+        }, intervalMs);
       }
     };
 
@@ -1104,7 +1457,17 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [cameraActive, activeSlot, cvEngineStatus, drawDetectionsOverlay]);
+  }, [
+    cameraActive,
+    activeSlot,
+    activeCanonicalPosition,
+    cvEngineStatus,
+    aiMode,
+    preferredBackend,
+    activeTargetFps,
+    aiStats.loaded,
+    drawDetectionsOverlay,
+  ]);
 
   useEffect(() => {
     if (!cameraActive && overlayCanvasRef.current) {
@@ -1123,13 +1486,19 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
 
   const activeSourceLabel = cameraActive
     ? cvEngineStatus === 'fastapi'
-      ? 'PHYSICAL CAMERA · OPENCV BACKEND'
+      ? 'PHYSICAL CAMERA · LOCAL PYTHON AI'
+      : aiMode === 'hybrid_coco_ssd' && aiStats.loaded
+      ? `PHYSICAL CAMERA · ${aiStats.activeBackend.toUpperCase()} AI`
       : 'PHYSICAL CAMERA · OPTICAL CV'
     : `PHYSICAL CAMERA · ${CAMERA_STATUS_LABELS[cameraStatus].toUpperCase()}`;
 
   const compactSourceLabel = cameraActive
     ? `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${
-        cvEngineStatus === 'fastapi' ? 'OpenCV CV' : 'Optical CV'
+        cvEngineStatus === 'fastapi'
+          ? 'Python AI'
+          : aiMode === 'hybrid_coco_ssd' && aiStats.loaded
+          ? 'Local AI'
+          : 'Optical CV'
       }`
     : `${facingMode === 'environment' ? 'Rear' : 'Front'} · ${CAMERA_STATUS_LABELS[cameraStatus]}`;
 
@@ -1405,15 +1774,15 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
         {/* Collapsible Floating Glass Vision & Optical Sensors Drawer */}
         {!compact && !embedded && sensorDrawerOpen && (
           <div
-            className="absolute bottom-[72px] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-2xl cockpit-glass rounded-2xl p-4 shadow-2xl space-y-3.5"
+            className="absolute bottom-[72px] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-3xl max-h-[calc(100%-96px)] overflow-y-auto cockpit-glass rounded-2xl p-4 shadow-2xl space-y-3.5"
             data-testid="camera-sensors-drawer"
           >
             <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
-              <div className="flex items-center gap-2">
-                <span className="font-display text-xs font-semibold tracking-wide text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-display text-xs font-semibold tracking-wide text-white truncate">
                   Optical Sensors &amp; Calibration
                 </span>
-                <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+                <span className="text-[11px] font-mono tabular-nums text-zinc-400 truncate">
                   · {liveObjects.length} detected ·{' '}
                   {cvEngineStatus === 'fastapi'
                     ? 'OpenCV Backend'
@@ -1424,19 +1793,19 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 type="button"
                 onClick={() => setSensorDrawerOpen(false)}
                 aria-label="Close sensors drawer"
-                className="p-1 text-zinc-400 hover:text-white rounded-full transition-colors cursor-pointer"
+                className="p-1 text-zinc-400 hover:text-white rounded-full transition-colors cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
 
-            {/* Hardware Device & Intrinsics Selectors */}
+            {/* Hardware Device, Resolution, FPS & Local AI Accelerator Controls */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <label htmlFor="camera-device-select" className="block text-[11px] text-zinc-400">
                   Physical Camera Device
                 </label>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <select
                     id="camera-device-select"
                     data-testid="camera-device-select"
@@ -1457,14 +1826,14 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                     type="button"
                     onClick={() => void refreshDevices()}
                     aria-label="Refresh connected physical cameras"
-                    className="p-1.5 text-zinc-400 hover:text-white bg-white/[0.05] border border-white/[0.1] rounded-lg cursor-pointer transition-colors"
+                    className="p-1.5 text-zinc-400 hover:text-white bg-white/[0.05] border border-white/[0.1] rounded-lg cursor-pointer transition-colors shrink-0"
                   >
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <label htmlFor="camera-calibration-select" className="block text-[11px] text-zinc-400">
                   Lens Calibration Preset
                 </label>
@@ -1472,7 +1841,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                   id="camera-calibration-select"
                   value={calibrationPresetId}
                   onChange={(e) => setCalibrationPresetId(e.target.value)}
-                  className="w-full bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-white/30"
+                  className="w-full min-w-0 bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-white/30"
                 >
                   {Object.values(CAMERA_INTRINSICS_PRESETS).map((preset) => (
                     <option key={preset.id} value={preset.id} className="bg-[#0A0D14]">
@@ -1480,6 +1849,72 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div className="space-y-1 min-w-0">
+                <label htmlFor="camera-resolution-select" className="block text-[11px] text-zinc-400">
+                  Stream Resolution &amp; FPS
+                </label>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <select
+                    id="camera-resolution-select"
+                    data-testid="camera-resolution-select"
+                    value={activeResolution}
+                    onChange={(e) => handleResolutionChange(e.target.value as ResolutionPreset)}
+                    className="flex-1 min-w-0 bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2 py-1.5 focus:outline-none focus:border-white/30"
+                  >
+                    <option value="640x480" className="bg-[#0A0D14]">480p (640x480)</option>
+                    <option value="1280x720" className="bg-[#0A0D14]">720p (1280x720)</option>
+                    <option value="1920x1080" className="bg-[#0A0D14]">1080p (1920x1080)</option>
+                  </select>
+                  <select
+                    id="camera-fps-select"
+                    data-testid="camera-fps-select"
+                    value={activeTargetFps}
+                    onChange={(e) => handleFpsChange(Number(e.target.value) as TargetFpsOption)}
+                    className="w-[84px] shrink-0 bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2 py-1.5 focus:outline-none focus:border-white/30"
+                  >
+                    <option value={15} className="bg-[#0A0D14]">15 FPS</option>
+                    <option value={24} className="bg-[#0A0D14]">24 FPS</option>
+                    <option value={30} className="bg-[#0A0D14]">30 FPS</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1 min-w-0">
+                <label htmlFor="local-ai-backend-select" className="block text-[11px] text-zinc-400">
+                  Local AI Model &amp; Runtime
+                </label>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <select
+                    id="local-ai-backend-select"
+                    data-testid="local-ai-backend-select"
+                    value={aiMode === 'classical_cv' ? 'classical_cv' : preferredBackend}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === 'classical_cv') {
+                        setAiMode('classical_cv');
+                      } else {
+                        setAiMode('hybrid_coco_ssd');
+                        setPreferredBackend(val as LocalAiBackendType);
+                      }
+                    }}
+                    className="flex-1 min-w-0 bg-white/[0.05] border border-white/[0.1] text-xs text-zinc-100 rounded-lg px-2 py-1.5 focus:outline-none focus:border-white/30"
+                  >
+                    <option value="auto" className="bg-[#0A0D14]">
+                      Hybrid COCO-SSD ({hardwareCaps.webgl ? 'WebGL/GPU' : 'CPU'})
+                    </option>
+                    <option value="webgpu" className="bg-[#0A0D14]">Hybrid WebGPU</option>
+                    <option value="webgl" className="bg-[#0A0D14]">Hybrid WebGL</option>
+                    <option value="wasm" className="bg-[#0A0D14]">Local ONNX WASM</option>
+                    <option value="classical_cv" className="bg-[#0A0D14]">Classical CV Only</option>
+                  </select>
+                </div>
+                <div className="text-[10px] font-mono text-zinc-500 truncate" data-testid="local-ai-mode-badge">
+                  {aiStats.loaded
+                    ? `${aiStats.activeBackend} · ${aiStats.latencyMs}ms · ${aiStats.fps} FPS`
+                    : `${aiMode === 'hybrid_coco_ssd' ? 'TFJS + ByteTrack Ready' : 'Classical CV'} · Cross-Cam ${crossCamMatchesCount}`}
+                </div>
               </div>
             </div>
 
@@ -1561,7 +1996,7 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             {/* 9-Camera Architecture Matrix & Sync Health */}
             <div className="pt-3 border-t border-white/[0.08] space-y-2" data-testid="nine-camera-matrix">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-zinc-400 font-medium">9-Camera Vehicle Positions &amp; Sync</span>
+                <span className="text-zinc-400 font-medium">9-Camera Vehicle Positions &amp; Sync (No Feed Cloning)</span>
                 <span className="font-mono tabular-nums text-zinc-400">
                   {cameraBindings.filter((b) => b.connectionStatus === 'live').length}/9 live ·{' '}
                   {cameraBindings.find((b) => b.position === activeCanonicalPosition)?.fps ?? 0} FPS ·{' '}
@@ -1595,11 +2030,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                       <div className="flex items-center justify-between gap-1 text-[10px] font-semibold">
                         <span className="truncate">{spec.shortLabel}</span>
                         <span className={isLive ? 'text-emerald-500' : 'opacity-60'}>
-                          {isLive ? 'LIVE' : binding?.deviceId ? 'BOUND' : 'IDLE'}
+                          {isLive ? 'LIVE' : binding?.deviceId ? 'BOUND' : 'DISC'}
                         </span>
                       </div>
                       <div className="text-[9px] opacity-70 truncate mt-0.5">
-                        {binding?.deviceLabel || `${spec.defaultCalibration.fovDeg}° FOV`}
+                        {binding?.deviceLabel || `${spec.defaultCalibration.fovDeg}° FOV · ${binding?.resolution ?? '720p'}`}
                       </div>
                     </button>
                   );
@@ -1607,11 +2042,11 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               </div>
             </div>
 
-            {/* Classical Non-Neural ANPR & Camera Traffic Flow Readout */}
+            {/* Local ANPR & Camera Traffic Flow Readout */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-white/[0.08] text-xs">
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>Classical ANPR (Privacy-First)</span>
+                  <span>Local ANPR (Tesseract WASM + RTO)</span>
                   {anprResult?.readable && (
                     <button
                       type="button"
@@ -1635,8 +2070,8 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
                 </div>
                 <div className="text-[10px] text-zinc-500 truncate">
                   {anprResult?.readable
-                    ? `Token ${anprResult.privacyToken} · Session-only view, never stored`
-                    : 'Template OCR + Indian RTO validator · zero neural nets'}
+                    ? `Token ${anprResult.privacyToken} · Votes ${anprConsensusCount} · Track ${anprResult.attachedTrackId ?? 'N/A'}`
+                    : 'Local Tesseract WASM + 5x7 OCR + Indian RTO/BH validator'}
                 </div>
               </div>
 
@@ -1663,9 +2098,143 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
               data-testid="camera-safety-disclaimer"
             >
               <span className="leading-snug">
-                Awareness prototype only — monocular distance and road-sign estimates are unvalidated.{' '}
+                Advisory ADAS awareness only — monocular distance &amp; signs carry explicit uncertainty, zero auto-actuation.{' '}
                 {backendConnectionNote.replace(/\.+$/, '')}.
               </span>
+            </div>
+          </div>
+        )}
+
+        {/* Full 9-Camera Surround-View Grid Overlay (Independent Physical Streams Only, Never Mirrored) */}
+        {!compact && !embedded && surroundGridOpen && (
+          <div
+            className="absolute inset-3 z-30 cockpit-glass rounded-2xl p-4 shadow-2xl flex flex-col gap-3 overflow-hidden"
+            data-testid="nine-camera-surround-overlay"
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-2.5 shrink-0">
+              <div className="flex items-center gap-2">
+                <Grid3X3 className="w-4 h-4 text-sky-400" aria-hidden="true" />
+                <span className="font-display text-sm font-semibold text-white">
+                  9-Camera Automotive Surround-View HAL
+                </span>
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {cameraBindings.filter((b) => b.connectionStatus === 'live').length}/9 connected
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void refreshDevices()}
+                  className="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 cursor-pointer"
+                >
+                  Scan USB/GMSL Devices
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSurroundGridOpen(false)}
+                  aria-label="Close 9-camera surround view"
+                  className="p-1 text-zinc-400 hover:text-white rounded-full cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1 overflow-y-auto pr-1">
+              {NINE_CAMERA_SPECS.map((spec) => {
+                const binding = cameraBindings.find((b) => b.position === spec.position);
+                const slotStream = streamsBySlotRef.current.get(spec.position) ?? null;
+                const isSlotLive = Boolean(slotStream && binding?.connectionStatus === 'live');
+                return (
+                  <div
+                    key={spec.position}
+                    className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 bg-[#070A10]/90 ${
+                      isSlotLive
+                        ? 'border-emerald-500/45'
+                        : spec.position === activeCanonicalPosition
+                        ? 'border-sky-400/50'
+                        : 'border-white/[0.08]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-semibold text-white truncate">
+                        {spec.label}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                          isSlotLive
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        {isSlotLive ? `LIVE · ${binding?.fps ?? 0} FPS` : 'DISCONNECTED'}
+                      </span>
+                    </div>
+
+                    <div className="relative h-24 rounded-lg bg-black/80 border border-white/[0.06] overflow-hidden flex items-center justify-center">
+                      {isSlotLive ? (
+                        <video
+                          ref={(el) => {
+                            surroundVideoRefs.current.set(spec.position, el);
+                            if (el && slotStream && el.srcObject !== slotStream) {
+                              el.srcObject = slotStream;
+                              void el.play().catch(() => {});
+                            }
+                          }}
+                          muted
+                          playsInline
+                          autoPlay
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="text-center px-2">
+                          <CameraOff className="w-4 h-4 text-zinc-600 mx-auto mb-1" aria-hidden="true" />
+                          <div className="text-[10px] text-zinc-500">
+                            {binding?.lastError || 'No independent physical camera connected'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                      <select
+                        value={binding?.deviceId ?? ''}
+                        aria-label={`Select physical camera for ${spec.label}`}
+                        onChange={(e) => handleSelectDevice(e.target.value, spec.position)}
+                        className="flex-1 min-w-0 bg-white/[0.05] border border-white/[0.1] rounded px-1.5 py-1 text-zinc-200"
+                      >
+                        <option value="" className="bg-[#0A0D14]">Unassigned</option>
+                        {devices.map((d, idx) => (
+                          <option key={d.deviceId || idx} value={d.deviceId} className="bg-[#0A0D14]">
+                            {d.label || `Camera ${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSlotLive) {
+                            stopSlotStream(spec.position);
+                          } else {
+                            onSelectSlot(spec.position);
+                            void startCameraWithOpts({
+                              slot: spec.position,
+                              deviceId: binding?.deviceId ?? '',
+                            });
+                          }
+                        }}
+                        className={`px-2 py-1 rounded font-semibold cursor-pointer ${
+                          isSlotLive
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            : 'bg-white text-black hover:bg-zinc-200'
+                        }`}
+                      >
+                        {isSlotLive ? 'Stop' : 'Bind & Start'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1733,20 +2302,40 @@ export const LiveCameraFeed: React.FC<LiveCameraFeedProps> = ({
             </button>
 
             {!embedded && (
-              <button
-                type="button"
-                onClick={() => setSensorDrawerOpen((v) => !v)}
-                aria-expanded={sensorDrawerOpen}
-                data-testid="camera-sensors-drawer-btn"
-                className={`px-3 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
-                  sensorDrawerOpen
-                    ? 'bg-white text-black'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Sensors</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSurroundGridOpen((v) => !v)}
+                  aria-expanded={surroundGridOpen}
+                  data-testid="camera-surround-grid-btn"
+                  className={`px-3 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
+                    surroundGridOpen
+                      ? 'bg-sky-500 text-black font-semibold'
+                      : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Grid3X3 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden md:inline">9-Cam</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSensorDrawerOpen((v) => !v)}
+                  aria-expanded={sensorDrawerOpen}
+                  data-testid="camera-sensors-drawer-btn"
+                  className={`px-3 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
+                    sensorDrawerOpen
+                      ? 'bg-white text-black'
+                      : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Sensors</span>
+                </button>
+                <span className="hidden lg:inline-flex items-center gap-1 px-2 text-[10px] font-mono text-zinc-400">
+                  <Cpu className="w-3 h-3 text-sky-400" aria-hidden="true" />
+                  {aiMode === 'hybrid_coco_ssd' ? 'Local AI' : 'CV'}
+                </span>
+              </>
             )}
           </div>
         )}

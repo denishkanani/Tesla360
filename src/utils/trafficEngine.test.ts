@@ -134,10 +134,44 @@ test('evaluateSmartRouteRecommendation highlights faster alternate corridor when
       nearbyPedestriansCount: 0,
       crowdScore: 5,
       crowdedAreaAlert: false,
+      provenance: 'Provider Live',
     },
   });
 
   assert.equal(rec.hasAlternateSavings, true);
   assert.equal(rec.alternateSavingsMin, 6);
+  assert.equal(rec.provenance, 'Provider Live');
   assert.ok(rec.headline.includes('Outer Ring Road Bypass'));
+
+  const unverified = evaluateSmartRouteRecommendation({
+    routeSummary: {
+      distanceMeters: 18000,
+      durationMillis: 2_400_000,
+      path: [],
+      legs: [],
+      alternates: [
+        {
+          index: 1,
+          description: 'Outer Ring Road Bypass',
+          distanceMeters: 19500,
+          durationMillis: 2_040_000,
+          staticDurationMillis: 1_800_000,
+        },
+      ],
+    },
+    roadSummary: CLEAR_ROAD,
+    trafficDensity: {
+      level: 'low',
+      label: 'Low (Green)',
+      delayRatio: 1.0,
+      nearbyVehiclesCount: 0,
+      nearbyPedestriansCount: 0,
+      crowdScore: 0,
+      crowdedAreaAlert: false,
+      provenance: 'Traffic-Unverified',
+    },
+  });
+
+  assert.equal(unverified.hasAlternateSavings, false);
+  assert.equal(unverified.provenance, 'Traffic-Unverified');
 });

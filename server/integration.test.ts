@@ -387,27 +387,136 @@ test('Backend Integration: scoped record ownership tokens & SQLite transaction r
   }
 });
 
-test('Backend Integration: /api/diagnostics/system confirms zero neural models, anprSecurity, and traffic health', async () => {
+test('Backend Integration: /api/diagnostics/system confirms zero external API keys, local AI runtime, anprSecurity retention, and HAL', async () => {
   await withTestServer(async (baseUrl) => {
     const res = await fetch(`${baseUrl}/api/diagnostics/system`);
     assert.equal(res.status, 200);
     const text = await res.text();
     const json = JSON.parse(text) as {
+      externalApiKeysRequired: boolean;
       neuralAiModelsUsed: boolean;
-      anprSecurity: { algorithm: string; rawPlatePersistenceAllowed: boolean };
+      localAiRuntime: {
+        mode: string;
+        externalApiKeysRequired: boolean;
+        models: Array<{ id: string }>;
+      };
+      hardwareHal: { readOnlyEnforcement: boolean };
+      anprSecurity: { algorithm: string; rawPlatePersistenceAllowed: boolean; retentionHours: number };
       trafficProviders: { health: { hereRequests: number; tomtomRequests: number; cacheHits: number } };
       security: {
+        zeroExternalApiKeys: boolean;
         vehicleActuationDisabled: boolean;
         driverApprovalRequiredForRouteSwitch: boolean;
         hmacPlateTokenization: boolean;
       };
     };
-    assert.equal(json.neuralAiModelsUsed, false);
+    assert.equal(json.externalApiKeysRequired, false);
+    assert.equal(json.neuralAiModelsUsed, true);
+    assert.equal(json.localAiRuntime.externalApiKeysRequired, false);
+    assert.ok(json.localAiRuntime.models.length >= 4);
+    assert.equal(json.hardwareHal.readOnlyEnforcement, true);
+    assert.equal(json.security.zeroExternalApiKeys, true);
     assert.equal(json.security.vehicleActuationDisabled, true);
     assert.equal(json.security.driverApprovalRequiredForRouteSwitch, true);
     assert.equal(json.security.hmacPlateTokenization, true);
     assert.equal(json.anprSecurity.algorithm, 'hmac-sha256');
     assert.equal(json.anprSecurity.rawPlatePersistenceAllowed, false);
+    assert.ok(json.anprSecurity.retentionHours >= 1);
     assert.equal(typeof json.trafficProviders.health.hereRequests, 'number');
+  });
+});
+
+test('Backend Integration: /api/hardware/hal, /api/ml/predict-range, and admin-only DELETE /api/anpr/purge', async () => {
+  await withTestServer(async (baseUrl) => {
+    const halRes = await fetch(`${baseUrl}/api/hardware/hal`);
+    assert.equal(halRes.status, 200);
+    const halJson = (await halRes.json()) as {
+      zeroExternalApiKeys: boolean;
+      autoActuationAllowed: boolean;
+      subsystems: Array<{ id: string; status: string }>;
+    };
+    assert.equal(halJson.zeroExternalApiKeys, true);
+    assert.equal(halJson.autoActuationAllowed, false);
+    assert.ok(halJson.subsystems.length >= 4);
+
+    const mlRes = await fetch(`${baseUrl}/api/ml/predict-range`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        avgSpeedKmh: 72,
+        ambientTempC: 34,
+        hvacOn: true,
+        terrain: 'highway',
+        weather: 'clear',
+        batteryKwh: 78,
+        batteryPct: 80,
+        logs: [
+          {
+            id: '1', vehicleId: 'v1', distanceKm: 80, energyConsumedKwh: 12,
+            actualWhPerKm: 150, predictedWhPerKm: 148, avgSpeedKmh: 60, ambientTempC: 26,
+            terrain: 'flat', weather: 'clear', hvacOn: false, notes: '', recordedAt: '2026-01-01',
+          },
+          {
+            id: '2', vehicleId: 'v1', distanceKm: 110, energyConsumedKwh: 19.8,
+            actualWhPerKm: 180, predictedWhPerKm: 165, avgSpeedKmh: 95, ambientTempC: 36,
+            terrain: 'highway', weather: 'clear', hvacOn: true, notes: '', recordedAt: '2026-01-02',
+          },
+          {
+            id: '3', vehicleId: 'v1', distanceKm: 65, energyConsumedKwh: 11.7,
+            actualWhPerKm: 180, predictedWhPerKm: 162, avgSpeedKmh: 55, ambientTempC: 31,
+            terrain: 'hilly', weather: 'monsoon', hvacOn: true, notes: '', recordedAt: '2026-01-03',
+          },
+          {
+            id: '4', vehicleId: 'v1', distanceKm: 90, energyConsumedKwh: 14.4,
+            actualWhPerKm: 160, predictedWhPerKm: 155, avgSpeedKmh: 75, ambientTempC: 28,
+            terrain: 'highway', weather: 'clear', hvacOn: true, notes: '', recordedAt: '2026-01-04',
+          },
+        ],
+      }),
+    });
+    assert.equal(mlRes.status, 200);
+    const mlJson = (await mlRes.json()) as {
+      zeroExternalApiKeys: boolean;
+      modelMode: string;
+      predictedWhPerKm: number;
+      predictedRangeKm: number;
+      anomalies: Array<{ metric: string }>;
+    };
+    assert.equal(mlJson.zeroExternalApiKeys, true);
+    assert.equal(mlJson.modelMode, 'online_ridge_regression');
+    assert.ok(mlJson.predictedWhPerKm > 100 && mlJson.predictedRangeKm > 50);
+    assert.equal(mlJson.anomalies.length, 4);
+
+    // Customer role cannot purge ANPR logs (403)
+    const custPurge = await fetch(`${baseUrl}/api/anpr/purge`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer test-valid-session-token-1234567890' },
+    });
+    assert.equal(custPurge.status, 403);
+  }, {
+    withAuthenticatedUser: {
+      id: 'usr-cust-1',
+      email: 'cust@tesla360.test',
+      name: 'Customer',
+      role: 'customer',
+    },
+  });
+
+  await withTestServer(async (baseUrl) => {
+    const adminPurge = await fetch(`${baseUrl}/api/anpr/purge?all=true`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer test-valid-session-token-1234567890' },
+    });
+    assert.equal(adminPurge.status, 200);
+    const purgeJson = (await adminPurge.json()) as { ok: boolean; mode: string };
+    assert.equal(purgeJson.ok, true);
+    assert.equal(purgeJson.mode, 'all');
+  }, {
+    withAuthenticatedUser: {
+      id: 'usr-admin-1',
+      email: 'admin@tesla360.test',
+      name: 'Admin',
+      role: 'admin',
+    },
   });
 });

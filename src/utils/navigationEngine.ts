@@ -276,6 +276,7 @@ export function computeLiveNavigationProgress(params: {
       distanceToNextTurnMeters: null,
       compassDirection,
       routeProgressRatio: 0,
+      offRouteMeters: null,
     };
   }
 
@@ -292,6 +293,7 @@ export function computeLiveNavigationProgress(params: {
       distanceToNextTurnMeters: steps[0]?.distanceMeters ?? null,
       compassDirection,
       routeProgressRatio: 0,
+      offRouteMeters: null,
     };
   }
 
@@ -354,6 +356,7 @@ export function computeLiveNavigationProgress(params: {
     distanceToNextTurnMeters,
     compassDirection,
     routeProgressRatio,
+    offRouteMeters: Math.round(minDist),
   };
 }
 

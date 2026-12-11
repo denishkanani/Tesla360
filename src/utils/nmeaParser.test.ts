@@ -19,6 +19,7 @@ test('Phase 5: NMEA-0183 checksum validation and $GPGGA/$GNRMC decoding for Sura
   assert.ok(Math.abs((parsedGga.lat ?? 0) - 21.1924) < 0.001);
   assert.ok(Math.abs((parsedGga.lng ?? 0) - 72.7755) < 0.001);
   assert.equal(parsedGga.satellites, 9);
+  assert.equal(parsedGga.altitudeMeters, 14.2);
 
   const rmc = computeCheck('$GNRMC,092725.00,A,2111.5440,N,07246.5300,E,18.0,90.5,101226,,,A');
   const parsedRmc = parseNmeaSentence(rmc);

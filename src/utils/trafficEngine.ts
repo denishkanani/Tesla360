@@ -19,11 +19,17 @@ export function classifyTrafficDensity(params: {
   durationMillis: number | null | undefined;
   staticDurationMillis: number | null | undefined;
   objects: DetectedPerceptionObject[];
+  hasProviderLiveTraffic?: boolean;
 }): TrafficDensityStatus {
-  const { durationMillis, staticDurationMillis, objects } = params;
+  const {
+    durationMillis,
+    staticDurationMillis,
+    objects,
+    hasProviderLiveTraffic = false,
+  } = params;
 
   const nearbyVehiclesCount = objects.filter((o) =>
-    ['car', 'motorcycle', 'bicycle', 'bus', 'truck'].includes(o.className)
+    ['car', 'motorcycle', 'scooter', 'bicycle', 'bus', 'truck'].includes(o.className)
   ).length;
   const nearbyPedestriansCount = objects.filter((o) =>
     ['pedestrian', 'animal'].includes(o.className)
@@ -55,6 +61,12 @@ export function classifyTrafficDensity(params: {
       ? 'Moderate (Yellow)'
       : 'Low (Green)';
 
+  const provenance: TrafficDensityStatus['provenance'] = hasProviderLiveTraffic
+    ? 'Provider Live'
+    : objects.length > 0
+    ? 'Camera-Estimated'
+    : 'Traffic-Unverified';
+
   return {
     level,
     label,
@@ -63,6 +75,7 @@ export function classifyTrafficDensity(params: {
     nearbyPedestriansCount,
     crowdScore: Number(crowdScore.toFixed(1)),
     crowdedAreaAlert,
+    provenance,
   };
 }
 
@@ -225,10 +238,15 @@ export function evaluateSmartRouteRecommendation(params: {
   trafficDensity: TrafficDensityStatus;
 }): SmartRouteRecommendation {
   const { routeSummary, roadSummary, trafficDensity } = params;
+  const provenance = trafficDensity.provenance ?? 'Traffic-Unverified';
+  const hasVerifiedTraffic =
+    provenance === 'Provider Live' || provenance === 'Camera-Estimated';
 
   const alternates = routeSummary?.alternates ?? [];
   const primaryMs = routeSummary?.durationMillis ?? 0;
-  const fasterAlt = alternates.find((a) => primaryMs - a.durationMillis >= 180000);
+  const fasterAlt = hasVerifiedTraffic
+    ? alternates.find((a) => primaryMs - a.durationMillis >= 180000)
+    : undefined;
   const alternateSavingsMin = fasterAlt
     ? Math.max(1, Math.round((primaryMs - fasterAlt.durationMillis) / 60000))
     : 0;
@@ -237,9 +255,10 @@ export function evaluateSmartRouteRecommendation(params: {
     return {
       badge: 'Alternate Faster/Clearer',
       headline: `${fasterAlt.description || 'Alternate Corridor'} saves ${alternateSavingsMin} min`,
-      detail: 'Lower congestion detected on alternate Indian corridor — consider switching',
+      detail: 'Lower delay verified on alternate corridor — driver approval required to switch',
       hasAlternateSavings: true,
       alternateSavingsMin,
+      provenance,
     };
   }
 
@@ -250,6 +269,7 @@ export function evaluateSmartRouteRecommendation(params: {
       detail: `${roadSummary.surfaceStatus.replace('_', ' ')} detected ahead — smooth braking advised`,
       hasAlternateSavings: false,
       alternateSavingsMin: 0,
+      provenance,
     };
   }
 
@@ -260,14 +280,19 @@ export function evaluateSmartRouteRecommendation(params: {
       detail: 'Hold wider safe gap; monitoring live traffic updates for faster bypasses',
       hasAlternateSavings: false,
       alternateSavingsMin: 0,
+      provenance,
     };
   }
 
   return {
     badge: 'Safest & Smoothest',
     headline: 'Optimal Active Corridor',
-    detail: 'Balanced live speed, clear surface readings, and steady traffic flow',
+    detail:
+      provenance === 'Traffic-Unverified'
+        ? 'Static OSRM road geometry active (real-time traffic feed unverified)'
+        : 'Balanced live speed, clear surface readings, and steady traffic flow',
     hasAlternateSavings: false,
     alternateSavingsMin: 0,
+    provenance,
   };
 }

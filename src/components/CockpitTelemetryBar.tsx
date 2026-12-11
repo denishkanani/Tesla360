@@ -39,9 +39,16 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
   lastDetectionAt,
 }) => {
   const vehicleCount = detectedObjects.filter((o) =>
-    ['car', 'truck', 'bus', 'motorcycle', 'auto_rickshaw', 'bicycle', 'emergency_vehicle'].includes(
-      o.className
-    )
+    [
+      'car',
+      'truck',
+      'bus',
+      'motorcycle',
+      'scooter',
+      'auto_rickshaw',
+      'bicycle',
+      'emergency_vehicle',
+    ].includes(o.className)
   ).length;
   const pedestrianCount = detectedObjects.filter(
     (o) => o.className === 'pedestrian' || o.className === 'animal'
@@ -180,9 +187,9 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
           </div>
         </div>
 
-        {/* 4. Actual Device Coordinates (never simulated) */}
+        {/* 4. Actual Device Coordinates + Altitude (never simulated) */}
         <div className="min-w-0 sm:border-l sm:border-white/[0.08] sm:pl-5">
-          <div className="text-[11px] font-medium text-zinc-500">Coordinates</div>
+          <div className="text-[11px] font-medium text-zinc-500">Coordinates &amp; Alt</div>
           <div
             className="mt-1 font-mono-tabular text-sm font-medium text-zinc-100 truncate"
             data-testid="telemetry-gps-coords"
@@ -191,9 +198,13 @@ export const CockpitTelemetryBar: React.FC<CockpitTelemetryBarProps> = ({
               ? `${gpsReading.lat.toFixed(5)}, ${gpsReading.lng.toFixed(5)}`
               : 'No live fix'}
           </div>
-          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+          <div className="text-[11px] text-zinc-500 truncate mt-0.5" data-testid="telemetry-gps-altitude">
             {gpsReading
-              ? 'Device Geolocation'
+              ? `Alt ${
+                  typeof gpsReading.altitudeMeters === 'number'
+                    ? `${Math.round(gpsReading.altitudeMeters)}m`
+                    : '--'
+                }`
               : gpsStatus === 'denied'
               ? 'Permission denied'
               : 'Enable location'}

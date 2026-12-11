@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
+import { getAnprRetentionHours } from './anprSecurity.ts';
 
 export type VehiclePriceStatus =
   | 'official_india_ex_showroom'
@@ -965,6 +966,43 @@ export function logAnalyticsEvent(
   );
 }
 
+export function purgeExpiredAnprLogs(retentionHours?: number): {
+  deletedCount: number;
+  retentionHours: number;
+} {
+  const db = getDb();
+  const hours =
+    typeof retentionHours === 'number' && Number.isFinite(retentionHours)
+      ? Math.max(1, Math.min(720, Math.round(retentionHours)))
+      : getAnprRetentionHours();
+  const cutoffIso = new Date(Date.now() - hours * 3_600_000).toISOString();
+  const res = db
+    .prepare('DELETE FROM anpr_audit_logs WHERE created_at < ?')
+    .run(cutoffIso);
+  return {
+    deletedCount: Number(res.changes ?? 0),
+    retentionHours: hours,
+  };
+}
+
+export function purgeAllAnprLogs(): number {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM anpr_audit_logs').run();
+  return Number(res.changes ?? 0);
+}
+
+export function getEvDriveLogsForMl(vehicleId?: string): EvDriveLogRecord[] {
+  const db = getDb();
+  const rows = vehicleId
+    ? (db
+        .prepare('SELECT * FROM ev_drive_logs WHERE vehicle_id = ? ORDER BY recorded_at DESC LIMIT 200')
+        .all(vehicleId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare('SELECT * FROM ev_drive_logs ORDER BY recorded_at DESC LIMIT 200')
+        .all() as Array<Record<string, unknown>>);
+  return rows.map(mapDriveLogRow);
+}
+
 export function logAnprAuditEvent(entry: {
   id: string;
   privacyToken: string;
@@ -975,6 +1013,7 @@ export function logAnprAuditEvent(entry: {
   cameraSlot?: string;
 }): AnprAuditLogRecord {
   const db = getDb();
+  purgeExpiredAnprLogs();
   const createdAt = new Date().toISOString();
   const safeMasked = entry.maskedPlate.replace(/[^A-Z0-9*._ -]/gi, '').slice(0, 32);
   const safeState = entry.stateCode ? entry.stateCode.replace(/[^A-Z]/gi, '').slice(0, 4) : null;
@@ -1011,6 +1050,7 @@ export function logAnprAuditEvent(entry: {
 
 export function listAnprAuditEvents(limit = 30): AnprAuditLogRecord[] {
   const db = getDb();
+  purgeExpiredAnprLogs();
   const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
   const rows = db
     .prepare('SELECT * FROM anpr_audit_logs ORDER BY created_at DESC LIMIT ?')

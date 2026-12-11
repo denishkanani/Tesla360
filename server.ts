@@ -19,6 +19,7 @@ import {
 import {
   closeDb,
   getDb,
+  getEvDriveLogsForMl,
   getPlatformSettings,
   listAnprAuditEvents,
   logAnalyticsEvent,
@@ -28,6 +29,8 @@ import {
   mapHealthReportRow,
   mapRoadQualityRow,
   mapVehicleRow,
+  purgeAllAnprLogs,
+  purgeExpiredAnprLogs,
   runInTransaction,
   type VehicleIndiaAvailability,
   type VehiclePriceStatus,
@@ -286,7 +289,9 @@ async function startServer() {
   app.use(express.json({ limit: '512kb' }));
 
   // Baseline security headers (avoid X-Frame-Options/frame-ancestors 'none' so AI Studio preview iframe works cleanly)
-  const scriptSrcDirective = IS_PROD ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'";
+  const scriptSrcDirective = IS_PROD
+    ? "script-src 'self' 'wasm-unsafe-eval'"
+    : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'";
   const cspHeader = [
     "default-src 'self'",
     scriptSrcDirective,
@@ -467,6 +472,13 @@ async function startServer() {
     },
     recordAnprAudit: logAnprAuditEvent,
     listAnprAudits: listAnprAuditEvents,
+    purgeAnprAudits: (opts) => {
+      if (opts?.all) {
+        return { deletedCount: purgeAllAnprLogs(), retentionHours: 0 };
+      }
+      return purgeExpiredAnprLogs(opts?.retentionHours);
+    },
+    getDriveLogsForMl: getEvDriveLogsForMl,
   });
 
   // 1c. Free OpenStreetMap Nominatim, Overpass & OSRM Routes (Rate-limited & Cached)
@@ -483,12 +495,13 @@ async function startServer() {
     }
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
+    const countrycodes = cleanText(req.query.countrycodes ?? '', 24) || null;
     const biasCenter =
       Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lng) && lng >= -180 && lng <= 180
         ? { lat, lng }
         : null;
     try {
-      const places = await searchPlacesNominatim({ query, biasCenter });
+      const places = await searchPlacesNominatim({ query, biasCenter, countrycodes });
       res.json({ places });
     } catch (err) {
       const status = err instanceof OsmTimeoutError ? 504 : 502;

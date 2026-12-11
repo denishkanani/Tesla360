@@ -21,6 +21,7 @@ import {
 const CLASS_REAL_HEIGHT_M: Record<DetectedObjectClass, number> = {
   car: 1.5,
   motorcycle: 1.15,
+  scooter: 1.12,
   bicycle: 1.15,
   bus: 3.1,
   truck: 3.2,
@@ -56,7 +57,7 @@ export function classifyLiveSceneContext(params: {
   const liveObjs = objects.filter((o) => o.source === 'live_cv');
   const realObjectsCount = liveObjs.length;
 
-  if (visionSource === 'browser_cv' || visionSource === 'fastapi_cv') {
+  if (visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv') {
     if (realObjectsCount > 0) {
       return {
         environmentType: 'live_objects',
@@ -157,6 +158,7 @@ export const CAMERA_INTRINSICS_PRESETS: Record<string, BrowserCameraIntrinsics> 
 const CLASS_HEIGHT_SIGMA_M: Partial<Record<DetectedObjectClass, number>> = {
   car: 0.16,
   motorcycle: 0.14,
+  scooter: 0.13,
   bicycle: 0.12,
   bus: 0.25,
   truck: 0.35,
@@ -174,6 +176,69 @@ export interface CalibratedDistanceResult {
   uncertaintyMeters: number;
   calibrationStatus: 'calibrated' | 'uncalibrated_approx';
   method: 'pinhole_ground_plane_fusion' | 'pinhole_height_prior';
+}
+
+export interface StereoDepthResult {
+  available: boolean;
+  distanceMeters: number | null;
+  uncertaintyMeters: number | null;
+  method: 'stereo_disparity' | 'unavailable';
+  reason: string;
+}
+
+/**
+ * Calibrated Stereo Disparity depth estimator (Z = f * B / disparity).
+ * Strictly reports `unavailable` when stereo pair is uncalibrated or disparity <= 0.5 px.
+ */
+export function estimateStereoDepth(params: {
+  stereoCalibrated: boolean;
+  focalLengthPx: number;
+  baselineMeters: number;
+  disparityPx: number;
+  disparitySigmaPx?: number;
+}): StereoDepthResult {
+  const {
+    stereoCalibrated,
+    focalLengthPx,
+    baselineMeters,
+    disparityPx,
+    disparitySigmaPx = 0.65,
+  } = params;
+  if (!stereoCalibrated) {
+    return {
+      available: false,
+      distanceMeters: null,
+      uncertaintyMeters: null,
+      method: 'unavailable',
+      reason: 'Stereo baseline extrinsics not calibrated.',
+    };
+  }
+  if (
+    !Number.isFinite(focalLengthPx) ||
+    !Number.isFinite(baselineMeters) ||
+    !Number.isFinite(disparityPx) ||
+    focalLengthPx <= 10 ||
+    baselineMeters <= 0.02 ||
+    disparityPx <= 0.5
+  ) {
+    return {
+      available: false,
+      distanceMeters: null,
+      uncertaintyMeters: null,
+      method: 'unavailable',
+      reason: 'Insufficient or invalid stereo disparity for metric triangulation.',
+    };
+  }
+  const z = (focalLengthPx * baselineMeters) / disparityPx;
+  const clampedZ = Math.max(0.8, Math.min(140, z));
+  const sigmaZ = (clampedZ * clampedZ * disparitySigmaPx) / (focalLengthPx * baselineMeters);
+  return {
+    available: true,
+    distanceMeters: Number(clampedZ.toFixed(2)),
+    uncertaintyMeters: Number(Math.max(0.08, Math.min(12, sigmaZ)).toFixed(2)),
+    method: 'stereo_disparity',
+    reason: 'Calibrated stereo baseline triangulation',
+  };
 }
 
 export function estimateCalibratedDistanceBrowser(params: {
@@ -509,7 +574,7 @@ export function evaluatePerceptionSafety(params: {
     .filter(
       (o) =>
         o.laneIndex === 0 &&
-        ['car', 'motorcycle', 'bicycle', 'bus', 'truck', 'pedestrian', 'animal'].includes(
+        ['car', 'motorcycle', 'scooter', 'bicycle', 'bus', 'truck', 'pedestrian', 'animal'].includes(
           o.className
         )
     )
@@ -523,7 +588,7 @@ export function evaluatePerceptionSafety(params: {
     egoSpeedKmh < 3;
 
   const vehicleCount = objects.filter((o) =>
-    ['car', 'motorcycle', 'bus', 'truck'].includes(o.className)
+    ['car', 'motorcycle', 'scooter', 'bus', 'truck'].includes(o.className)
   ).length;
   const congestionLevel: RoadConditionSummary['congestionLevel'] =
     vehicleCount >= 5 ? 'jam' : vehicleCount >= 3 ? 'moderate' : 'free';
@@ -729,6 +794,7 @@ export function evaluateLaneChangeAssist(params: {
     const isBlockerClass = [
       'car',
       'motorcycle',
+      'scooter',
       'bicycle',
       'bus',
       'truck',
@@ -807,7 +873,7 @@ export function evaluateLaneChangeAssist(params: {
   const egoHazard = objects.find(
     (o) =>
       o.laneIndex === 0 &&
-      ['car', 'motorcycle', 'bicycle', 'bus', 'truck', 'pothole', 'debris'].includes(o.className) &&
+      ['car', 'motorcycle', 'scooter', 'bicycle', 'bus', 'truck', 'pothole', 'debris'].includes(o.className) &&
       o.distanceMeters < sideSafetyRangeM
   );
   if (egoHazard) {
@@ -996,7 +1062,7 @@ export function summarizeRealityVerification(params: {
   const { visionSource, objects, minConfidence, strictLiveness } = params;
 
   const feedStatus: FeedRealityStatus =
-    visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
+    visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv'
       ? 'real_live_camera'
       : 'standby_no_feed';
 
@@ -1010,6 +1076,8 @@ export function summarizeRealityVerification(params: {
     feedStatus === 'real_live_camera'
       ? visionSource === 'fastapi_cv'
         ? 'Physical camera analyzed live by FastAPI OpenCV + RoadScenePipeline'
+        : visionSource === 'local_ai_hybrid'
+        ? 'Physical camera analyzed live by Local Neural AI + Classical CV'
         : 'Physical camera analyzed live by deterministic optical CV'
       : 'Click Start Cam to verify real surroundings & road conditions live';
 
@@ -1179,6 +1247,7 @@ export function evaluateBlindSpotZones(params: {
   const relevantClasses = new Set<DetectedObjectClass>([
     'car',
     'motorcycle',
+    'scooter',
     'bicycle',
     'bus',
     'truck',

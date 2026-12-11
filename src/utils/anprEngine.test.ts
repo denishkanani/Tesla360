@@ -118,3 +118,32 @@ test('Phase 4: non-neural OCR templates decode rendered plate and produce Unread
   assert.equal(skewedRes.readable, false);
   assert.equal(skewedRes.displayText, 'Number plate not readable.');
 });
+
+test('Phase 4: MultiFrameAnprConsensus, deskewPlateRgba, and vehicle-track ANPR association work deterministically', async () => {
+  const {
+    MultiFrameAnprConsensus,
+    associatePlateWithVehicleTrack,
+    deskewPlateRgba,
+  } = await import('./anprEngine');
+
+  const deskewed = deskewPlateRgba({
+    rgba: new Uint8ClampedArray(20 * 10 * 4).fill(200),
+    width: 20,
+    height: 10,
+    skewSlope: 0.15,
+  });
+  assert.equal(deskewed.length, 20 * 10 * 4);
+
+  const trackId = associatePlateWithVehicleTrack([0.44, 0.56, 0.08, 0.03], [
+    { id: 'v1', trackId: 'cv-trk-9', className: 'car', bboxNorm: [0.38, 0.44, 0.2, 0.18] },
+  ]);
+  assert.equal(trackId, 'cv-trk-9');
+
+  const consensus = new MultiFrameAnprConsensus();
+  const v1 = consensus.recordObservation('cv-trk-9', 'MH12DE1433', 0.78, 1000);
+  assert.equal(v1.consensusReached, false);
+  const v2 = consensus.recordObservation('cv-trk-9', 'MH12DE1433', 0.84, 1500);
+  assert.equal(v2.consensusReached, true);
+  assert.equal(v2.agreedPlate, 'MH12DE1433');
+  assert.equal(v2.maskedPlate, 'MH12••••33');
+});

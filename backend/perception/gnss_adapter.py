@@ -20,6 +20,7 @@ class GnssFix:
     sentence_type: str
     lat: Optional[float] = None
     lng: Optional[float] = None
+    altitude_m: Optional[float] = None
     speed_kmh: Optional[float] = None
     heading_deg: Optional[float] = None
     satellites: Optional[int] = None
@@ -34,6 +35,7 @@ class GnssFix:
             "sentenceType": self.sentence_type,
             "lat": self.lat,
             "lng": self.lng,
+            "altitudeMeters": self.altitude_m,
             "speedKmh": self.speed_kmh,
             "headingDeg": self.heading_deg,
             "satellites": self.satellites,
@@ -99,6 +101,10 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             hdop = float(fields[8]) if len(fields) > 8 and fields[8] else None
         except ValueError:
             hdop = None
+        try:
+            altitude_m = round(float(fields[9]), 1) if len(fields) > 9 and fields[9] else None
+        except ValueError:
+            altitude_m = None
         lat = _parse_coord(fields[2] if len(fields) > 2 else "", fields[3] if len(fields) > 3 else "", True)
         lng = _parse_coord(fields[4] if len(fields) > 4 else "", fields[5] if len(fields) > 5 else "", False)
         is_null_island = lat is not None and lng is not None and abs(lat) < 0.0001 and abs(lng) < 0.0001
@@ -108,6 +114,7 @@ def parse_nmea_sentence(sentence: str) -> GnssFix:
             sentence_type=stype,
             lat=lat if valid else None,
             lng=lng if valid else None,
+            altitude_m=altitude_m if valid else None,
             satellites=sats,
             hdop=hdop,
             fix_quality=fix_q,

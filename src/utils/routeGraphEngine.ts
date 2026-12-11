@@ -612,3 +612,149 @@ export function buildAdajanToPalRtoGraph(options?: {
 
   return graph;
 }
+
+export interface OsrmGraphBuildOptions {
+  route: {
+    path: LatLngLiteral[];
+    steps?: Array<{
+      id: string;
+      roadName: string | null;
+      distanceMeters: number;
+      staticDurationMillis: number;
+      startLocation: LatLngLiteral;
+      endLocation: LatLngLiteral;
+      maneuver?: string;
+    }>;
+    alternates?: Array<{
+      index: number;
+      description: string;
+      distanceMeters: number;
+      durationMillis: number;
+      path: LatLngLiteral[];
+    }>;
+  };
+  trafficMultiplierByRoad?: Record<string, number>;
+  closedRoadNames?: string[];
+  turnPenaltySeconds?: number;
+  bidirectional?: boolean;
+}
+
+/**
+ * Dynamically converts any live or cached OSRM route + alternates into a directed road graph
+ * supporting one-way constraints, road closures, turn penalties, and traffic multipliers.
+ */
+export function buildDirectedGraphFromOsrm(opts: OsrmGraphBuildOptions): {
+  graph: DirectedRoadGraph;
+  startNodeId: string;
+  goalNodeId: string;
+} {
+  const graph = new DirectedRoadGraph();
+  const closedSet = new Set((opts.closedRoadNames ?? []).map((s) => s.trim().toLowerCase()));
+  const turnPenaltySec = Math.max(0, opts.turnPenaltySeconds ?? 6);
+  const steps = opts.route.steps ?? [];
+
+  if (steps.length === 0) {
+    const pts = opts.route.path;
+    const startPt = pts[0] ?? { lat: 0, lng: 0 };
+    const endPt = pts[pts.length - 1] ?? startPt;
+    graph.addNode({ id: 'osrm-start', name: 'Route Start', ...startPt });
+    graph.addNode({ id: 'osrm-goal', name: 'Route Destination', ...endPt });
+    const dist = Math.max(10, Math.round(haversineDistanceMeters(startPt, endPt)));
+    graph.addEdge({
+      id: 'osrm-direct',
+      from: 'osrm-start',
+      to: 'osrm-goal',
+      roadName: 'Direct Corridor',
+      distanceMeters: dist,
+      baseSpeedKmh: 40,
+      trafficMultiplier: 1.0,
+      hazardPenaltySeconds: 0,
+    });
+    return { graph, startNodeId: 'osrm-start', goalNodeId: 'osrm-goal' };
+  }
+
+  let prevNodeId = 'osrm-n0';
+  graph.addNode({
+    id: prevNodeId,
+    name: steps[0].roadName ?? 'Origin',
+    lat: steps[0].startLocation.lat,
+    lng: steps[0].startLocation.lng,
+  });
+
+  steps.forEach((step, idx) => {
+    const nextNodeId = `osrm-n${idx + 1}`;
+    graph.addNode({
+      id: nextNodeId,
+      name: step.roadName ?? `Segment ${idx + 1}`,
+      lat: step.endLocation.lat,
+      lng: step.endLocation.lng,
+    });
+    const dist = Math.max(5, Math.round(step.distanceMeters || haversineDistanceMeters(step.startLocation, step.endLocation)));
+    const sec = Math.max(1, step.staticDurationMillis / 1000);
+    const baseSpeedKmh = Math.min(120, Math.max(8, (dist / sec) * 3.6));
+    const roadKey = (step.roadName ?? '').trim().toLowerCase();
+    const mult = roadKey && opts.trafficMultiplierByRoad?.[roadKey] ? opts.trafficMultiplierByRoad[roadKey] : 1.0;
+    const isClosed = Boolean(roadKey && closedSet.has(roadKey));
+    const hasTurnPenalty = step.maneuver && !['STRAIGHT', 'DEPART', 'ARRIVE'].includes(step.maneuver);
+
+    const edge: RoadGraphEdge = {
+      id: `osrm-e${idx}`,
+      from: prevNodeId,
+      to: nextNodeId,
+      roadName: step.roadName ?? `Corridor Step ${idx + 1}`,
+      distanceMeters: dist,
+      baseSpeedKmh: Number(baseSpeedKmh.toFixed(1)),
+      trafficMultiplier: mult,
+      hazardPenaltySeconds: hasTurnPenalty ? turnPenaltySec : 0,
+      closed: isClosed,
+    };
+
+    if (opts.bidirectional) {
+      graph.addBidirectionalRoad({ ...edge, idPrefix: edge.id });
+    } else {
+      graph.addEdge(edge);
+    }
+    prevNodeId = nextNodeId;
+  });
+
+  const goalNodeId = prevNodeId;
+
+  // Wire alternate OSRM corridors as bypass edges between origin and destination
+  (opts.route.alternates ?? []).forEach((alt) => {
+    if (!alt.path || alt.path.length < 2) return;
+    const midIdx = Math.floor(alt.path.length / 2);
+    const midPt = alt.path[midIdx];
+    const midId = `osrm-alt-${alt.index}-mid`;
+    graph.addNode({
+      id: midId,
+      name: alt.description || `Alternate ${alt.index}`,
+      lat: midPt.lat,
+      lng: midPt.lng,
+    });
+    const halfDist = Math.max(10, Math.round(alt.distanceMeters / 2));
+    const avgSpeed = Math.min(110, Math.max(10, (alt.distanceMeters / Math.max(1, alt.durationMillis / 1000)) * 3.6));
+    graph.addEdge({
+      id: `osrm-alt-${alt.index}-a`,
+      from: 'osrm-n0',
+      to: midId,
+      roadName: alt.description || `Alternate ${alt.index}`,
+      distanceMeters: halfDist,
+      baseSpeedKmh: Number(avgSpeed.toFixed(1)),
+      trafficMultiplier: 1.0,
+      hazardPenaltySeconds: 0,
+    });
+    graph.addEdge({
+      id: `osrm-alt-${alt.index}-b`,
+      from: midId,
+      to: goalNodeId,
+      roadName: alt.description || `Alternate ${alt.index}`,
+      distanceMeters: halfDist,
+      baseSpeedKmh: Number(avgSpeed.toFixed(1)),
+      trafficMultiplier: 1.0,
+      hazardPenaltySeconds: 0,
+    });
+  });
+
+  return { graph, startNodeId: 'osrm-n0', goalNodeId };
+}
+

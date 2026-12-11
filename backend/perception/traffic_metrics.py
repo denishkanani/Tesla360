@@ -16,12 +16,13 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 
-VEHICLE_CLASSES = {"car", "motorcycle", "bicycle", "bus", "truck"}
+VEHICLE_CLASSES = {"car", "motorcycle", "scooter", "bicycle", "bus", "truck"}
 
 # Approximate longitudinal occupancy footprint (meters) including safety buffer
 FOOTPRINT_METERS: Dict[str, float] = {
     "car": 5.0,
     "motorcycle": 2.4,
+    "scooter": 2.1,
     "bicycle": 2.0,
     "bus": 12.5,
     "truck": 11.0,
@@ -114,6 +115,7 @@ def compute_camera_traffic_metrics(
         "speedStatusReason": speed_reason,
         "congestionState": congestion,
         "source": "classical_camera_cv",
+        "provenance": "Camera-Estimated" if total_vehicles > 0 else "Traffic-Unverified",
         "timestampIso": timestamp_iso,
         "dataStatus": "live_camera" if total_vehicles > 0 else "standby_no_vehicles",
         "confidence": confidence,

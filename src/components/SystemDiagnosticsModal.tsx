@@ -202,7 +202,7 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                    <span>Deterministic Safety &amp; Privacy Guardrails</span>
+                    <span>Local AI, Safety &amp; Privacy Guardrails</span>
                   </span>
                   <span className="font-mono-tabular text-[11px] text-zinc-400">
                     Uptime {diag.uptimeSeconds}s
@@ -210,15 +210,21 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
-                    <span className="text-zinc-400">Neural Models</span>
-                    <span className={!diag.neuralAiModelsUsed ? 'text-emerald-400 font-semibold' : 'text-rose-400'}>
-                      {!diag.neuralAiModelsUsed ? 'None (0)' : 'Present'}
+                    <span className="text-zinc-400">External API Keys</span>
+                    <span className={!diag.externalApiKeysRequired ? 'text-emerald-400 font-semibold' : 'text-rose-400'}>
+                      {!diag.externalApiKeysRequired ? '0 Required' : 'Required'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
-                    <span className="text-zinc-400">ANPR Tokenization</span>
+                    <span className="text-zinc-400">Local AI Models</span>
+                    <span className="text-sky-300 font-semibold">
+                      {diag.localAiRuntime?.models?.length ?? 5} Active
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
+                    <span className="text-zinc-400">ANPR Token &amp; TTL</span>
                     <span className="text-emerald-400 font-semibold">
-                      {diag.anprSecurity?.algorithm.toUpperCase() ?? 'HMAC-SHA256'}
+                      HMAC ({diag.anprSecurity?.retentionHours ?? 24}h)
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
@@ -230,16 +236,17 @@ export const SystemDiagnosticsModal: React.FC<SystemDiagnosticsModalProps> = ({
                     <span className="text-emerald-400 font-semibold">Blocked</span>
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
-                    <span className="text-zinc-400">Server Keys Only</span>
-                    <span className="text-emerald-400 font-semibold">Enforced</span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-lg bg-black/30 px-2.5 py-1.5">
-                    <span className="text-zinc-400">Python OpenCV</span>
+                    <span className="text-zinc-400">Python Perception</span>
                     <span className={diag.perceptionBackend.available ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
                       {diag.perceptionBackend.available ? 'Connected' : 'Standby'}
                     </span>
                   </div>
                 </div>
+                {diag.localAiRuntime?.models && (
+                  <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.06]">
+                    Local Runtime: {diag.localAiRuntime.models.map((m) => `${m.name.split(' (')[0]} v${m.version}`).join(' · ')}
+                  </div>
+                )}
               </div>
             </>
           )}

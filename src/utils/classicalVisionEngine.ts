@@ -2,6 +2,7 @@ import type {
   CameraSlot,
   DetectedObjectClass,
   DetectedPerceptionObject,
+  MovementDirectionLabel,
   TrafficSignalState,
 } from '../types/trip';
 import {
@@ -77,6 +78,14 @@ export function classifyBlobGeometry(params: {
         label: 'Pedestrian',
         confidence: Number(Math.min(0.84, 0.56 + edgeDensity * 0.45).toFixed(2)),
         reason: 'Tall narrow moving silhouette within road zone',
+      };
+    }
+    if (aspect <= 0.54 && widthNorm < 0.14) {
+      return {
+        className: 'scooter',
+        label: 'Scooter / Two-Wheeler',
+        confidence: Number(Math.min(0.8, 0.53 + edgeDensity * 0.4).toFixed(2)),
+        reason: 'Compact step-through scooter silhouette',
       };
     }
     return {
@@ -350,11 +359,15 @@ interface InternalTrack {
   id: string;
   className: DetectedObjectClass;
   bbox: [number, number, number, number];
+  vxNormPerSec: number;
+  vyNormPerSec: number;
   distanceM: number;
   velocityMps: number;
   frames: number;
   missed: number;
+  firstTimestampMs: number;
   lastTimestampMs: number;
+  colorSignature?: [number, number, number];
   lastDet: DetectedPerceptionObject;
 }
 
@@ -388,8 +401,33 @@ function computeIoU(a: [number, number, number, number], b: [number, number, num
   return union > 0 ? inter / union : 0;
 }
 
+function colorCosineSimilarity(
+  a?: [number, number, number],
+  b?: [number, number, number]
+): number {
+  if (!a || !b) return 0.7;
+  const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const magA = Math.hypot(a[0], a[1], a[2]);
+  const magB = Math.hypot(b[0], b[1], b[2]);
+  if (magA < 1e-4 || magB < 1e-4) return 0.5;
+  return Math.max(0, Math.min(1, dot / (magA * magB)));
+}
+
+function deriveMovementDirection(
+  vxNormPerSec: number,
+  closingVelocityMps: number
+): MovementDirectionLabel {
+  if (Math.abs(vxNormPerSec) > 0.08) {
+    return vxNormPerSec < 0 ? 'crossing_left' : 'crossing_right';
+  }
+  if (closingVelocityMps > 0.75) return 'approaching';
+  if (closingVelocityMps < -0.75) return 'receding';
+  return 'stationary';
+}
+
 /**
- * Deterministic multi-frame IoU + alpha-beta tracker for browser classical CV detections.
+ * ByteTrack-inspired two-stage (high-conf + low-conf recovery) Kalman/alpha-beta
+ * tracker with optical center-shift velocity and color signature re-identification.
  */
 export class BrowserClassicalTracker {
   private nextId = 1;
@@ -397,31 +435,63 @@ export class BrowserClassicalTracker {
 
   update(
     detections: DetectedPerceptionObject[],
-    timestampMs = Date.now()
+    timestampMs = Date.now(),
+    egoSpeedKmh = 0
   ): DetectedPerceptionObject[] {
     const matchedTrackIds = new Set<string>();
+    const matchedDetIndices = new Set<number>();
     const results: DetectedPerceptionObject[] = [];
 
-    for (const rawDet of detections) {
-      const det: DetectedPerceptionObject = {
-        ...rawDet,
-        bboxNorm: clampBboxNorm(rawDet.bboxNorm),
-      };
-      let bestId: string | null = null;
-      let bestIou = 0.22;
-      for (const [id, trk] of this.tracks.entries()) {
-        if (matchedTrackIds.has(id)) continue;
-        const iou = computeIoU(trk.bbox, det.bboxNorm);
-        if (iou > bestIou) {
-          bestIou = iou;
-          bestId = id;
+    const normalizedDets = detections.map((rawDet) => ({
+      ...rawDet,
+      bboxNorm: clampBboxNorm(rawDet.bboxNorm),
+    }));
+
+    // Predict current bbox center with constant-velocity kinematic step for tight matching
+    const predictTrackBox = (trk: InternalTrack): [number, number, number, number] => {
+      const dt = Math.max(0, Math.min(0.6, (timestampMs - trk.lastTimestampMs) / 1000));
+      return clampBboxNorm([
+        trk.bbox[0] + trk.vxNormPerSec * dt,
+        trk.bbox[1] + trk.vyNormPerSec * dt,
+        trk.bbox[2],
+        trk.bbox[3],
+      ]);
+    };
+
+    const runAssociationPass = (detIndices: number[], minIou: number) => {
+      const pairs: Array<{ score: number; trackId: string; detIdx: number }> = [];
+      for (const detIdx of detIndices) {
+        if (matchedDetIndices.has(detIdx)) continue;
+        const det = normalizedDets[detIdx];
+        for (const [trackId, trk] of this.tracks.entries()) {
+          if (matchedTrackIds.has(trackId)) continue;
+          const predBox = predictTrackBox(trk);
+          const iou = Math.max(computeIoU(trk.bbox, det.bboxNorm), computeIoU(predBox, det.bboxNorm));
+          if (iou < minIou) continue;
+          const classBonus = trk.className === det.className ? 0.14 : 0;
+          const appSim = colorCosineSimilarity(trk.colorSignature, det.colorSignature) * 0.12;
+          pairs.push({ score: iou + classBonus + appSim, trackId, detIdx });
         }
       }
+      pairs.sort((a, b) => b.score - a.score);
+      for (const p of pairs) {
+        if (matchedTrackIds.has(p.trackId) || matchedDetIndices.has(p.detIdx)) continue;
+        matchedTrackIds.add(p.trackId);
+        matchedDetIndices.add(p.detIdx);
 
-      if (bestId) {
-        const trk = this.tracks.get(bestId)!;
-        matchedTrackIds.add(bestId);
+        const trk = this.tracks.get(p.trackId)!;
+        const det = normalizedDets[p.detIdx];
         const dtSec = Math.max(0.04, (timestampMs - trk.lastTimestampMs) / 1000);
+
+        const prevCx = trk.bbox[0] + trk.bbox[2] * 0.5;
+        const prevCy = trk.bbox[1] + trk.bbox[3] * 0.5;
+        const curCx = det.bboxNorm[0] + det.bboxNorm[2] * 0.5;
+        const curCy = det.bboxNorm[1] + det.bboxNorm[3] * 0.5;
+        const instVx = (curCx - prevCx) / dtSec;
+        const instVy = (curCy - prevCy) / dtSec;
+        trk.vxNormPerSec = trk.vxNormPerSec * 0.55 + instVx * 0.45;
+        trk.vyNormPerSec = trk.vyNormPerSec * 0.55 + instVy * 0.45;
+
         const closingMps = (trk.distanceM - det.distanceMeters) / dtSec;
         const smoothedV = trk.frames >= 2 ? trk.velocityMps * 0.65 + closingMps * 0.35 : closingMps;
         const smoothedDist = trk.distanceM * 0.45 + det.distanceMeters * 0.55;
@@ -432,8 +502,13 @@ export class BrowserClassicalTracker {
         trk.frames += 1;
         trk.missed = 0;
         trk.lastTimestampMs = timestampMs;
+        if (det.colorSignature) trk.colorSignature = det.colorSignature;
 
         const closingKmh = Math.round(trk.velocityMps * 3.6);
+        const estimatedSpeedKmh =
+          det.calibrationStatus === 'calibrated'
+            ? Math.max(0, Math.round(egoSpeedKmh - closingKmh))
+            : null;
         const ttc =
           trk.frames >= 2 && closingKmh > 2
             ? computeTtcWithUncertaintyBrowser({
@@ -444,43 +519,77 @@ export class BrowserClassicalTracker {
             : { ttcSeconds: null, ttcUncertaintySeconds: null };
 
         const confirmed = trk.frames >= 2;
+        const trackingDurationMs = Math.max(0, timestampMs - trk.firstTimestampMs);
+        const trackingConfidence = Number(
+          Math.min(0.99, det.confidence * 0.65 + Math.min(1, trk.frames / 6) * 0.35).toFixed(2)
+        );
         const out: DetectedPerceptionObject = {
           ...det,
           id: trk.id,
           trackId: trk.id,
           distanceMeters: Number(smoothedDist.toFixed(1)),
           relativeSpeedKmh: -closingKmh,
+          estimatedSpeedKmh,
+          movementDirection: deriveMovementDirection(trk.vxNormPerSec, trk.velocityMps),
           ttcSeconds: ttc.ttcSeconds,
           ttcUncertaintySeconds: ttc.ttcUncertaintySeconds,
           trackedFrames: trk.frames,
+          trackingDurationMs,
+          lastSeenAtMs: timestampMs,
+          trackingConfidence,
           confirmationState: confirmed ? 'confirmed' : 'tentative',
           occluded: false,
         };
         trk.lastDet = out;
         results.push(out);
-      } else {
-        const newId = `cv-trk-${this.nextId++}`;
-        const out: DetectedPerceptionObject = {
-          ...det,
-          id: newId,
-          trackId: newId,
-          trackedFrames: 1,
-          confirmationState: 'tentative',
-          occluded: false,
-        };
-        this.tracks.set(newId, {
-          id: newId,
-          className: det.className,
-          bbox: det.bboxNorm,
-          distanceM: det.distanceMeters,
-          velocityMps: 0,
-          frames: 1,
-          missed: 0,
-          lastTimestampMs: timestampMs,
-          lastDet: out,
-        });
-        results.push(out);
       }
+    };
+
+    // ByteTrack Stage 1: high-confidence detections (>= 0.45)
+    const highIndices: number[] = [];
+    const lowIndices: number[] = [];
+    normalizedDets.forEach((d, idx) => {
+      if (d.confidence >= 0.45) highIndices.push(idx);
+      else if (d.confidence >= 0.25) lowIndices.push(idx);
+    });
+    runAssociationPass(highIndices, 0.22);
+    // ByteTrack Stage 2: low-confidence occluded target recovery
+    runAssociationPass(lowIndices, 0.28);
+
+    // Spawn new tracks for unmatched high-confidence detections
+    for (const detIdx of highIndices) {
+      if (matchedDetIndices.has(detIdx)) continue;
+      const det = normalizedDets[detIdx];
+      const newId = `cv-trk-${this.nextId++}`;
+      const out: DetectedPerceptionObject = {
+        ...det,
+        id: newId,
+        trackId: newId,
+        trackedFrames: 1,
+        trackingDurationMs: 0,
+        lastSeenAtMs: timestampMs,
+        movementDirection: 'stationary',
+        estimatedSpeedKmh: null,
+        trackingConfidence: Number((det.confidence * 0.7).toFixed(2)),
+        confirmationState: 'tentative',
+        occluded: false,
+      };
+      this.tracks.set(newId, {
+        id: newId,
+        className: det.className,
+        bbox: det.bboxNorm,
+        vxNormPerSec: 0,
+        vyNormPerSec: 0,
+        distanceM: det.distanceMeters,
+        velocityMps: 0,
+        frames: 1,
+        missed: 0,
+        firstTimestampMs: timestampMs,
+        lastTimestampMs: timestampMs,
+        colorSignature: det.colorSignature,
+        lastDet: out,
+      });
+      results.push(out);
     }
 
     for (const [id, trk] of this.tracks.entries()) {
@@ -491,8 +600,11 @@ export class BrowserClassicalTracker {
           const predictedDist = Math.max(1.2, trk.distanceM - trk.velocityMps * dtCoast);
           results.push({
             ...trk.lastDet,
+            bboxNorm: predictTrackBox(trk),
             distanceMeters: Number(predictedDist.toFixed(1)),
             confidence: Number(Math.max(0.35, trk.lastDet.confidence * 0.85).toFixed(2)),
+            trackingDurationMs: Math.max(0, timestampMs - trk.firstTimestampMs),
+            lastSeenAtMs: trk.lastTimestampMs,
             confirmationState: 'confirmed',
             occluded: true,
           });
@@ -509,6 +621,91 @@ export class BrowserClassicalTracker {
     this.tracks.clear();
     this.nextId = 1;
   }
+}
+
+export interface CrossCameraAssociationMatch {
+  globalTrackId: string;
+  className: DetectedObjectClass;
+  cameraTracks: Array<{ cameraSlot: CameraSlot; trackId: string; worldBearingDeg: number; distanceMeters: number }>;
+  fusedDistanceMeters: number;
+}
+
+const CAMERA_YAW_FOV_DEG: Record<string, { yawDeg: number; fovDeg: number }> = {
+  front_main: { yawDeg: 0, fovDeg: 70 },
+  front: { yawDeg: 0, fovDeg: 70 },
+  left_pillar: { yawDeg: -55, fovDeg: 90 },
+  right_pillar: { yawDeg: 55, fovDeg: 90 },
+  front_wide: { yawDeg: -90, fovDeg: 120 },
+  front_tele: { yawDeg: 90, fovDeg: 110 },
+  left_repeater: { yawDeg: -140, fovDeg: 85 },
+  left: { yawDeg: -140, fovDeg: 85 },
+  right_repeater: { yawDeg: 140, fovDeg: 85 },
+  right: { yawDeg: 140, fovDeg: 85 },
+  rear_main: { yawDeg: 180, fovDeg: 110 },
+  rear: { yawDeg: 180, fovDeg: 110 },
+};
+
+function normalizeDeg180(deg: number): number {
+  let d = ((deg + 180) % 360 + 360) % 360 - 180;
+  return d;
+}
+
+/**
+ * Associates tracked objects across overlapping calibrated camera views using
+ * vehicle-frame bearing & range consistency. Never fabricates matches across blind non-overlapping cams.
+ */
+export function associateTracksAcrossCameras(
+  objects: DetectedPerceptionObject[],
+  maxBearingDeltaDeg = 16,
+  maxDistanceDeltaM = 4.5
+): CrossCameraAssociationMatch[] {
+  const projected = objects
+    .filter((o) => o.trackId && CAMERA_YAW_FOV_DEG[o.cameraSlot])
+    .map((o) => {
+      const cam = CAMERA_YAW_FOV_DEG[o.cameraSlot];
+      const cx = o.bboxNorm[0] + o.bboxNorm[2] * 0.5;
+      const worldBearingDeg = normalizeDeg180(cam.yawDeg + (cx - 0.5) * cam.fovDeg);
+      return { obj: o, worldBearingDeg };
+    });
+
+  const used = new Set<number>();
+  const matches: CrossCameraAssociationMatch[] = [];
+  let seq = 1;
+
+  for (let i = 0; i < projected.length; i++) {
+    if (used.has(i)) continue;
+    const anchor = projected[i];
+    const group = [anchor];
+    for (let j = i + 1; j < projected.length; j++) {
+      if (used.has(j)) continue;
+      const cand = projected[j];
+      if (cand.obj.cameraSlot === anchor.obj.cameraSlot) continue;
+      if (cand.obj.className !== anchor.obj.className) continue;
+      const bearingDiff = Math.abs(normalizeDeg180(cand.worldBearingDeg - anchor.worldBearingDeg));
+      const distDiff = Math.abs(cand.obj.distanceMeters - anchor.obj.distanceMeters);
+      if (bearingDiff <= maxBearingDeltaDeg && distDiff <= maxDistanceDeltaM) {
+        group.push(cand);
+        used.add(j);
+      }
+    }
+    if (group.length >= 2) {
+      used.add(i);
+      const avgDist =
+        group.reduce((s, g) => s + g.obj.distanceMeters, 0) / group.length;
+      matches.push({
+        globalTrackId: `global-trk-${seq++}`,
+        className: anchor.obj.className,
+        cameraTracks: group.map((g) => ({
+          cameraSlot: g.obj.cameraSlot,
+          trackId: g.obj.trackId || g.obj.id,
+          worldBearingDeg: Number(g.worldBearingDeg.toFixed(1)),
+          distanceMeters: g.obj.distanceMeters,
+        })),
+        fusedDistanceMeters: Number(avgDist.toFixed(1)),
+      });
+    }
+  }
+  return matches;
 }
 
 /**

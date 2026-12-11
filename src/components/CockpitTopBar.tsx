@@ -78,16 +78,16 @@ const WORKSPACE_OPTIONS: Array<{ id: WorkspaceMode; label: string; shortLabel: s
 ];
 
 const LAYOUT_MODES: Array<{ id: CockpitLayoutMode; label: string }> = [
-  { id: 'camera', label: 'Live Camera' },
   { id: 'map', label: 'Navigation' },
-  { id: 'reality', label: '3D View' },
+  { id: 'camera', label: 'Live Camera' },
   { id: 'split', label: 'Split' },
+  { id: 'reality', label: '3D View' },
   { id: 'parking', label: 'Parking' },
 ];
 
 const MOBILE_PANES: Array<{ id: 'reality' | 'map' | 'camera' | 'controls'; label: string }> = [
-  { id: 'camera', label: 'Camera' },
   { id: 'map', label: 'Map' },
+  { id: 'camera', label: 'Camera' },
   { id: 'controls', label: 'Controls' },
   { id: 'reality', label: '3D' },
 ];

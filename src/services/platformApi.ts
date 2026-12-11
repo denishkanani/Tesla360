@@ -474,7 +474,70 @@ export const platformApi = {
         createdAt: string;
       }>;
       rawPlatePersisted: false;
+      retentionHours?: number;
     }>(`/api/anpr/audit-logs?limit=${encodeURIComponent(String(limit))}`, {}, token);
+  },
+
+  purgeAnprAuditLogs(token: string, all = false) {
+    return apiFetch<{
+      ok: boolean;
+      mode: 'all' | 'expired';
+      deletedCount: number;
+      retentionHours: number;
+    }>(`/api/anpr/purge?all=${all ? 'true' : 'false'}`, { method: 'DELETE' }, token);
+  },
+
+  getHardwareHal() {
+    return apiFetch<{
+      zeroExternalApiKeys: boolean;
+      readOnlyEnforcement: boolean;
+      autoActuationAllowed: boolean;
+      checkedAt: string;
+      subsystems: Array<{
+        id: string;
+        subsystem: string;
+        label: string;
+        status: string;
+        devices: string[];
+        reason: string;
+      }>;
+    }>('/api/hardware/hal');
+  },
+
+  predictMlRange(payload: {
+    vehicleId?: string;
+    avgSpeedKmh: number;
+    ambientTempC: number;
+    hvacOn: boolean;
+    terrain: 'flat' | 'city_traffic' | 'hilly' | 'highway';
+    weather: 'clear' | 'monsoon' | 'fog' | 'night';
+    batteryKwh: number;
+    batteryPct: number;
+  }) {
+    return apiFetch<{
+      zeroExternalApiKeys: boolean;
+      modelMode: string;
+      sampleCount: number;
+      predictedWhPerKm: number;
+      predictedRangeKm: number;
+      usableKwh: number;
+      rSquared: number | null;
+      rmseWhPerKm: number | null;
+      weights: number[] | null;
+      anomalies: Array<{
+        metric: string;
+        observed: number;
+        baselineMean: number;
+        zScore: number;
+        anomalous: boolean;
+        severity: string;
+        message: string;
+      }>;
+      generatedAt: string;
+    }>('/api/ml/predict-range', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   getSystemDiagnostics() {
@@ -482,9 +545,28 @@ export const platformApi = {
       service: string;
       status: string;
       uptimeSeconds: number;
+      externalApiKeysRequired?: boolean;
       neuralAiModelsUsed: boolean;
+      localAiRuntime?: {
+        mode: string;
+        externalApiKeysRequired: boolean;
+        wasmAssetsLocal: boolean;
+        pythonBridgeConnected: boolean;
+        models: Array<{
+          id: string;
+          name: string;
+          version: string;
+          framework: string;
+          license: string;
+        }>;
+      };
       database: { vehicles: number; users: number; driveLogs: number };
       perceptionBackend: { available: boolean; message: string };
+      hardwareHal?: {
+        cameraDevicesDetected: number;
+        socketCanInterfacesDetected: number;
+        readOnlyEnforcement: boolean;
+      };
       trafficProviders: {
         hereConfigured: boolean;
         tomtomConfigured: boolean;
@@ -504,6 +586,7 @@ export const platformApi = {
         envSecretConfigured: boolean;
         rotationKeyConfigured: boolean;
         rawPlatePersistenceAllowed: false;
+        retentionHours?: number;
       };
       security: Record<string, boolean>;
       timestamp: string;

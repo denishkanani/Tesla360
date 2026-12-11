@@ -93,7 +93,7 @@ export function useLiveGps(): UseLiveGpsResult {
         if (!mountedRef.current) return;
         inFlightRequestRef.current = false;
 
-        const { latitude, longitude, speed, heading, accuracy } = pos.coords;
+        const { latitude, longitude, altitude, altitudeAccuracy, speed, heading, accuracy } = pos.coords;
         const ts = pos.timestamp || Date.now();
         const prev = prevReadingRef.current;
 
@@ -134,11 +134,19 @@ export function useLiveGps(): UseLiveGpsResult {
 
         const accuracyMeters =
           typeof accuracy === 'number' && Number.isFinite(accuracy) ? Math.round(accuracy) : null;
+        const altitudeMeters =
+          typeof altitude === 'number' && Number.isFinite(altitude) ? Number(altitude.toFixed(1)) : null;
+        const altitudeAccuracyMeters =
+          typeof altitudeAccuracy === 'number' && Number.isFinite(altitudeAccuracy)
+            ? Number(altitudeAccuracy.toFixed(1))
+            : null;
         const evalAcc = evaluateGpsAccuracy(accuracyMeters);
 
         const nextReading: GpsReading = {
           lat: latitude,
           lng: longitude,
+          altitudeMeters,
+          altitudeAccuracyMeters,
           speedKmh,
           headingDeg: computedHeading,
           accuracyMeters,

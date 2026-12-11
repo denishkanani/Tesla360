@@ -135,11 +135,11 @@ export default function App() {
     stopGps,
   } = useLiveGps();
 
-  // Default main driving screen is the real physical camera; OpenStreetMap lives in the separate Navigation Map screen
-  const [layoutMode, setLayoutMode] = useState<CockpitLayoutMode>('camera');
+  // Default main driving screen is Navigation-First OpenStreetMap with compact Surround-View / Perception / Health dock
+  const [layoutMode, setLayoutMode] = useState<CockpitLayoutMode>('map');
   const [navigationViewMode, setNavigationViewMode] = useState<'map' | 'streetview'>('map');
   const [activeTab, setActiveTab] = useState<CockpitViewTab>('cockpit');
-  const [mobilePane, setMobilePane] = useState<'reality' | 'map' | 'camera' | 'controls'>('camera');
+  const [mobilePane, setMobilePane] = useState<'reality' | 'map' | 'camera' | 'controls'>('map');
   const [weather, setWeather] = useState<WeatherCondition>('clear');
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState(false);
@@ -532,7 +532,7 @@ export default function App() {
   }, []);
 
   const handleResetMainLayout = useCallback(() => {
-    setLayoutMode('camera');
+    setLayoutMode('map');
     setCentralRealityMode('3d');
     setNavigationViewMode('map');
     setCameraSplitPct(36);
@@ -1501,6 +1501,7 @@ export default function App() {
                         autoStartSignal={drivingState === 'driving_active'}
                         minConfidence={minConfidence}
                         strictLiveness={strictLiveness}
+                        egoSpeedKmh={activeReading?.speedKmh ?? null}
                         onSelectSlot={setCameraSlot}
                         onEngineStatusChange={setCvEngineStatus}
                         onRegisterSnapshotter={handleRegisterSnapshotter}
@@ -1637,7 +1638,7 @@ export default function App() {
                           >
                             <Camera className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
                             <span>
-                              {visionSource === 'browser_cv' || visionSource === 'fastapi_cv'
+                              {visionSource === 'browser_cv' || visionSource === 'local_ai_hybrid' || visionSource === 'fastapi_cv'
                                 ? 'Camera PIP · Live'
                                 : 'Open Camera PIP'}
                             </span>
@@ -1690,6 +1691,7 @@ export default function App() {
                         autoStartSignal={false}
                         minConfidence={minConfidence}
                         strictLiveness={strictLiveness}
+                        egoSpeedKmh={activeReading?.speedKmh ?? null}
                         facingMode={cameraFacingMode}
                         selectedDeviceId={selectedCameraDeviceId}
                         onChangeFacingMode={setCameraFacingMode}
@@ -1718,7 +1720,7 @@ export default function App() {
                 )}
               </section>
 
-              {/* Separate Navigation Screen: OpenStreetMap, Tactical View, Routes & EV Chargers */}
+              {/* Main Navigation-First Screen: OpenStreetMap, Tactical View, Routes, EV Chargers + Docked Surround/Health Strip */}
               <section
                 aria-label="OpenStreetMap Navigation Screen"
                 data-testid="navigation-map-screen"
@@ -1729,14 +1731,14 @@ export default function App() {
                 } min-w-0 h-full flex-col relative bg-[#06080C]`}
               >
                 {/* Clean Obsidian Navigation Sub-Bar */}
-                <div className="px-4 py-2 border-b border-white/[0.08] bg-[#080B10] flex items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full">
+                <div className="px-2.5 sm:px-4 py-2 border-b border-white/[0.08] bg-[#080B10] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-1 bg-white/[0.04] border border-white/[0.08] p-0.5 rounded-full max-w-full">
                     <button
                       type="button"
                       onClick={() => setNavigationViewMode('map')}
                       aria-pressed={navigationViewMode === 'map'}
                       data-testid="nav-submode-map"
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                         navigationViewMode === 'map'
                           ? 'bg-white text-black'
                           : 'text-zinc-400 hover:text-white'
@@ -1750,7 +1752,7 @@ export default function App() {
                       onClick={() => setNavigationViewMode('streetview')}
                       aria-pressed={navigationViewMode === 'streetview'}
                       data-testid="nav-submode-streetview"
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                         navigationViewMode === 'streetview'
                           ? 'bg-white text-black'
                           : 'text-zinc-400 hover:text-white'
@@ -1761,18 +1763,28 @@ export default function App() {
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLayoutMode('camera');
-                      setMobilePane('camera');
-                    }}
-                    data-testid="return-to-camera-btn"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-zinc-200 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Live Camera</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setLayoutMode('split')}
+                      data-testid="open-split-view-btn"
+                      className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.1] text-zinc-300 rounded-full transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <span>Split 3D + Map</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLayoutMode('camera');
+                        setMobilePane('camera');
+                      }}
+                      data-testid="return-to-camera-btn"
+                      className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-white rounded-full transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                      <span>9-Cam Surround</span>
+                    </button>
+                  </div>
                 </div>
 
                 {navigationViewMode === 'streetview' ? (
@@ -1836,11 +1848,35 @@ export default function App() {
                         });
                       }}
                       approvedAlternateIndex={approvedAlternateIndex}
+                      navigationProgress={navigationProgress}
+                      trafficDensity={trafficDensity}
+                      smartRecommendation={smartRecommendation}
+                      routeProposalDismissed={routeProposalDismissed}
+                      onApproveAlternateRoute={handleApproveAlternateRoute}
+                      onDismissAlternateProposal={() => setRouteProposalDismissed(true)}
                       onRouteComputed={(sum, errMsg) => {
                         setApprovedAlternateIndex(null);
                         setRouteProposalDismissed(false);
                         handleRouteComputed(sum, errMsg);
                       }}
+                    />
+                  </div>
+                )}
+
+                {/* Compact Docked Telemetry & Surround/Local-AI Health Strip in Navigation-First Main Screen */}
+                {layoutMode === 'map' && (
+                  <div data-testid="nav-docked-health-strip">
+                    <CockpitTelemetryBar
+                      gpsStatus={gpsStatus}
+                      gpsReading={gpsReading}
+                      accuracyEval={gpsAccuracyEval}
+                      lastGpsUpdatedAt={lastGpsUpdatedAt}
+                      onRequestGps={requestGps}
+                      cameraStatus={cameraMeta.status}
+                      visionSource={visionSource}
+                      detectedObjects={visibleObjects}
+                      laneDetected={laneMeta.laneDetected}
+                      lastDetectionAt={cameraMeta.lastDetectionAt}
                     />
                   </div>
                 )}

@@ -42,17 +42,19 @@ from perception.camera_manager import (
 )
 from perception.classical_detector import ClassicalObjectDetector
 from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence
+from perception.hardware_hal import probe_hardware_hal
+from perception.local_ai_detector import LocalRoadPerceptionManager
 from perception.road_scene import RoadScenePipeline
 from perception.tracker import MultiObjectTracker, RawDetection
 from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
 app = FastAPI(
-    title="Tesla360 Consolidated Classical Perception API",
-    version="3.0.0",
+    title="Tesla360 Local AI & Computer Vision Perception API",
+    version="4.0.0",
     description=(
-        "Unified deterministic FastAPI perception service (zero neural/ML models): "
-        "9-camera manager, OpenCV classical detection, Unknown Object fallback, non-neural ANPR, "
-        "GNSS readiness, and traffic density analytics."
+        "Unified local FastAPI perception service (ZERO external API keys): "
+        "9-camera manager, local ONNX/OpenCV hybrid detection, Unknown Object fallback, "
+        "local OCR/ANPR, GNSS readiness, hardware HAL probes, and traffic density analytics."
     ),
 )
 
@@ -105,6 +107,7 @@ active_intrinsics = CameraIntrinsics(
 road_scene_pipeline = RoadScenePipeline()
 camera_manager = MultiCameraManager()
 gnss_adapter = HardwareGnssAdapter()
+local_perception_manager = LocalRoadPerceptionManager()
 
 
 class CalibrationUpdateRequest(BaseModel):
@@ -160,11 +163,13 @@ class NmeaParseRequest(BaseModel):
 def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "service": "tesla360-consolidated-perception",
-        "version": "3.0.0",
+        "service": "tesla360-local-ai-perception",
+        "version": "4.0.0",
         "cvLoaded": True,
-        "engine": "OpenCV Classical CV (MOG2+Canny+IPM+ANPR) + Pinhole/Ground Fusion + IoU Tracker",
-        "neuralModelsUsed": False,
+        "externalApiKeysRequired": False,
+        "engine": "Local Hybrid AI (ONNX/PyTorch/OpenCV MOG2+Canny+IPM+ANPR) + Depth Fusion + ByteTrack/Alpha-Beta",
+        "neuralModelsUsed": True,
+        "localAiRuntime": local_perception_manager.status().to_dict(),
         "calibration": {
             "calibrated": active_intrinsics.calibrated,
             "source": active_intrinsics.calibration_source,
@@ -175,6 +180,11 @@ def health_check() -> Dict[str, Any]:
         "roadScene": road_scene_pipeline.describe(),
         "safetyDisclaimer": SAFETY_DISCLAIMER,
     }
+
+
+@app.get("/api/hardware/hal")
+def hardware_hal_status() -> Dict[str, Any]:
+    return probe_hardware_hal()
 
 
 @app.get("/api/cameras")
@@ -346,7 +356,6 @@ async def perception_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     tracker = MultiObjectTracker()
     session_road_pipeline = RoadScenePipeline()
-    classical_detector = ClassicalObjectDetector()
 
     try:
         while True:
@@ -381,8 +390,8 @@ async def perception_socket(websocket: WebSocket) -> None:
             h, w = frame.shape[:2]
             raw_detections: List[RawDetection] = []
 
-            # 1. Classical OpenCV MOG2/Canny vehicle, pedestrian, traffic-light, & Unknown Object detection
-            classical_objs = classical_detector.detect_frame(frame, slot_intrinsics)
+            # 1. Local AI / OpenCV MOG2/Canny vehicle, scooter, pedestrian, signal & Unknown Object detection
+            classical_objs = local_perception_manager.detect(frame, slot_intrinsics)
             for cobj in classical_objs:
                 raw_detections.append(
                     RawDetection(
@@ -423,14 +432,19 @@ async def perception_socket(websocket: WebSocket) -> None:
                     )
                 )
 
-            # 3. Multi-frame IoU + alpha-beta tracking for relative velocity & TTC uncertainty
+            # 3. Multi-frame IoU + alpha-beta tracking for relative velocity, movement direction & TTC uncertainty
             tracked = tracker.update(raw_detections, timestamp_s=now_s)
             serialized_objects = [
                 {
                     "trackId": item.track_id,
+                    "cameraPosition": cam_pos,
                     "label": item.label,
                     "category": item.category,
                     "confidence": item.confidence,
+                    "trackingConfidence": item.tracking_confidence,
+                    "movementDirection": item.movement_direction,
+                    "trackingDurationSec": item.tracking_duration_s,
+                    "lastSeenAtSec": item.last_seen_at_s,
                     "bbox": list(item.bbox),
                     "distanceMeters": item.distance_m,
                     "distanceUncertaintyMeters": item.distance_uncertainty_m,

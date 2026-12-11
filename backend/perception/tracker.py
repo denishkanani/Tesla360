@@ -43,6 +43,10 @@ class TrackedDetection:
     distance_method: str
     confirmed: bool = False
     occluded: bool = False
+    movement_direction: str = "stationary"
+    tracking_duration_s: float = 0.0
+    last_seen_at_s: float = 0.0
+    tracking_confidence: float = 0.45
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -56,6 +60,7 @@ class _TrackState:
     distance_uncertainty_m: float
     velocity_mps: float  # positive = closing toward ego camera
     velocity_uncertainty_mps: float
+    first_seen_s: float
     last_timestamp_s: float
     hits: int = 1
     missed: int = 0
@@ -179,6 +184,21 @@ class MultiObjectTracker:
             smoothed_v_sigma = max(0.35, min(12.0, meas_v_sigma / math.sqrt(max(1, tr.hits))))
             fused_dist_sigma = max(0.2, min(det.distance_uncertainty_m, 0.7 * det.distance_uncertainty_m + 0.3 * tr.distance_uncertainty_m))
 
+            prev_cx = tr.bbox[0] + tr.bbox[2] * 0.5
+            new_cx = det.bbox[0] + det.bbox[2] * 0.5
+            lat_rate = (new_cx - prev_cx) / dt
+            if abs(filtered_velocity) >= 0.75:
+                move_dir = "approaching" if filtered_velocity > 0 else "receding"
+            elif lat_rate <= -0.05:
+                move_dir = "crossing_left"
+            elif lat_rate >= 0.05:
+                move_dir = "crossing_right"
+            else:
+                move_dir = "stationary"
+
+            tracking_duration_s = round(max(0.0, timestamp_s - tr.first_seen_s), 2)
+            tracking_conf = round(min(0.99, 0.42 + 0.1 * min(5, tr.hits) + 0.12 * det.confidence), 2)
+
             tr.bbox = det.bbox
             tr.distance_m = filtered_distance
             tr.distance_uncertainty_m = fused_dist_sigma
@@ -218,6 +238,10 @@ class MultiObjectTracker:
                     distance_method=det.distance_method,
                     confirmed=tr.hits >= 2,
                     occluded=False,
+                    movement_direction=move_dir,
+                    tracking_duration_s=tracking_duration_s,
+                    last_seen_at_s=timestamp_s,
+                    tracking_confidence=tracking_conf,
                     extra=dict(det.extra),
                 )
             )
@@ -237,6 +261,7 @@ class MultiObjectTracker:
                 distance_uncertainty_m=det.distance_uncertainty_m,
                 velocity_mps=0.0,
                 velocity_uncertainty_mps=2.5,
+                first_seen_s=timestamp_s,
                 last_timestamp_s=timestamp_s,
                 hits=1,
                 missed=0,
@@ -260,6 +285,10 @@ class MultiObjectTracker:
                     distance_method=det.distance_method,
                     confirmed=False,
                     occluded=False,
+                    movement_direction="stationary",
+                    tracking_duration_s=0.0,
+                    last_seen_at_s=timestamp_s,
+                    tracking_confidence=round(0.38 + 0.15 * det.confidence, 2),
                     extra=dict(det.extra),
                 )
             )
@@ -297,3 +326,48 @@ class MultiObjectTracker:
 
         results.sort(key=lambda item: item.distance_m)
         return results
+
+
+_ADJACENT_OVERLAP_CAMERAS: Dict[str, Tuple[str, ...]] = {
+    "front_main": ("front_wide", "front_tele", "left_pillar", "right_pillar"),
+    "front_wide": ("front_main", "left_pillar", "right_pillar"),
+    "front_tele": ("front_main",),
+    "left_pillar": ("front_main", "front_wide", "left_repeater"),
+    "right_pillar": ("front_main", "front_wide", "right_repeater"),
+    "rear_main": ("left_repeater", "right_repeater"),
+    "left_repeater": ("left_pillar", "rear_main"),
+    "right_repeater": ("right_pillar", "rear_main"),
+}
+
+
+def associate_tracks_across_cameras(
+    tracks_by_camera: Dict[str, List[TrackedDetection]],
+    max_distance_delta_m: float = 3.5,
+) -> List[Dict[str, object]]:
+    """Link matching object tracks observed simultaneously across overlapping adjacent cameras."""
+    associations: List[Dict[str, object]] = []
+    cam_keys = sorted(tracks_by_camera.keys())
+    for i, cam_a in enumerate(cam_keys):
+        adj = _ADJACENT_OVERLAP_CAMERAS.get(cam_a, ())
+        for cam_b in cam_keys[i + 1 :]:
+            if cam_b not in adj:
+                continue
+            for ta in tracks_by_camera[cam_a]:
+                for tb in tracks_by_camera[cam_b]:
+                    if ta.label != tb.label:
+                        continue
+                    delta_d = abs(ta.distance_m - tb.distance_m)
+                    if delta_d <= max_distance_delta_m:
+                        associations.append(
+                            {
+                                "globalId": f"xtrk-{ta.track_id}-{tb.track_id}",
+                                "label": ta.label,
+                                "cameraA": cam_a,
+                                "trackIdA": ta.track_id,
+                                "cameraB": cam_b,
+                                "trackIdB": tb.track_id,
+                                "distanceDeltaM": round(delta_d, 2),
+                            }
+                        )
+    return associations
+

@@ -444,3 +444,164 @@ export function computeVehicleComparisonWinners(
     },
   ];
 }
+
+export interface RidgeEvModelResult {
+  weights: number[]; // [bias, speedDelta, tempStress, hvacOn, hillyOrHighway, monsoonOrFog]
+  lambda: number;
+  sampleCount: number;
+  rSquared: number;
+  rmseWhPerKm: number;
+  predictWhPerKm: (features: {
+    avgSpeedKmh: number;
+    ambientTempC: number;
+    hvacOn: boolean;
+    terrain: EvDriveLog['terrain'];
+    weather: EvDriveLog['weather'];
+  }) => number;
+}
+
+function solveLinearSystem(matrix: number[][], rhs: number[]): number[] | null {
+  const n = rhs.length;
+  const a = matrix.map((row, idx) => [...row, rhs[idx]]);
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(a[r][col]) > Math.abs(a[pivotRow][col])) {
+        pivotRow = r;
+      }
+    }
+    if (Math.abs(a[pivotRow][col]) < 1e-8) return null;
+    [a[col], a[pivotRow]] = [a[pivotRow], a[col]];
+    const div = a[col][col];
+    for (let c = col; c <= n; c++) a[col][c] /= div;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = a[r][col];
+      for (let c = col; c <= n; c++) {
+        a[r][c] -= factor * a[col][c];
+      }
+    }
+  }
+  return a.map((row) => row[n]);
+}
+
+function encodeEvFeatureVector(f: {
+  avgSpeedKmh: number;
+  ambientTempC: number;
+  hvacOn: boolean;
+  terrain: EvDriveLog['terrain'];
+  weather: EvDriveLog['weather'];
+}): number[] {
+  const speedStress = Math.max(-0.5, (f.avgSpeedKmh - 60) / 50);
+  const tempStress = Math.abs(f.ambientTempC - 24) / 25;
+  const terrainVal = f.terrain === 'hilly' ? 1.0 : f.terrain === 'highway' ? 0.5 : 0;
+  const weatherVal = f.weather === 'monsoon' ? 1.0 : f.weather === 'fog' ? 0.6 : 0;
+  return [1, speedStress, tempStress, f.hvacOn ? 1 : 0, terrainVal, weatherVal];
+}
+
+/**
+ * Fits an on-device L2-regularized multivariate Ridge Regression model over historical EV trip logs.
+ */
+export function fitOnlineRidgeEvModel(
+  logs: EvDriveLog[],
+  lambda = 0.25
+): RidgeEvModelResult | null {
+  const valid = logs.filter(
+    (l) => Number.isFinite(l.actualWhPerKm) && l.actualWhPerKm > 40 && l.distanceKm > 0
+  );
+  if (valid.length < 3) return null;
+
+  const d = 6;
+  const xtx: number[][] = Array.from({ length: d }, () => Array(d).fill(0));
+  const xty: number[] = Array(d).fill(0);
+
+  for (const log of valid) {
+    const x = encodeEvFeatureVector(log);
+    const y = log.actualWhPerKm;
+    for (let i = 0; i < d; i++) {
+      xty[i] += x[i] * y;
+      for (let j = 0; j < d; j++) {
+        xtx[i][j] += x[i] * x[j];
+      }
+    }
+  }
+  for (let i = 1; i < d; i++) {
+    xtx[i][i] += lambda;
+  }
+
+  const weights = solveLinearSystem(xtx, xty);
+  if (!weights) return null;
+
+  const predictWhPerKm = (features: Parameters<typeof encodeEvFeatureVector>[0]) => {
+    const vec = encodeEvFeatureVector(features);
+    const raw = vec.reduce((acc, v, idx) => acc + v * weights[idx], 0);
+    return Math.round(clamp(raw, 70, 420));
+  };
+
+  const meanY = valid.reduce((s, l) => s + l.actualWhPerKm, 0) / valid.length;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (const log of valid) {
+    const pred = predictWhPerKm(log);
+    ssRes += (log.actualWhPerKm - pred) ** 2;
+    ssTot += (log.actualWhPerKm - meanY) ** 2;
+  }
+  const rmse = Math.sqrt(ssRes / valid.length);
+  const r2 = ssTot > 1 ? Math.max(0, 1 - ssRes / ssTot) : 0;
+
+  return {
+    weights: weights.map((w) => Number(w.toFixed(3))),
+    lambda,
+    sampleCount: valid.length,
+    rSquared: Number(r2.toFixed(3)),
+    rmseWhPerKm: Number(rmse.toFixed(1)),
+    predictWhPerKm,
+  };
+}
+
+export interface HealthAnomalyResult {
+  metric: string;
+  observed: number;
+  baselineMean: number;
+  zScore: number;
+  anomalous: boolean;
+  severity: 'nominal' | 'warning' | 'critical';
+  message: string;
+}
+
+/**
+ * Statistical Z-score anomaly detector for EV powertrain & battery telemetry.
+ */
+export function detectVehicleHealthAnomalies(params: {
+  batteryTempC: number;
+  motorTempC: number;
+  avgTirePsi: number;
+  sohPct: number;
+}): HealthAnomalyResult[] {
+  const checks: Array<{ metric: string; observed: number; mean: number; std: number; unit: string }> = [
+    { metric: 'HV Battery Pack Temp', observed: params.batteryTempC, mean: 31, std: 5.5, unit: '°C' },
+    { metric: 'Drive Inverter / Motor Temp', observed: params.motorTempC, mean: 56, std: 10.0, unit: '°C' },
+    { metric: 'Average Tire Pressure', observed: params.avgTirePsi, mean: 41.5, std: 2.2, unit: 'PSI' },
+    { metric: 'Battery SOH', observed: params.sohPct, mean: 95, std: 3.5, unit: '%' },
+  ];
+
+  return checks.map((c) => {
+    const z = (c.observed - c.mean) / Math.max(0.1, c.std);
+    const absZ = Math.abs(z);
+    const severity: HealthAnomalyResult['severity'] =
+      absZ >= 3.0 ? 'critical' : absZ >= 2.0 ? 'warning' : 'nominal';
+    const anomalous = absZ >= 2.0;
+    return {
+      metric: c.metric,
+      observed: Number(c.observed.toFixed(1)),
+      baselineMean: c.mean,
+      zScore: Number(z.toFixed(2)),
+      anomalous,
+      severity,
+      message: anomalous
+        ? `${c.metric} statistical outlier (${c.observed}${c.unit}, z=${z.toFixed(2)})`
+        : `${c.metric} within 2σ fleet envelope`,
+    };
+  });
+}
+

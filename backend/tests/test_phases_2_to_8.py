@@ -23,8 +23,16 @@ from perception.camera_manager import (
     MultiCameraManager,
 )
 from perception.classical_detector import classify_contour_geometry, evaluate_hsv_signal_counts
+from perception.depth_estimator import compute_stereo_distance_from_disparity, estimate_object_depth
 from perception.gnss_adapter import HardwareGnssAdapter, parse_nmea_sentence, verify_nmea_checksum
-from perception.tracker import MultiObjectTracker, RawDetection
+from perception.hardware_hal import probe_hardware_hal
+from perception.local_ai_detector import (
+    LOCAL_AI_MODEL_REGISTRY,
+    LocalRoadPerceptionManager,
+    normalize_perception_class,
+    select_local_compute_device,
+)
+from perception.tracker import MultiObjectTracker, RawDetection, associate_tracks_across_cameras
 from perception.traffic_metrics import TrafficMetricInput, compute_camera_traffic_metrics
 
 
@@ -153,6 +161,8 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertAlmostEqual(fix.lat or 0.0, 21.1924, delta=0.001)
         self.assertAlmostEqual(fix.lng or 0.0, 72.7755, delta=0.001)
 
+        self.assertAlmostEqual(fix.altitude_m or 0.0, 14.2, delta=0.1)
+
         # Reject Null-Island (0,0) uninitialized receiver fixes even with fix_quality=1
         null_gga = _nmea_with_checksum(
             "$GPGGA,092725.00,0000.0000,N,00000.0000,E,1,04,1.2,0.0,M,0.0,M,,"
@@ -168,10 +178,16 @@ class TestPhase2To8Python(unittest.TestCase):
 
     def test_traffic_metrics_speed_and_provenance_fields(self) -> None:
         uncal = compute_camera_traffic_metrics(
-            [TrafficMetricInput("car", (0.3, 0.5, 0.2, 0.2), 14.0, 2.0, 4, "uncalibrated_approx")],
+            [
+                TrafficMetricInput("car", (0.3, 0.5, 0.2, 0.2), 14.0, 2.0, 4, "uncalibrated_approx"),
+                TrafficMetricInput("scooter", (0.5, 0.55, 0.08, 0.14), 11.0, 1.0, 3, "uncalibrated_approx"),
+            ],
             ego_speed_mps=10.0,
         )
         self.assertFalse(uncal["speedAvailable"])
+        self.assertEqual(uncal["vehicleCount"], 2)
+        self.assertEqual(uncal["countsByClass"]["scooter"], 1)
+        self.assertEqual(uncal["provenance"], "Camera-Estimated")
         self.assertIsNone(uncal["estimatedTrafficSpeedKmh"])
         self.assertEqual(uncal["source"], "classical_camera_cv")
         self.assertEqual(uncal["freshness"], "live")
@@ -186,8 +202,56 @@ class TestPhase2To8Python(unittest.TestCase):
         self.assertEqual(cal["dataStatus"], "live_camera")
         self.assertGreater(cal["confidence"], 0.7)
 
-    def test_zero_ai_or_ml_imports_across_all_backend_python_modules(self) -> None:
-        forbidden = ("ultralytics", "yolo", "torch", "tensorflow", "gemini", "google.generativeai", "easyocr", "paddleocr")
+    def test_local_ai_detector_depth_hal_and_cross_camera_tracking(self) -> None:
+        self.assertEqual(normalize_perception_class("person", 0.85), ("pedestrian", "vulnerable_user"))
+        self.assertEqual(normalize_perception_class("scooter", 0.80), ("scooter", "vehicle"))
+        self.assertEqual(normalize_perception_class("car", 0.20), ("unknown_object", "unknown"))
+        self.assertIn(select_local_compute_device("cpu"), ("cpu",))
+        self.assertGreaterEqual(len(LOCAL_AI_MODEL_REGISTRY), 2)
+
+        mgr = LocalRoadPerceptionManager(preferred_device="cpu")
+        st = mgr.status().to_dict()
+        self.assertEqual(st["externalApiKeysRequired"], False)
+
+        # Stereo disparity math + unavailable fallback
+        stereo_ok = compute_stereo_distance_from_disparity(focal_px=900.0, baseline_m=0.12, disparity_px=9.0)
+        self.assertTrue(stereo_ok.available)
+        self.assertAlmostEqual(stereo_ok.distance_m or 0.0, 12.0, delta=0.1)
+        self.assertEqual(stereo_ok.depth_source, "stereo_disparity")
+
+        mono_cal = estimate_object_depth(
+            "scooter",
+            (0.4, 0.5, 0.08, 0.16),
+            CameraIntrinsics(calibrated=True),
+            frame_width=1280,
+            frame_height=720,
+        )
+        self.assertTrue(mono_cal.available)
+        self.assertEqual(mono_cal.depth_source, "monocular_calibrated")
+
+        hal = probe_hardware_hal()
+        self.assertTrue(hal["zeroExternalApiKeys"])
+        self.assertFalse(hal["autoActuationAllowed"])
+
+        # Cross-camera overlapping track association
+        tr_front = MultiObjectTracker()
+        t_res = tr_front.update(
+            [RawDetection("car", "vehicle", 0.9, (0.4, 0.5, 0.15, 0.12), 18.0, 0.8, "calibrated", "pinhole_ground")],
+            10.0,
+        )
+        t_res2 = tr_front.update(
+            [RawDetection("car", "vehicle", 0.91, (0.4, 0.5, 0.15, 0.12), 15.0, 0.8, "calibrated", "pinhole_ground")],
+            10.5,
+        )
+        self.assertEqual(t_res2[0].movement_direction, "approaching")
+        self.assertGreater(t_res2[0].tracking_confidence, t_res[0].tracking_confidence)
+
+        xlinks = associate_tracks_across_cameras({"front_main": t_res2, "front_wide": t_res2})
+        self.assertEqual(len(xlinks), 1)
+        self.assertEqual(xlinks[0]["cameraA"], "front_main")
+
+    def test_zero_paid_external_cloud_api_imports_in_backend_python(self) -> None:
+        forbidden_cloud = ("google.generativeai", "gemini", "openai", "anthropic", "googlemaps", "boto3")
         for py_file in BACKEND_DIR.rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             imported = []
@@ -197,8 +261,8 @@ class TestPhase2To8Python(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported.append(node.module.lower())
             for mod in imported:
-                for bad in forbidden:
-                    self.assertNotIn(bad, mod, f"Forbidden AI/ML import '{mod}' in {py_file}")
+                for bad in forbidden_cloud:
+                    self.assertNotIn(bad, mod, f"Forbidden paid/cloud SDK import '{mod}' in {py_file}")
 
 
 if __name__ == "__main__":

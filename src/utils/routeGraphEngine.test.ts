@@ -122,3 +122,53 @@ test('Phase 7: DirectedRoadGraph validates geometry/edges, invalidates cache on 
   assert.equal(disconnected.found, false);
   assert.match(disconnected.failureReason ?? '', /No traversable directed corridor/);
 });
+
+test('Phase 7: buildDirectedGraphFromOsrm supports dynamic OSRM routes, closures, and alternate edges', async () => {
+  const { buildDirectedGraphFromOsrm } = await import('./routeGraphEngine');
+  const { graph, startNodeId, goalNodeId } = buildDirectedGraphFromOsrm({
+    route: {
+      path: [
+        { lat: 37.7749, lng: -122.4194 },
+        { lat: 37.7849, lng: -122.4094 },
+      ],
+      steps: [
+        {
+          id: 's1',
+          roadName: 'Market St',
+          distanceMeters: 900,
+          staticDurationMillis: 90_000,
+          startLocation: { lat: 37.7749, lng: -122.4194 },
+          endLocation: { lat: 37.78, lng: -122.414 },
+          maneuver: 'STRAIGHT',
+        },
+        {
+          id: 's2',
+          roadName: 'Van Ness Ave',
+          distanceMeters: 800,
+          staticDurationMillis: 80_000,
+          startLocation: { lat: 37.78, lng: -122.414 },
+          endLocation: { lat: 37.7849, lng: -122.4094 },
+          maneuver: 'TURN_LEFT',
+        },
+      ],
+      alternates: [
+        {
+          index: 1,
+          description: 'Mission St Bypass',
+          distanceMeters: 1850,
+          durationMillis: 150_000,
+          path: [
+            { lat: 37.7749, lng: -122.4194 },
+            { lat: 37.778, lng: -122.411 },
+            { lat: 37.7849, lng: -122.4094 },
+          ],
+        },
+      ],
+    },
+    closedRoadNames: ['Market St'],
+  });
+
+  const best = graph.computeShortestPath({ startNodeId, goalNodeId, algorithm: 'astar' });
+  assert.equal(best.found, true);
+  assert.equal(best.roadNames[0], 'Mission St Bypass');
+});

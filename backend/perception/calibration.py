@@ -20,15 +20,20 @@ SAFETY_DISCLAIMER = (
 # Reference physical object heights (meters) with realistic class variance (1-sigma in meters)
 CLASS_HEIGHT_PRIORS_M: Dict[str, Tuple[float, float]] = {
     "person": (1.68, 0.14),
+    "pedestrian": (1.68, 0.14),
     "bicycle": (1.10, 0.12),
     "motorcycle": (1.22, 0.14),
+    "scooter": (1.18, 0.13),
     "car": (1.50, 0.16),
     "bus": (3.15, 0.25),
     "truck": (2.95, 0.35),
     "auto": (1.75, 0.14),
     "traffic light": (0.85, 0.15),
+    "traffic_light": (0.85, 0.15),
     "stop sign": (0.75, 0.10),
+    "stop_sign": (0.75, 0.10),
     "pothole": (0.12, 0.05),
+    "unknown_object": (1.50, 0.35),
 }
 
 

@@ -110,6 +110,7 @@ export type GpsAccuracyTier = 'high' | 'moderate' | 'poor' | 'none';
 export type VisionEngineSource =
   | 'standby'
   | 'browser_cv'
+  | 'local_ai_hybrid'
   | 'fastapi_cv';
 
 export type GpsSourceMode = 'waiting' | 'live_device' | 'manual_origin';
@@ -149,6 +150,7 @@ export interface IncidentSnapshot {
 export type DetectedObjectClass =
   | 'car'
   | 'motorcycle'
+  | 'scooter'
   | 'bicycle'
   | 'bus'
   | 'truck'
@@ -163,6 +165,16 @@ export type DetectedObjectClass =
   | 'speed_breaker'
   | 'waterlogging'
   | 'debris';
+
+export type ResolutionPreset = '640x480' | '1280x720' | '1920x1080';
+export type TargetFpsOption = 15 | 24 | 30;
+export type LocalAiBackendType = 'auto' | 'webgpu' | 'webgl' | 'wasm' | 'cpu';
+export type MovementDirectionLabel =
+  | 'approaching'
+  | 'receding'
+  | 'crossing_left'
+  | 'crossing_right'
+  | 'stationary';
 
 export interface CameraVisibilityEstimate {
   condition: 'clear' | 'haze_fog' | 'heavy_rain_fog' | 'low_light';
@@ -272,6 +284,20 @@ export interface DetectedPerceptionObject {
   confirmationState?: 'tentative' | 'confirmed';
   /** True when the track is temporarily coasting through a brief 1-2 frame occlusion */
   occluded?: boolean;
+  /** Elapsed time this track has been followed in milliseconds */
+  trackingDurationMs?: number;
+  /** Timestamp (ms) when this track was last observed */
+  lastSeenAtMs?: number;
+  /** Direction of object motion relative to ego camera frame */
+  movementDirection?: MovementDirectionLabel;
+  /** Estimated target speed in km/h (calibrated when available) */
+  estimatedSpeedKmh?: number | null;
+  /** Multi-frame tracking continuity confidence (0..1) */
+  trackingConfidence?: number;
+  /** Explicit depth estimation provenance */
+  depthSource?: 'stereo_disparity' | 'pinhole_ground_plane_fusion' | 'pinhole_height_prior' | 'unavailable';
+  /** Coarse RGB signature [0..1, 0..1, 0..1] for re-identification */
+  colorSignature?: [number, number, number];
 }
 
 export interface SafetyAlert {
@@ -335,6 +361,8 @@ export interface TripWaypoint extends RealPlace {
 export interface GpsReading {
   lat: number;
   lng: number;
+  altitudeMeters?: number | null;
+  altitudeAccuracyMeters?: number | null;
   speedKmh: number;
   headingDeg: number | null;
   accuracyMeters: number | null;
@@ -409,9 +437,17 @@ export interface LiveNavigationProgress {
   distanceToNextTurnMeters: number | null;
   compassDirection: string | null;
   routeProgressRatio: number;
+  offRouteMeters?: number | null;
 }
 
 export type TrafficDensityLevel = 'low' | 'medium' | 'heavy';
+
+export type TrafficProvenanceLabel =
+  | 'Camera-Estimated'
+  | 'Historical'
+  | 'Predicted'
+  | 'Provider Live'
+  | 'Traffic-Unverified';
 
 export interface TrafficDensityStatus {
   level: TrafficDensityLevel;
@@ -421,6 +457,7 @@ export interface TrafficDensityStatus {
   nearbyPedestriansCount: number;
   crowdScore: number;
   crowdedAreaAlert: boolean;
+  provenance?: TrafficProvenanceLabel;
 }
 
 export interface SmartEtaSummary {
@@ -445,6 +482,7 @@ export interface SmartRouteRecommendation {
   detail: string;
   hasAlternateSavings: boolean;
   alternateSavingsMin: number;
+  provenance?: TrafficProvenanceLabel;
 }
 
 export interface SpeedAdvisory {

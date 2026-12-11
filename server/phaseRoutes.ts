@@ -12,21 +12,140 @@ import type { Express } from 'express';
 import type { AuthedRequest } from './auth.ts';
 import {
   createPlateHmacToken,
+  getAnprRetentionHours,
   getAnprSecurityStatus,
   verifyPlateHmacToken,
 } from './anprSecurity.ts';
 import type { AnprAuditLogRecord } from './db.ts';
+import type { EvDriveLog } from '../src/types/platform.ts';
 import {
   getTrafficProviderHealth,
   queryExternalTrafficProvider,
 } from './trafficProviders.ts';
 import { validateIndianPlateFormat } from '../src/utils/anprEngine.ts';
 import {
+  detectVehicleHealthAnomalies,
+  fitOnlineRidgeEvModel,
+} from '../src/utils/automotiveEngine.ts';
+import { LOCAL_MODEL_REGISTRY } from '../src/utils/localAiEngine.ts';
+import {
   buildAdajanToPalRtoGraph,
   DirectedRoadGraph,
   type RoadGraphEdge,
   type RoadGraphNode,
 } from '../src/utils/routeGraphEngine.ts';
+
+function probeHostHardwareHal() {
+  const videoNodes: string[] = [];
+  try {
+    if (fs.existsSync('/dev')) {
+      for (const name of fs.readdirSync('/dev')) {
+        if (/^video\d+$/.test(name)) {
+          videoNodes.push(`/dev/${name}`);
+        }
+      }
+    }
+  } catch {
+    // Host /dev unavailable or restricted
+  }
+
+  const canInterfaces: string[] = [];
+  try {
+    if (fs.existsSync('/sys/class/net')) {
+      for (const iface of fs.readdirSync('/sys/class/net')) {
+        if (/^(can|vcan|slcan)\d+$/.test(iface)) {
+          canInterfaces.push(iface);
+        }
+      }
+    }
+  } catch {
+    // Host /sys/class/net unavailable
+  }
+
+  const gnssSerial = (process.env.TESLA360_GNSS_SERIAL_DEVICE ?? '/dev/ttyACM0').trim();
+  const gnssSerialExists = Boolean(gnssSerial) && (() => {
+    try {
+      return fs.existsSync(gnssSerial);
+    } catch {
+      return false;
+    }
+  })();
+  const gnssTcpHost = (process.env.TESLA360_GNSS_TCP_HOST ?? '').trim();
+
+  const obdSerial = (process.env.TESLA360_OBD_DEVICE ?? '/dev/rfcomm0').trim();
+  const obdSerialExists = Boolean(obdSerial) && (() => {
+    try {
+      return fs.existsSync(obdSerial);
+    } catch {
+      return false;
+    }
+  })();
+
+  return {
+    zeroExternalApiKeys: true,
+    readOnlyEnforcement: true,
+    autoActuationAllowed: false,
+    checkedAt: new Date().toISOString(),
+    subsystems: [
+      {
+        id: 'hal-v4l2-gmsl',
+        subsystem: 'camera',
+        label: 'V4L2 / USB UVC / GMSL2 Frame Capture',
+        status: videoNodes.length > 0 ? 'detected' : 'disconnected',
+        devices: videoNodes,
+        reason:
+          videoNodes.length > 0
+            ? `${videoNodes.length} host V4L2 video node(s) detected.`
+            : 'No host /dev/video* devices detected; use browser MediaDevices for physical cameras.',
+      },
+      {
+        id: 'hal-gnss-nmea',
+        subsystem: 'gnss',
+        label: 'USB/UART & TCP NMEA-0183 GNSS Receiver',
+        status: gnssSerialExists
+          ? 'detected'
+          : gnssTcpHost
+          ? 'configured_standby'
+          : 'disconnected',
+        devices: gnssSerialExists ? [gnssSerial] : gnssTcpHost ? [gnssTcpHost] : [],
+        reason: gnssSerialExists
+          ? `Serial GNSS node ${gnssSerial} present.`
+          : gnssTcpHost
+          ? `TCP GNSS target ${gnssTcpHost} configured.`
+          : 'No physical USB/UART GNSS receiver detected.',
+      },
+      {
+        id: 'hal-socketcan',
+        subsystem: 'can_bus',
+        label: 'Linux SocketCAN / CAN-FD (ISO 11898)',
+        status: canInterfaces.length > 0 ? 'detected' : 'disconnected',
+        devices: canInterfaces,
+        reason:
+          canInterfaces.length > 0
+            ? `SocketCAN interface(s) present: ${canInterfaces.join(', ')} (read-only).`
+            : 'No physical SocketCAN (can0/vcan0) network interface present on host.',
+      },
+      {
+        id: 'hal-someip-doip',
+        subsystem: 'automotive_ethernet',
+        label: 'Automotive Ethernet (SOME/IP 30490 & DoIP 13400)',
+        status: 'disconnected',
+        devices: [],
+        reason: 'No zonal gateway SOME/IP or ISO 13400 DoIP link configured.',
+      },
+      {
+        id: 'hal-obd2-elm327',
+        subsystem: 'obd2_uds',
+        label: 'OBD-II / UDS Read-Only Diagnostic Port',
+        status: obdSerialExists ? 'detected' : 'disconnected',
+        devices: obdSerialExists ? [obdSerial] : [],
+        reason: obdSerialExists
+          ? `OBD serial node ${obdSerial} present (read-only Mode 01/DTC).`
+          : 'No physical ELM327 / J2534 adapter attached.',
+      },
+    ],
+  };
+}
 
 export interface PhaseRoutesDeps {
   bootedAtMs: number;
@@ -43,6 +162,11 @@ export interface PhaseRoutesDeps {
     cameraSlot?: string;
   }) => AnprAuditLogRecord;
   listAnprAudits?: (limit?: number) => AnprAuditLogRecord[];
+  purgeAnprAudits?: (opts?: {
+    all?: boolean;
+    retentionHours?: number;
+  }) => { deletedCount: number; retentionHours: number };
+  getDriveLogsForMl?: (vehicleId?: string) => EvDriveLog[];
 }
 
 export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
@@ -369,6 +493,118 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
     res.json({
       logs,
       rawPlatePersisted: false,
+      retentionHours: getAnprRetentionHours(),
+    });
+  });
+
+  app.delete('/api/anpr/purge', (req: AuthedRequest, res) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required to purge ANPR audit logs.' });
+      return;
+    }
+    if (req.user.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required to purge ANPR audit logs.' });
+      return;
+    }
+    const purgeAll = String(req.query.all ?? '').toLowerCase() === 'true';
+    const rawHours = Number(req.query.retentionHours);
+    const retentionHours = Number.isFinite(rawHours) ? rawHours : undefined;
+    const result = deps.purgeAnprAudits
+      ? deps.purgeAnprAudits({ all: purgeAll, retentionHours })
+      : { deletedCount: 0, retentionHours: getAnprRetentionHours() };
+    res.json({
+      ok: true,
+      mode: purgeAll ? 'all' : 'expired',
+      ...result,
+    });
+  });
+
+  // Read-only Hardware Abstraction Layer (HAL) probe (never fabricates connected devices)
+  app.get('/api/hardware/hal', (_req, res) => {
+    res.json(probeHostHardwareHal());
+  });
+
+  // Local On-Device Machine Learning: Online Ridge Regression EV Range & Health Anomaly API
+  app.post('/api/ml/predict-range', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (deps.isRateLimited(`ml-predict:${ip}`, 45, 60_000)) {
+      res.status(429).json({ error: 'Local ML prediction rate limit reached.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const vehicleId = typeof body.vehicleId === 'string' && body.vehicleId.trim() ? body.vehicleId.trim() : undefined;
+    const avgSpeedKmh = Number(body.avgSpeedKmh ?? 54);
+    const ambientTempC = Number(body.ambientTempC ?? 30);
+    const hvacOn = Boolean(body.hvacOn ?? true);
+    const terrain = (['flat', 'city_traffic', 'hilly', 'highway'].includes(String(body.terrain))
+      ? String(body.terrain)
+      : 'city_traffic') as EvDriveLog['terrain'];
+    const weather = (['clear', 'monsoon', 'fog', 'night'].includes(String(body.weather))
+      ? String(body.weather)
+      : 'clear') as EvDriveLog['weather'];
+    const batteryKwh = Number(body.batteryKwh ?? 75);
+    const batteryPct = Number(body.batteryPct ?? 78);
+
+    if (
+      !Number.isFinite(avgSpeedKmh) ||
+      avgSpeedKmh < 5 ||
+      avgSpeedKmh > 220 ||
+      !Number.isFinite(ambientTempC) ||
+      ambientTempC < -30 ||
+      ambientTempC > 60 ||
+      !Number.isFinite(batteryKwh) ||
+      batteryKwh < 10 ||
+      batteryKwh > 260 ||
+      !Number.isFinite(batteryPct) ||
+      batteryPct < 1 ||
+      batteryPct > 100
+    ) {
+      res.status(400).json({ error: 'Invalid numeric telemetry parameters for ML range prediction.' });
+      return;
+    }
+
+    const dbLogs = deps.getDriveLogsForMl ? deps.getDriveLogsForMl(vehicleId) : [];
+    const customLogs = Array.isArray(body.logs) ? (body.logs as EvDriveLog[]) : [];
+    const combinedLogs = customLogs.length >= 3 ? customLogs : dbLogs;
+
+    const ridge = fitOnlineRidgeEvModel(combinedLogs);
+    const speedFactor = avgSpeedKmh > 70 ? 1 + ((avgSpeedKmh - 70) / 100) * 0.45 : avgSpeedKmh < 40 ? 0.94 : 1.0;
+    const tempFactor = ambientTempC < 10 ? 1.12 : ambientTempC > 34 ? 1.08 : 1.0;
+    const physicsWhPerKm = Math.round(
+      148 *
+        speedFactor *
+        tempFactor *
+        (hvacOn ? 1.06 : 1.0) *
+        (terrain === 'hilly' ? 1.15 : terrain === 'highway' ? 1.05 : terrain === 'city_traffic' ? 0.94 : 1.0) *
+        (weather === 'monsoon' ? 1.08 : weather === 'fog' ? 1.04 : 1.0)
+    );
+
+    const predictedWhPerKm = ridge
+      ? ridge.predictWhPerKm({ avgSpeedKmh, ambientTempC, hvacOn, terrain, weather })
+      : physicsWhPerKm;
+    const usableKwh = batteryKwh * 0.94 * (batteryPct / 100);
+    const predictedRangeKm = Math.max(4, Math.round((usableKwh * 1000) / Math.max(70, predictedWhPerKm)));
+
+    const anomalies = detectVehicleHealthAnomalies({
+      batteryTempC: Number.isFinite(Number(body.batteryTempC)) ? Number(body.batteryTempC) : 31,
+      motorTempC: Number.isFinite(Number(body.motorTempC)) ? Number(body.motorTempC) : 55,
+      avgTirePsi: Number.isFinite(Number(body.avgTirePsi)) ? Number(body.avgTirePsi) : 41.5,
+      sohPct: Number.isFinite(Number(body.sohPct)) ? Number(body.sohPct) : 96,
+    });
+
+    res.json({
+      zeroExternalApiKeys: true,
+      modelMode: ridge ? 'online_ridge_regression' : 'physics_prior_insufficient_logs',
+      sampleCount: combinedLogs.length,
+      predictedWhPerKm,
+      predictedRangeKm,
+      usableKwh: Number(usableKwh.toFixed(1)),
+      rSquared: ridge?.rSquared ?? null,
+      rmseWhPerKm: ridge?.rmseWhPerKm ?? null,
+      weights: ridge?.weights ?? null,
+      anomalies,
+      generatedAt: new Date().toISOString(),
     });
   });
 
@@ -379,15 +615,35 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
     const hereConfigured = Boolean((process.env.HERE_API_KEY ?? '').trim());
     const tomtomConfigured = Boolean((process.env.TOMTOM_API_KEY ?? '').trim());
     const anprSecurity = getAnprSecurityStatus();
+    const halSnapshot = probeHostHardwareHal();
 
     res.json({
       service: 'Tesla360 Platform & Perception Gateway',
       status: 'operational',
       uptimeSeconds: Math.round((Date.now() - deps.bootedAtMs) / 1000),
       nodeVersion: process.version,
-      neuralAiModelsUsed: false,
+      externalApiKeysRequired: false,
+      neuralAiModelsUsed: true,
+      localAiRuntime: {
+        mode: 'hybrid_tfjs_onnx_classical',
+        externalApiKeysRequired: false,
+        wasmAssetsLocal: true,
+        pythonBridgeConnected: perception.available,
+        models: LOCAL_MODEL_REGISTRY.map((m) => ({
+          id: m.id,
+          name: m.name,
+          version: m.version,
+          framework: m.framework,
+          license: m.license,
+        })),
+      },
       database: dbMetrics,
       perceptionBackend: perception,
+      hardwareHal: {
+        cameraDevicesDetected: halSnapshot.subsystems[0].devices.length,
+        socketCanInterfacesDetected: halSnapshot.subsystems[2].devices.length,
+        readOnlyEnforcement: true,
+      },
       trafficProviders: {
         hereConfigured,
         tomtomConfigured,
@@ -401,6 +657,7 @@ export function registerPhaseRoutes(app: Express, deps: PhaseRoutesDeps): void {
       },
       anprSecurity,
       security: {
+        zeroExternalApiKeys: true,
         serverSideKeysOnly: true,
         privacyPlateMaskingDefault: true,
         noRawPlateStorage: true,

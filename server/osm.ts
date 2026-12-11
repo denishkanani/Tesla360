@@ -181,14 +181,16 @@ async function fetchOverpassWithFallback(query: string): Promise<{ elements?: Ov
 export async function searchPlacesNominatim(params: {
   query: string;
   biasCenter?: LatLngLiteral | null;
+  countrycodes?: string | null;
 }): Promise<RealPlace[]> {
   const q = params.query.trim();
   if (q.length < 3) return [];
 
+  const cc = params.countrycodes?.trim().toLowerCase() ?? '';
   const biasKey = params.biasCenter
     ? `${params.biasCenter.lat.toFixed(2)},${params.biasCenter.lng.toFixed(2)}`
     : 'all';
-  const cacheKey = `${q.toLowerCase()}|${biasKey}`;
+  const cacheKey = `${q.toLowerCase()}|${biasKey}|${cc || 'global'}`;
   const cached = getCached(searchCache, cacheKey);
   if (cached) return cached;
 
@@ -196,7 +198,9 @@ export async function searchPlacesNominatim(params: {
   url.searchParams.set('format', 'jsonv2');
   url.searchParams.set('addressdetails', '1');
   url.searchParams.set('limit', '6');
-  url.searchParams.set('countrycodes', 'in');
+  if (cc) {
+    url.searchParams.set('countrycodes', cc);
+  }
   url.searchParams.set('q', q);
 
   if (params.biasCenter) {

@@ -9,21 +9,62 @@ import {
   useMapEvents,
 } from 'react-leaflet';
 import L from 'leaflet';
-import { Compass, LocateFixed, Maximize2, Navigation, Route, Zap } from 'lucide-react';
+import {
+  AlertTriangle,
+  Compass,
+  CornerUpRight,
+  LocateFixed,
+  Maximize2,
+  Navigation,
+  Route,
+  Zap,
+} from 'lucide-react';
 import type { EvChargingStation } from '../types/platform';
 import type {
   DrivingState,
   GpsReading,
   LatLngLiteral,
+  LiveNavigationProgress,
   NearbyMapBuilding,
   RealPlace,
   RouteSummary,
+  SmartRouteRecommendation,
   TrackedMapBuilding,
+  TrafficDensityStatus,
   TripWaypoint,
 } from '../types/trip';
-import { haversineMeters } from '../utils/tripEngine';
+import { formatDistanceKm, haversineMeters } from '../utils/tripEngine';
+import { formatManeuverLabel } from '../utils/navigationEngine';
 
 const INDIA_DEFAULT_CENTER: LatLngLiteral = { lat: 20.5937, lng: 78.9629 };
+const OFFLINE_ROUTE_CACHE_KEY = 'tesla360_offline_routes_v1';
+
+function loadOfflineRoute(key: string): RouteSummary | null {
+  try {
+    const raw = localStorage.getItem(OFFLINE_ROUTE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, { route: RouteSummary; savedAt: number }>;
+    return parsed[key]?.route ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function saveOfflineRoute(key: string, route: RouteSummary): void {
+  try {
+    const raw = localStorage.getItem(OFFLINE_ROUTE_CACHE_KEY);
+    const parsed = raw
+      ? (JSON.parse(raw) as Record<string, { route: RouteSummary; savedAt: number }>)
+      : {};
+    parsed[key] = { route, savedAt: Date.now() };
+    const entries = Object.entries(parsed)
+      .sort((a, b) => b[1].savedAt - a[1].savedAt)
+      .slice(0, 12);
+    localStorage.setItem(OFFLINE_ROUTE_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage quota failure
+  }
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -220,6 +261,12 @@ interface RealIndiaMapProps {
   onMapClickSelectLocation?: (pos: LatLngLiteral) => void;
   onRouteToCharger?: (charger: EvChargingStation) => void;
   approvedAlternateIndex?: number | null;
+  navigationProgress?: LiveNavigationProgress;
+  trafficDensity?: TrafficDensityStatus;
+  smartRecommendation?: SmartRouteRecommendation;
+  routeProposalDismissed?: boolean;
+  onApproveAlternateRoute?: (altIndex: number) => void;
+  onDismissAlternateProposal?: () => void;
   onRouteComputed: (summary: RouteSummary | null, errorMsg: string | null) => void;
 }
 
@@ -241,12 +288,19 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
   onMapClickSelectLocation,
   onRouteToCharger,
   approvedAlternateIndex = null,
+  navigationProgress,
+  trafficDensity,
+  smartRecommendation,
+  routeProposalDismissed = false,
+  onApproveAlternateRoute,
+  onDismissAlternateProposal,
   onRouteComputed,
 }) => {
   const [recenterNonce, setRecenterNonce] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
   const [activeRoute, setActiveRoute] = useState<RouteSummary | null>(null);
   const [routeTargetKey, setRouteTargetKey] = useState('');
+  const [usingOfflineCache, setUsingOfflineCache] = useState(false);
 
   const lastFetchedKeyRef = useRef<string | null>(null);
   const lastTargetKeyRef = useRef<string | null>(null);
@@ -341,13 +395,28 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
         lastTargetKeyRef.current = targetKey;
         lastRouteOriginRef.current = activeOrigin;
         lastRoutePathRef.current = route.path;
+        saveOfflineRoute(requestKey, route);
+        setUsingOfflineCache(false);
         setActiveRoute(route);
         setRouteTargetKey(targetKey);
         onRouteComputedRef.current(route, null);
       })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;
+        const offlineFallback = loadOfflineRoute(requestKey);
+        if (offlineFallback) {
+          lastFetchedKeyRef.current = requestKey;
+          lastTargetKeyRef.current = targetKey;
+          lastRouteOriginRef.current = activeOrigin;
+          lastRoutePathRef.current = offlineFallback.path;
+          setUsingOfflineCache(true);
+          setActiveRoute(offlineFallback);
+          setRouteTargetKey(targetKey);
+          onRouteComputedRef.current(offlineFallback, null);
+          return;
+        }
         lastFetchedKeyRef.current = requestKey;
+        setUsingOfflineCache(false);
         setActiveRoute(null);
         onRouteComputedRef.current(
           null,
@@ -631,6 +700,114 @@ export const RealIndiaMap: React.FC<RealIndiaMapProps> = ({
           </button>
         )}
       </div>
+
+      {/* Top-Left Turn-by-Turn Maneuver HUD & Traffic Provenance Banner */}
+      {(navigationProgress?.nextStep || activeRoute) && (
+        <div
+          className="absolute top-3 left-3 z-[400] max-w-sm space-y-2 pointer-events-none"
+          data-testid="turn-by-turn-hud"
+        >
+          <div className="pointer-events-auto bg-[#0D121B]/95 backdrop-blur-md border border-white/[0.12] rounded-xl px-3.5 py-2.5 shadow-2xl">
+            <div className="flex items-start gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-400/40 flex items-center justify-center shrink-0 mt-0.5">
+                <CornerUpRight className="w-4 h-4 text-sky-300" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-tabular text-xs font-semibold text-sky-300">
+                    {navigationProgress?.distanceToNextTurnMeters != null
+                      ? formatDistanceKm(navigationProgress.distanceToNextTurnMeters)
+                      : activeRoute
+                      ? formatDistanceKm(activeRoute.distanceMeters)
+                      : '--'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {usingOfflineCache && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9.5px] font-medium">
+                        Offline Cache
+                      </span>
+                    )}
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium ${
+                        trafficDensity?.provenance === 'Provider Live'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : trafficDensity?.provenance === 'Camera-Estimated'
+                          ? 'bg-sky-500/20 text-sky-300'
+                          : 'bg-zinc-800 text-zinc-300'
+                      }`}
+                      data-testid="map-traffic-provenance"
+                    >
+                      {trafficDensity?.provenance ?? 'Traffic-Unverified'}
+                    </span>
+                  </div>
+                </div>
+                <div className="text-xs font-semibold text-white truncate mt-0.5">
+                  {navigationProgress?.nextStep?.instruction ??
+                    activeRoute?.description ??
+                    'Active OpenStreetMap Route'}
+                </div>
+                {navigationProgress?.nextStep && (
+                  <div className="text-[10.5px] text-zinc-400 truncate">
+                    {formatManeuverLabel(navigationProgress.nextStep.maneuver)}
+                    {navigationProgress.nextStep.roadName
+                      ? ` · ${navigationProgress.nextStep.roadName}`
+                      : ''}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {navigationProgress &&
+              typeof navigationProgress.offRouteMeters === 'number' &&
+              navigationProgress.offRouteMeters > 75 && (
+              <div className="mt-2 pt-1.5 border-t border-white/[0.08] flex items-center gap-1.5 text-[11px] text-amber-300">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Off-route ({Math.round(navigationProgress.offRouteMeters)}m) — Recalculating</span>
+              </div>
+            )}
+          </div>
+
+          {smartRecommendation?.hasAlternateSavings &&
+            !routeProposalDismissed &&
+            approvedAlternateIndex === null &&
+            activeRoute?.alternates &&
+            activeRoute.alternates.length > 0 && (
+              <div
+                className="pointer-events-auto bg-amber-950/95 border border-amber-500/45 rounded-xl px-3 py-2 shadow-xl flex items-center justify-between gap-2"
+                data-testid="map-alternate-approval-banner"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-amber-200">
+                    Alternate saves ~{smartRecommendation.alternateSavingsMin} min
+                  </div>
+                  <div className="text-[10px] text-amber-100/80 truncate">
+                    Requires driver approval
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onApproveAlternateRoute && (
+                    <button
+                      type="button"
+                      onClick={() => onApproveAlternateRoute(activeRoute.alternates![0].index)}
+                      className="px-2 py-1 text-[10.5px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-black rounded cursor-pointer"
+                    >
+                      Approve
+                    </button>
+                  )}
+                  {onDismissAlternateProposal && (
+                    <button
+                      type="button"
+                      onClick={onDismissAlternateProposal}
+                      className="px-2 py-1 text-[10.5px] bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 rounded cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+        </div>
+      )}
 
       {/* Bottom-Left Map Guidance Overlay when GPS & Manual Pin are waiting */}
       {!activeOrigin && (

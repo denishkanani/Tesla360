@@ -116,17 +116,25 @@ export function verifyPlateHmacToken(
   return { valid: false, rotatedMatch: false };
 }
 
+export function getAnprRetentionHours(): number {
+  const raw = Number(process.env.TESLA360_ANPR_RETENTION_HOURS ?? '24');
+  if (!Number.isFinite(raw)) return 24;
+  return Math.max(1, Math.min(720, Math.round(raw)));
+}
+
 export function getAnprSecurityStatus(): {
   algorithm: 'hmac-sha256';
   envSecretConfigured: boolean;
   rotationKeyConfigured: boolean;
   rawPlatePersistenceAllowed: false;
+  retentionHours: number;
 } {
   return {
     algorithm: 'hmac-sha256',
     envSecretConfigured: (process.env.TESLA360_ANPR_HMAC_SECRET ?? '').trim().length >= 16,
     rotationKeyConfigured: getAnprPreviousKey() !== null,
     rawPlatePersistenceAllowed: false,
+    retentionHours: getAnprRetentionHours(),
   };
 }
 

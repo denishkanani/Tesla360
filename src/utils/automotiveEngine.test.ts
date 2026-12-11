@@ -221,3 +221,58 @@ test('computeVehicleComparisonWinners accurately identifies category leaders', (
   assert.equal(winners.find((w) => w.metric.includes('Value'))?.winnerId, 'car-b');
   assert.equal(winners.find((w) => w.metric.includes('Efficiency'))?.winnerId, 'car-b');
 });
+
+test('fitOnlineRidgeEvModel fits EV drive logs accurately and detectVehicleHealthAnomalies flags thermal outliers', async () => {
+  const { fitOnlineRidgeEvModel, detectVehicleHealthAnomalies } = await import('./automotiveEngine');
+  const logs: EvDriveLog[] = [
+    {
+      id: 'r1', vehicleId: 'v1', distanceKm: 60, energyConsumedKwh: 8.4,
+      actualWhPerKm: 140, predictedWhPerKm: 142, avgSpeedKmh: 50, ambientTempC: 24,
+      terrain: 'flat', weather: 'clear', hvacOn: false, notes: '', recordedAt: '2026-01-01',
+    },
+    {
+      id: 'r2', vehicleId: 'v1', distanceKm: 100, energyConsumedKwh: 18.2,
+      actualWhPerKm: 182, predictedWhPerKm: 168, avgSpeedKmh: 95, ambientTempC: 36,
+      terrain: 'highway', weather: 'clear', hvacOn: true, notes: '', recordedAt: '2026-01-02',
+    },
+    {
+      id: 'r3', vehicleId: 'v1', distanceKm: 45, energyConsumedKwh: 8.8,
+      actualWhPerKm: 196, predictedWhPerKm: 175, avgSpeedKmh: 45, ambientTempC: 30,
+      terrain: 'hilly', weather: 'monsoon', hvacOn: true, notes: '', recordedAt: '2026-01-03',
+    },
+    {
+      id: 'r4', vehicleId: 'v1', distanceKm: 75, energyConsumedKwh: 12.0,
+      actualWhPerKm: 160, predictedWhPerKm: 158, avgSpeedKmh: 72, ambientTempC: 28,
+      terrain: 'city_traffic', weather: 'clear', hvacOn: true, notes: '', recordedAt: '2026-01-04',
+    },
+  ];
+  const ridge = fitOnlineRidgeEvModel(logs);
+  assert.ok(ridge);
+  assert.equal(ridge.sampleCount, 4);
+  assert.ok(ridge.rmseWhPerKm < 15);
+  const highwayPred = ridge.predictWhPerKm({
+    avgSpeedKmh: 95,
+    ambientTempC: 36,
+    hvacOn: true,
+    terrain: 'highway',
+    weather: 'clear',
+  });
+  const chillPred = ridge.predictWhPerKm({
+    avgSpeedKmh: 50,
+    ambientTempC: 24,
+    hvacOn: false,
+    terrain: 'flat',
+    weather: 'clear',
+  });
+  assert.ok(highwayPred > chillPred);
+
+  const anomalies = detectVehicleHealthAnomalies({
+    batteryTempC: 52,
+    motorTempC: 58,
+    avgTirePsi: 41.5,
+    sohPct: 96,
+  });
+  const batCheck = anomalies.find((a) => a.metric.includes('Battery Pack Temp'));
+  assert.equal(batCheck?.anomalous, true);
+  assert.equal(batCheck?.severity, 'critical');
+});

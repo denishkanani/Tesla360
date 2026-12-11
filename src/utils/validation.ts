@@ -145,7 +145,7 @@ export function sanitizeIncidentSnapshot(raw: unknown): IncidentSnapshot | null 
         ? Math.max(0, Math.min(260, Math.round(obj.speedKmh)))
         : 0,
     visionSource:
-      obj.visionSource === 'browser_cv' || obj.visionSource === 'fastapi_cv'
+      obj.visionSource === 'browser_cv' || obj.visionSource === 'local_ai_hybrid' || obj.visionSource === 'fastapi_cv'
         ? obj.visionSource
         : 'standby',
     summary: typeof obj.summary === 'string' ? sanitizePlaceQuery(obj.summary, 200) : 'Snapshot captured',
