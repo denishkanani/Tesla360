@@ -1,4 +1,20 @@
 Tesla360
+
+Open The Project
+cd D:\Tesla360
+node -v
+npm -v
+npm install
+Copy-Item .env.example .env
+npm run
+npm run dev
+Browser in open(Local: http://localhost:3000/)
+
+error(node -v
+npm -v
+Get-Content package.json)
+
+
 Deterministic Automotive Perception Platform, Smart Driving Cockpit & Vehicle Intelligence System
 1. Project Overview
 Tesla360 is a deterministic automotive perception, navigation, and vehicle intelligence platform combining real-time camera monitoring, GPS tracking, OpenStreetMap navigation, 3D visualization, EV range & maintenance telemetry, and rule-based vehicle/DTC diagnostics in one application.
